@@ -17,6 +17,7 @@ A keyboard-first desktop mail client for Gmail, iCloud and any IMAP/SMTP server.
 | `npm run typecheck`                       | TypeScript                                                                                                                                                                             |
 | `npm run smoke`                           | Launch the app hidden with the fake provider and check the Inbox renders                                                                                                               |
 | `npm run package`                         | The Mac app, a DMG and a zip in `dist/` (`npm run package:dir` for just the app)                                                                                                       |
+| `npm run signing-cert`                    | Once per Mac: the certificate that keeps "Always Allow" on the Keychain prompt across builds (see Installing)                                                                          |
 | `npm run smoke:packaged`                  | The smoke check against the packaged app                                                                                                                                               |
 | `npm run real-copy -- <probe.ts>`         | Run a probe (see `scripts/probes/`) against a read-only copy of your real store                                                                                                        |
 | `npm run bench`                           | The performance budgets against a 100,000-message fixture                                                                                                                              |
@@ -24,9 +25,10 @@ A keyboard-first desktop mail client for Gmail, iCloud and any IMAP/SMTP server.
 
 ## Installing
 
-1. `npm run package`, then open `dist/Normie-<version>-arm64.dmg` and drag Normie to Applications.
-2. Open it from Applications. It's signed ad-hoc (no Apple Developer account), so if macOS says it can't check the developer (for example, after copying it from another Mac), right-click → Open once.
-3. Normie starts at login and lives in the menu bar when its window is closed; Quit (⌘Q, or the menu bar envelope) really quits. Start at login can be turned off from the menu bar or `Cmd-K`.
+1. Once per Mac, `npm run signing-cert`: it makes a self-signed "Normie Local Signing" certificate in your login keychain (macOS asks for your password once, to trust it for code signing). Builds signed with it keep the same signature, so "Always Allow" on the "normie Safe Storage" Keychain prompt lasts across updates; without it builds are signed ad-hoc, every build looks like a new app to the Keychain, and the prompt comes back each time.
+2. `npm run package`, then open `dist/Normie-<version>-arm64.dmg` and drag Normie to Applications.
+3. Open it from Applications. There's no Apple Developer account behind the signature, so if macOS says it can't check the developer (for example, after copying it from another Mac), right-click → Open once.
+4. Normie starts at login and lives in the menu bar when its window is closed; Quit (⌘Q, or the menu bar envelope) really quits. Start at login can be turned off from the menu bar or `Cmd-K`.
 
 To update: quit Normie and run `npm run install-app` (it builds, replaces the app in Applications, and refuses while Normie is running). The menu bar menu and About Normie show which build you're running: its commit and when it was built. Your mail, Accounts and settings stay in `~/Library/Application Support/normie/`.
 
