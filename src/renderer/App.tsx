@@ -606,9 +606,10 @@ function Inbox({ core }: { core: CoreClient | null }) {
   // Settings can load remote images without asking: always, or when the open Thread's sender is someone you know.
   const openRowInfo = open ? (rows.find((r) => r.key === open.key) ?? allRows.find((r) => r.key === open.key)) : undefined;
   const autoImages = prefs.remoteImages === 'always' || (prefs.remoteImages === 'known' && !!(openRowInfo?.tags?.known || openRowInfo?.tags?.vip));
+  const openMessages = open?.messages;
   const shownImages = useMemo(
-    () => (autoImages && open?.messages ? new Set([...imagesAllowed, ...open.messages.map((m) => m.id)]) : imagesAllowed),
-    [autoImages, open?.messages, imagesAllowed],
+    () => (autoImages && openMessages ? new Set([...imagesAllowed, ...openMessages.map((m) => m.id)]) : imagesAllowed),
+    [autoImages, openMessages, imagesAllowed],
   );
 
   /** Show the open Thread's hidden images; `always` also remembers each sender. */
@@ -775,6 +776,20 @@ function Inbox({ core }: { core: CoreClient | null }) {
     [core, setNote],
   );
 
+  /** Search the servers for mail that isn't stored here (older than what's synced, or in folders not synced). */
+  const searchServer = (asked?: string) => {
+    const query = asked ?? searchRef.current?.query ?? '';
+    if (!core || !query.trim()) {
+      return;
+    }
+    setSearch((s) => (s && s.query === query ? { ...s, server: 'searching' } : s));
+    void core.searchServer(query).then((results) => {
+      if (searchRef.current?.query !== query) {
+        return;
+      }
+      setSearch({ query, results, server: 'done' });
+    });
+  };
   /** Run the search as the query changes (a short pause between keys first). */
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const onSearchInput = (query: string) => {
@@ -798,19 +813,6 @@ function Inbox({ core }: { core: CoreClient | null }) {
       });
     }, 60);
   };
-  /** Search the servers for mail that isn't stored here (older than what's synced, or in folders not synced). */
-  function searchServer(query = searchRef.current?.query ?? '') {
-    if (!core || !query.trim()) {
-      return;
-    }
-    setSearch((s) => (s && s.query === query ? { ...s, server: 'searching' } : s));
-    void core.searchServer(query).then((results) => {
-      if (searchRef.current?.query !== query) {
-        return;
-      }
-      setSearch({ query, results, server: 'done' });
-    });
-  }
   function closeSearch() {
     clearTimeout(searchTimer.current);
     setSearchPanel(false);

@@ -2,7 +2,8 @@
 // renderer. The output keeps the layout the app, the checks and the packaged app expect:
 //   out/main/index.js  out/data/index.js  out/sync/index.js  out/chunks/*  out/preload/index.js  out/renderer/
 // Code shared by main, data and sync goes in out/chunks; scripts/check-bundles.mjs follows it.
-import react from '@vitejs/plugin-react';
+import babel from '@rolldown/plugin-babel';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import { defineConfig } from 'electron-vite';
 import type { Plugin } from 'vite';
 import { execFileSync } from 'node:child_process';
@@ -73,7 +74,8 @@ export default defineConfig({
   renderer: {
     root: path.join(root, 'src/renderer'),
     base: './',
-    plugins: [react(), devServerCsp()],
+    // The React Compiler memoizes the renderer's components and hooks, so a keypress redraws only what it changed.
+    plugins: [react(), babel({ presets: [reactCompilerPreset()] }), devServerCsp()],
     build: {
       outDir: out('renderer'),
       emptyOutDir: true,

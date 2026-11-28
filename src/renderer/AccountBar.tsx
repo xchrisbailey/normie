@@ -20,13 +20,13 @@ export function useAddGmail() {
   const add = async (loginHint?: string) => {
     setBusy(true);
     setError(null);
-    try {
-      await window.normie.accounts.addGmail(loginHint);
-    } catch (error_) {
-      setError(errorMessage(error_).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
-    } finally {
-      setBusy(false);
-    }
+    // .then/.catch rather than try/finally: the React Compiler can't compile a finally clause yet.
+    await window.normie.accounts
+      .addGmail(loginHint)
+      .catch((error_: unknown) => {
+        setError(errorMessage(error_).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+      })
+      .then(() => setBusy(false));
   };
   return { add, busy, error };
 }
