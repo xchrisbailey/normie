@@ -16,6 +16,8 @@ export interface SmokeContext {
   userFile: (name: string) => string;
   /** Running without real Accounts (fake or benchmark). */
   noRealAccounts: boolean;
+  /** Times main has asked the sync process to check for changes. */
+  polls: () => number;
 }
 
 /** Run the checks for the view the app came up in. Returns whether they all passed, and the report to print. */
@@ -100,18 +102,26 @@ async function smokeHeader(w: BrowserWindow) {
   const searchClosed = !(await d.js<boolean>(`!!document.querySelector('.search-bar')`));
   const icons = searchIcon.hit && searchFocus === 'input' && searchClosed;
   // A narrow window: the last tabs move into More, and choosing one from it opens that Split.
-  const [width, height] = w.getSize();
-  // The resize lands a while later on a busy runner: wait until the page is narrow and the header has measured it.
+  const bounds = w.getBounds();
+  const shownWide = (await tabNames()).length;
+  // The resize lands a while later on a busy runner, and on macOS 27 a window that fills the screen is put back to
+  // fill it when narrowed. So: step off the fill frame first, then wait until the narrow page holds and has fewer tabs.
+  const narrowNow = () => d.js<boolean>(`innerWidth <= 460 && document.querySelectorAll('.splits > .split:not(.more)').length < ${shownWide}`);
   const narrowed = async () => {
     for (let waited = 0; waited < 3000; waited += 100) {
-      if (await d.js<boolean>(`innerWidth <= 460 && !!document.querySelector('.split.more')`)) {
-        return true;
+      if (await narrowNow()) {
+        await sleep(300);
+        if (await narrowNow()) {
+          return true;
+        }
       }
       await sleep(100);
     }
     return false;
   };
-  w.setSize(420, height ?? 820);
+  w.setBounds({ x: bounds.x + 40, y: bounds.y + 40, width: 900, height: 700 });
+  await sleep(300);
+  w.setSize(420, 700);
   let narrow = await narrowed();
   if (!narrow) {
     w.setBounds({ ...w.getBounds(), width: 420 });
@@ -129,7 +139,7 @@ async function smokeHeader(w: BrowserWindow) {
   await sleep(300);
   const opened = await openName();
   const stillFits = await d.js<boolean>(`document.querySelector('.top-row').scrollWidth <= document.querySelector('.top-row').clientWidth`);
-  w.setSize(width ?? 1280, height ?? 820);
+  w.setBounds(bounds);
   await sleep(300);
   const more =
     shownNarrow.length < names.length &&
@@ -907,6 +917,15 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   await press('Escape');
   const keyHelp = helpText.includes('Snooze') && helpText.includes('Composer') && !(await d.js<boolean>(`!!document.querySelector('.key-help')`));
 
+  // Cmd-Shift-N asks the sync process to check every server now, and says so; the menu item does the same.
+  const pollsBefore = ctx.polls();
+  await press('N', 1, ['meta', 'shift']);
+  const checkNote = await d.js<string>(`document.querySelector('.toast-title')?.textContent ?? ''`);
+  const pollsByKey = ctx.polls() - pollsBefore;
+  await d.menuAction('mail.check');
+  const pollsByMenu = ctx.polls() - pollsBefore - pollsByKey;
+  const checkMail = checkNote === 'Checking for new mail' && pollsByKey === 1 && pollsByMenu === 1;
+
   // Closing the window keeps Normie running: the window hides, the page still answers, the menu bar item stays.
   w.close();
   await sleep(200);
@@ -938,7 +957,8 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     reminder &&
     search &&
     themes &&
-    keyHelp;
+    keyHelp &&
+    checkMail;
   return {
     ok,
     start,
@@ -973,5 +993,6 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     themes,
     themeColors: { lightBody, lightFrame, mochaBody, ownBody },
     keyHelp,
+    checkMail: { ok: checkMail, note: checkNote, pollsByKey, pollsByMenu },
   };
 }
