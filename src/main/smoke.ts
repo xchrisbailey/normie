@@ -16,6 +16,8 @@ export interface SmokeContext {
   userFile: (name: string) => string;
   /** Running without real Accounts (fake or benchmark). */
   noRealAccounts: boolean;
+  /** Times main has asked the sync process to check for changes. */
+  polls: () => number;
 }
 
 /** Run the checks for the view the app came up in. Returns whether they all passed, and the report to print. */
@@ -907,6 +909,15 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   await press('Escape');
   const keyHelp = helpText.includes('Snooze') && helpText.includes('Composer') && !(await d.js<boolean>(`!!document.querySelector('.key-help')`));
 
+  // Cmd-Shift-N asks the sync process to check every server now, and says so; the menu item does the same.
+  const pollsBefore = ctx.polls();
+  await press('N', 1, ['meta', 'shift']);
+  const checkNote = await d.js<string>(`document.querySelector('.toast-title')?.textContent ?? ''`);
+  const pollsByKey = ctx.polls() - pollsBefore;
+  await d.menuAction('mail.check');
+  const pollsByMenu = ctx.polls() - pollsBefore - pollsByKey;
+  const checkMail = checkNote === 'Checking for new mail' && pollsByKey === 1 && pollsByMenu === 1;
+
   // Closing the window keeps Normie running: the window hides, the page still answers, the menu bar item stays.
   w.close();
   await sleep(200);
@@ -938,7 +949,8 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     reminder &&
     search &&
     themes &&
-    keyHelp;
+    keyHelp &&
+    checkMail;
   return {
     ok,
     start,
@@ -973,5 +985,6 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     themes,
     themeColors: { lightBody, lightFrame, mochaBody, ownBody },
     keyHelp,
+    checkMail: { ok: checkMail, note: checkNote, pollsByKey, pollsByMenu },
   };
 }

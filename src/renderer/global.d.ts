@@ -53,6 +53,7 @@ declare global {
       toggleLoginItem(): Promise<{ on: boolean; packaged: boolean }>;
       loginItem(): Promise<{ on: boolean; packaged: boolean }>;
       setLoginItem(on: boolean): Promise<{ on: boolean; packaged: boolean }>;
+      checkMail(): void;
       onOpenThread(fn: (key: string) => void): () => void;
       openLink(url: string): void;
       trimMemory(): void;

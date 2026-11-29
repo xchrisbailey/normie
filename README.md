@@ -120,6 +120,7 @@ Any VS Code color theme works: put its `.json` in a `themes/` folder in the data
 | `/`                       | Search: words, "a phrase", `from:`, `to:`, `subject:`; Enter goes to the results, Esc closes |
 | `c`, `r`, `Shift-R`, `f`  | Compose, reply, reply all, forward                                                           |
 | `Cmd-Z`                   | Undo Send (for 5 s after sending, or the window set in Settings → Mail)                      |
+| `Cmd-Shift-N`             | Check every Account for new mail now                                                         |
 | `Cmd-,`                   | Settings                                                                                     |
 
 In the composer: `Cmd-Enter` sends, `Cmd-Shift-Enter` sends later (at a time in plain words; scheduled messages are in `Cmd-K`), `Cmd-Shift-H` sets a Reminder (the Thread comes back if nobody but you writes by then), `Esc` closes and keeps a draft, `Cmd-Shift-Backspace` discards it, `Cmd-Shift-A` attaches files (or drop them on it), and `Cmd-K` inserts a snippet. Drafts reopen from `Cmd-K`.
