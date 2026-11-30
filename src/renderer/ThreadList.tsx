@@ -148,7 +148,7 @@ export const ThreadList = memo(function ThreadList({
   }, []);
   const rowHeight = ROW_HEIGHT[useAppearance().density];
   const { clock } = usePrefs();
-  // oxlint-disable-next-line react/incompatible-library -- no React Compiler here: the list is memoized by hand and redraws when its props change
+  // oxlint-disable-next-line react/incompatible-library -- the React Compiler skips ThreadList for this (useVirtualizer's object changes in place); memo and the hooks here memoize it by hand
   const v = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, estimateSize: () => rowHeight, overscan: 12, rangeExtractor });
   useLayoutEffect(() => v.measure(), [v, rowHeight]);
 

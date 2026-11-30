@@ -2,7 +2,7 @@
 // a message can run; allow-same-origin lets this page fill it, scroll it and hear its keys. Its own CSP blocks
 // every load except inline styles and data: images, plus remote images only when the user allowed them.
 // Each message sits in its own shadow root, so one newsletter's <style> can't restyle another message.
-import { memo, useLayoutEffect, useRef } from 'react';
+import { memo, useImperativeHandle, useLayoutEffect, useRef } from 'react';
 import type { Address, ThreadMessage } from '../core/types';
 import { isElement, isHtmlElement } from './dom';
 import { sanitized } from './sanitize-cache';
@@ -145,7 +145,10 @@ export const MailFrame = memo(function MailFrame({
   const frame = useRef<HTMLIFrameElement>(null);
   const ready = useRef(false);
   const latest = useRef({ messages, allow, onAttachment });
-  latest.current = { messages, allow, onAttachment };
+  // After each render, before fill below reads it: the frame's listeners and fill see the latest props.
+  useLayoutEffect(() => {
+    latest.current = { messages, allow, onAttachment };
+  });
 
   const fill = () => {
     const doc = frame.current?.contentDocument;
@@ -207,16 +210,18 @@ export const MailFrame = memo(function MailFrame({
   // Before paint, so the frame that shows the Thread already has its messages in it.
   useLayoutEffect(fill, [threadKey, messages, allow]);
 
-  if (handle) {
-    handle.current = {
+  useImperativeHandle(
+    handle,
+    () => ({
       scrollPage: (d) => {
         const w = frame.current?.contentWindow;
         if (w) {
           w.scrollBy({ top: d * w.innerHeight * 0.85 });
         }
       },
-    };
-  }
+    }),
+    [],
+  );
 
   return (
     <iframe
