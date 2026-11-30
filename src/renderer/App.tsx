@@ -482,6 +482,10 @@ function Inbox({ core }: { core: CoreClient | null }) {
       setOpen(null);
       move(() => 0);
     },
+    'mail.check': () => {
+      window.normie.checkMail();
+      setNote('Checking for new mail');
+    },
     'thread.done': () => triage({ type: 'done' }, () => null),
     'thread.delete': () => triage({ type: 'delete' }, () => null),
     'thread.star': () =>

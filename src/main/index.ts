@@ -54,6 +54,14 @@ if (process.env.NORMIE_USER_DATA) {
 let dataProc: UtilityProcess | undefined;
 let syncProc: UtilityProcess | undefined;
 let win: BrowserWindow | undefined;
+/** Times the sync process was asked to check for changes, for smoke. */
+let polls = 0;
+
+/** Ask every Account's engine to check its server for changes now. */
+function pollSync() {
+  polls++;
+  syncProc?.postMessage({ type: 'poll' });
+}
 
 function dbPath() {
   if (process.env.NORMIE_DB) {
@@ -233,7 +241,7 @@ function createWindow() {
     }
   });
   // Coming back to the window is a good moment to check for changes.
-  w.on('focus', () => syncProc?.postMessage({ type: 'poll' }));
+  w.on('focus', pollSync);
   // Links never navigate the app window: http, https and mailto go to the system, everything else is dropped.
   w.webContents.setWindowOpenHandler(({ url }) => {
     if (/^(https?|mailto):/i.test(url)) {
@@ -516,6 +524,7 @@ async function onRendererReady(info: { rows: number; view: 'list' | 'empty' }) {
       trayAlive: () => !!tray && !tray.isDestroyed(),
       userFile: (name) => path.join(app.getPath('userData'), name),
       noRealAccounts,
+      polls: () => polls,
     },
     Math.round(performance.now() - launchedAt),
   );
@@ -574,6 +583,8 @@ ipcMain.on('notify', (_e, n: { key: string; title: string; body: string }) => {
   });
   note.show();
 });
+
+ipcMain.on('mail:check', pollSync);
 
 ipcMain.on('open-link', (_e, url: unknown) => {
   if (typeof url === 'string' && /^(https?|mailto):/i.test(url)) {

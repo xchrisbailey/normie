@@ -79,6 +79,8 @@ contextBridge.exposeInMainWorld('normie', {
   toggleLoginItem: (): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:toggle'),
   loginItem: (): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:get'),
   setLoginItem: (on: boolean): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:set', on),
+  /** Ask every Account's server for changes now, as coming back to the window does. */
+  checkMail: () => ipcRenderer.send('mail:check'),
   /** Show a notification for new mail. */
   notify: (n: { key: string; title: string; body: string }) => ipcRenderer.send('notify', n),
   /** A notification was clicked: open that Thread. */

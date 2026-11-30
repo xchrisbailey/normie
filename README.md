@@ -37,9 +37,9 @@ npm run start:fake
 
 ## Installing Normie as an app
 
-1. **Make a signing certificate, once per Mac:** `npm run signing-cert`. It creates a self-signed "Normie Local Signing" certificate in your login keychain; macOS asks for your password once, to trust it for code signing.
-
-   Why: Normie keeps your Account passwords and tokens in the Keychain under "normie Safe Storage". macOS remembers "Always Allow" on that prompt only for an app whose signature stays the same. Builds signed with this certificate keep one signature, so you answer the prompt once. Without it, builds are signed ad-hoc, every build looks like a new app, and the prompt comes back after each update. `npm run package` warns when the certificate is missing.
+1. **Signing, once per Mac.** Normie keeps your Account passwords and tokens in the Keychain under "normie Safe Storage". Whether macOS asks for them after an update depends on what the build is signed with; `npm run package` picks the best certificate in your keychain and says which:
+   - **A "Developer ID Application" certificate** (from an Apple Developer account, in your login keychain): answer "Always Allow" once and it holds for every later build. macOS remembers the app by its Team ID.
+   - **No Apple account:** `npm run signing-cert` makes a self-signed "Normie Local Signing" certificate (macOS asks for your password once, to trust it). A self-signed certificate has no Team ID, so macOS remembers each build by its exact contents and asks once after every update. Without any certificate, builds are signed ad-hoc and behave the same way.
 
 2. **Build and install:** `npm run install-app`. It builds Normie.app, replaces the copy in `/Applications` (or a folder you pass: `npm run install-app -- ~/Applications`), and checks the signature. It refuses while Normie is running, so quit it first.
 
@@ -120,6 +120,7 @@ Any VS Code color theme works: put its `.json` in a `themes/` folder in the data
 | `/`                       | Search: words, "a phrase", `from:`, `to:`, `subject:`; Enter goes to the results, Esc closes |
 | `c`, `r`, `Shift-R`, `f`  | Compose, reply, reply all, forward                                                           |
 | `Cmd-Z`                   | Undo Send (for 5 s after sending, or the window set in Settings → Mail)                      |
+| `Cmd-Shift-N`             | Check every Account for new mail now                                                         |
 | `Cmd-,`                   | Settings                                                                                     |
 
 In the composer: `Cmd-Enter` sends, `Cmd-Shift-Enter` sends later (at a time in plain words; scheduled messages are in `Cmd-K`), `Cmd-Shift-H` sets a Reminder (the Thread comes back if nobody but you writes by then), `Esc` closes and keeps a draft, `Cmd-Shift-Backspace` discards it, `Cmd-Shift-A` attaches files (or drop them on it), and `Cmd-K` inserts a snippet. Drafts reopen from `Cmd-K`.
@@ -187,7 +188,7 @@ The spec is [#3](https://github.com/xchrisbailey/normie/issues/3); the vocabular
 | `npm run typecheck`                       | TypeScript                                                                                                                                                                             |
 | `npm run smoke`                           | Launch the app hidden with the fake provider and drive it through its main screens                                                                                                     |
 | `npm run package`                         | The Mac app, a DMG and a zip in `dist/` (`npm run package:dir` for just the app)                                                                                                       |
-| `npm run signing-cert`                    | Once per Mac: the certificate that keeps "Always Allow" on the Keychain prompt across builds (see [Installing](#installing-normie-as-an-app))                                          |
+| `npm run signing-cert`                    | Once per Mac without a Developer ID certificate: a self-signed one to sign builds with (see [Installing](#installing-normie-as-an-app))                                                |
 | `npm run install-app`                     | Build the app and replace the copy in `/Applications` (refuses while Normie is running)                                                                                                |
 | `npm run smoke:packaged`                  | The smoke check against the packaged app                                                                                                                                               |
 | `npm run real-copy -- <probe.ts>`         | Run a probe (see `scripts/probes/`) against a read-only copy of your real store                                                                                                        |
