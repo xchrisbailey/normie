@@ -59,4 +59,7 @@ if (!hasIdentity()) {
   console.error(`\n"${IDENTITY}" was added but macOS doesn't list it for code signing. Check it in Keychain Access.`);
   process.exit(1);
 }
-console.log(`\n"${IDENTITY}" is ready. Run \`npm run install-app\`: Normie asks for the keychain once more, then Always Allow sticks.`);
+console.log(
+  `\n"${IDENTITY}" is ready; \`npm run install-app\` signs with it. macOS still asks for the keychain once after each` +
+    ' update: only a Developer ID Application certificate (with its Team ID) stops that.',
+);
