@@ -661,8 +661,7 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   // c, type a message, Cmd-Enter sends; Cmd-Z inside the undo window brings it back; Esc closes.
   const typeText = d.type;
   await press('c');
-  await sleep(300);
-  const composerOpen = await d.js<boolean>(`!!document.querySelector('.composer textarea')`);
+  const composerOpen = await d.until(`!!document.querySelector('.composer textarea')`);
   await typeText('ada@example.com');
   await press('Tab');
   await typeText('Smoke test');
@@ -670,7 +669,7 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   await typeText('Hello **there**');
   await d.shot('composer');
   await press('Return', 1, ['meta']);
-  const sentClosed = await d.js<boolean>(`!document.querySelector('.composer')`);
+  const sentClosed = await d.until(`!document.querySelector('.composer')`);
   await press('Z', 1, ['meta']);
   await sleep(300);
   const reopened = await d.js<string>(
@@ -678,7 +677,7 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   );
   await press('Escape');
   const compose =
-    composerOpen && sentClosed && reopened === 'ada@example.com|Smoke test|Hello **there**' && (await d.js<boolean>(`!document.querySelector('.composer')`));
+    composerOpen && sentClosed && reopened === 'ada@example.com|Smoke test|Hello **there**' && (await d.until(`!document.querySelector('.composer')`));
   // r replies to the selected Thread: someone to write to, "Re:", and the quote below the cursor.
   await press('r');
   await sleep(500);

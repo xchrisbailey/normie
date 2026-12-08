@@ -37,6 +37,10 @@ npm run start:fake
 
 ## Installing Normie as an app
 
+**From a release:** download `Normie-<version>-arm64.dmg` from [Releases](https://github.com/xchrisbailey/normie/releases), open it and drag Normie to Applications. Release builds are signed with a Developer ID and notarized by Apple, so macOS opens them without a warning.
+
+**From source:**
+
 1. **Signing, once per Mac.** Normie keeps your Account passwords and tokens in the Keychain under "normie Safe Storage". Whether macOS asks for them after an update depends on what the build is signed with; `npm run package` picks the best certificate in your keychain and says which:
    - **A "Developer ID Application" certificate** (from an Apple Developer account, in your login keychain): answer "Always Allow" once and it holds for every later build. macOS remembers the app by its Team ID.
    - **No Apple account:** `npm run signing-cert` makes a self-signed "Normie Local Signing" certificate (macOS asks for your password once, to trust it). A self-signed certificate has no Team ID, so macOS remembers each build by its exact contents and asks once after every update. Without any certificate, builds are signed ad-hoc and behave the same way.
@@ -45,7 +49,7 @@ npm run start:fake
 
    If you'd rather have a disk image, `npm run package` makes a DMG and a zip in `dist/`; open `dist/Normie-<version>-arm64.dmg` and drag Normie to Applications.
 
-3. **Open it** from Applications. There's no Apple Developer account behind the signature, so if macOS says it can't check the developer (for example, after copying the app from another Mac), right-click it and choose Open once.
+3. **Open it** from Applications. A build signed with Normie Local Signing or ad-hoc isn't notarized, so if macOS says it can't check the developer (for example, after copying the app from another Mac), right-click it and choose Open once.
 
 Normie starts at login and stays in the menu bar when you close its window. Quit (`Cmd-Q`, or Quit Normie in the menu bar envelope) really quits. Start at login can be turned off in Settings → General.
 
@@ -194,6 +198,21 @@ The spec is [#3](https://github.com/xchrisbailey/normie/issues/3); the vocabular
 | `npm run real-copy -- <probe.ts>`         | Run a probe (see `scripts/probes/`) against a read-only copy of your real store                                                                                                        |
 | `npm run bench`                           | The performance budgets against a 100,000-message fixture                                                                                                                              |
 | `GMAIL_USER=you@domain npm run test:live` | Read-only checks against real Gmail (browser sign-in). Add `GMAIL_LIVE_WRITE=1` to also mark one message Done and put it back, and `GMAIL_LIVE_SEND=1` to send one message to yourself |
+
+### Releasing
+
+1. Bump `version` in `package.json` (and `package-lock.json`: `npm version <x.y.z> --no-git-tag-version` does both) and merge that to `main`.
+2. Tag the merge commit and push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`.
+
+The `release` workflow then builds the app, signs it with the Developer ID certificate, has Apple notarize the app and the DMG, smokes the signed build, and attaches the DMG and zip to a GitHub Release. It fails when the tag doesn't match `package.json`. Pull requests that change the signing (the workflow, `build/entitlements.mac.plist`, `scripts/package.mjs`) run the same steps without the Release.
+
+It needs these repository secrets:
+
+| Secret                                 | What                                                                                               |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `CSC_LINK`, `CSC_KEY_PASSWORD`         | The Developer ID Application certificate and its key as a `.p12`, base64-encoded, and its password |
+| `APPLE_API_KEY_P8`                     | An App Store Connect API key (Developer role): the `.p8` file's contents                           |
+| `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | That key's Key ID and Issuer ID                                                                    |
 
 ### Layout
 

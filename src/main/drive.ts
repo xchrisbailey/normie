@@ -82,6 +82,19 @@ export function drive(w: BrowserWindow) {
       await pause(100);
     },
 
+    /** Wait until page code returns true, or give up after `ms`: a busy runner (or a packaged app's first launch) shows things late. */
+    until: async (code: string, ms = 2000) => {
+      for (let waited = 0; ; waited += 50) {
+        if (await js<boolean>(code)) {
+          return true;
+        }
+        if (waited >= ms) {
+          return false;
+        }
+        await pause(50);
+      }
+    },
+
     /** With NORMIE_SMOKE_SHOTS=<folder>, save a screenshot to look at (a hidden window still renders). */
     shot: async (name: string) => {
       const dir = process.env.NORMIE_SMOKE_SHOTS;
