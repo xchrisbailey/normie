@@ -39,6 +39,8 @@ npm run start:fake
 
 **From a release:** download `Normie-<version>-arm64.dmg` from [Releases](https://github.com/xchrisbailey/normie/releases), open it and drag Normie to Applications. Release builds are signed with a Developer ID and notarized by Apple, so macOS opens them without a warning.
 
+A release build updates itself. It checks GitHub Releases shortly after launch and every few hours after that, and downloads a new version in the background. When the download finishes, **Update** shows in the header: click it, or choose Restart to Update from the palette or the Normie menu. Normie never restarts on its own. Check for Updates (palette, or Normie menu) checks right away. Updates only work from the Applications folder, so if Normie is running from somewhere else, Check for Updates offers to move it there. Builds from source (`npm run install-app`, `npm start`) and v0.1.0 don't update themselves. Download a later release from Releases once to switch over.
+
 **From source:**
 
 1. **Signing, once per Mac.** Normie keeps your Account passwords and tokens in the Keychain under "normie Safe Storage". Whether macOS asks for them after an update depends on what the build is signed with; `npm run package` picks the best certificate in your keychain and says which:

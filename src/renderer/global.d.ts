@@ -1,4 +1,4 @@
-import type { ThreadRow } from '../core/types';
+import type { ThreadRow, UpdateState } from '../core/types';
 import type { Appearance } from '../core/appearance';
 import type { Prefs } from '../core/prefs';
 import type { ActiveTheme, ThemeChoice, ThemeList } from '../core/vscode-theme';
@@ -54,6 +54,10 @@ declare global {
       loginItem(): Promise<{ on: boolean; packaged: boolean }>;
       setLoginItem(on: boolean): Promise<{ on: boolean; packaged: boolean }>;
       checkMail(): void;
+      updateState(): Promise<UpdateState>;
+      onUpdateState(fn: (s: UpdateState) => void): () => void;
+      checkForUpdates(): Promise<UpdateState>;
+      installUpdate(): Promise<boolean>;
       onOpenThread(fn: (key: string) => void): () => void;
       openLink(url: string): void;
       trimMemory(): void;

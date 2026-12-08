@@ -3,6 +3,7 @@
 import { contextBridge, ipcRenderer, webFrame } from 'electron';
 import type { Appearance } from '../core/appearance';
 import type { Prefs } from '../core/prefs';
+import type { UpdateState } from '../core/types';
 import type { ActiveTheme, ThemeChoice, ThemeList } from '../core/vscode-theme';
 
 ipcRenderer.on('core-port', (e) => window.postMessage('normie:core-port', '*', e.ports));
@@ -81,6 +82,17 @@ contextBridge.exposeInMainWorld('normie', {
   setLoginItem: (on: boolean): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:set', on),
   /** Ask every Account's server for changes now, as coming back to the window does. */
   checkMail: () => ipcRenderer.send('mail:check'),
+  /** Where updating Normie stands, and its changes. */
+  updateState: (): Promise<UpdateState> => ipcRenderer.invoke('update:get'),
+  onUpdateState: (fn: (s: UpdateState) => void) => {
+    const handler = (_e: unknown, s: UpdateState) => fn(s);
+    ipcRenderer.on('update:state', handler);
+    return () => void ipcRenderer.off('update:state', handler);
+  },
+  /** Check for an update now; resolves with what the check found. */
+  checkForUpdates: (): Promise<UpdateState> => ipcRenderer.invoke('update:check'),
+  /** Quit and install the downloaded update; false when none is ready. */
+  installUpdate: (): Promise<boolean> => ipcRenderer.invoke('update:install'),
   /** Show a notification for new mail. */
   notify: (n: { key: string; title: string; body: string }) => ipcRenderer.send('notify', n),
   /** A notification was clicked: open that Thread. */

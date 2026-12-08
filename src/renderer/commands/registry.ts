@@ -52,6 +52,8 @@ export const ACTIONS = [
   { id: 'settings.open', name: 'Settings', keys: ['Cmd-,'], contexts: ['list', 'reader'] },
   { id: 'theme.system', name: 'Theme: Follow the System', keys: [], contexts: ['list', 'reader'] },
   { id: 'app.loginItem', name: 'Start at Login: On or Off', keys: [], contexts: ['list', 'reader'] },
+  { id: 'update.check', name: 'Check for Updates', keys: [], contexts: ['list', 'reader'] },
+  { id: 'update.install', name: 'Restart to Update', keys: [], contexts: ['list', 'reader'] },
   { id: 'dev.overlay', name: 'Toggle Performance Overlay', keys: ['Cmd-Shift-D'], contexts: ['list', 'reader', 'composer'] },
 ] as const satisfies ReadonlyArray<ActionDef>;
 

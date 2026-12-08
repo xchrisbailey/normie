@@ -67,6 +67,8 @@ jobs:
           # electron-builder skips signing in pull request builds unless told otherwise. Fork pull requests never get
           # this far (see the job's `if`), so only branches in this repo sign.
           CSC_FOR_PULL_REQUEST: 'true'
+          # Marks the build as a release, so it updates itself from GitHub Releases (see src/main/updates.ts).
+          NORMIE_RELEASE: '1'
         run: npm run package
 
       # electron-builder only warns when it skips signing or notarization, so check that both happened.

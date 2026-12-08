@@ -7,6 +7,7 @@ import { app, nativeTheme } from 'electron';
 import { writeFileSync } from 'node:fs';
 import { sleep } from '../core/sleep';
 import { drive } from './drive';
+import type { FeedMode } from './update-feed';
 
 /** What the smoke checks need from the app around them. */
 export interface SmokeContext {
@@ -18,6 +19,8 @@ export interface SmokeContext {
   noRealAccounts: boolean;
   /** Times main has asked the sync process to check for changes. */
   polls: () => number;
+  /** What smoke's update feed answers: nothing newer, or an update whose download fails. */
+  updateFeed: (mode: FeedMode) => void;
 }
 
 /** Run the checks for the view the app came up in. Returns whether they all passed, and the report to print. */
@@ -29,13 +32,55 @@ export async function runSmoke(w: BrowserWindow, info: { rows: number; view: 'li
   const list = info.view === 'list' ? await smokeList(w) : undefined;
   const quiet = info.view === 'list' ? await smokeQuiet(w) : undefined;
   const allDone = info.view === 'list' ? await smokeAllDone(w) : undefined;
+  const updates = info.view === 'list' ? await smokeUpdates(w, ctx) : undefined;
   const keys = info.view === 'list' ? await smokeKeys(w, ctx) : undefined;
   const empty = info.view === 'empty' ? await smokeEmpty(w) : undefined;
   const ok =
     info.view === 'list'
-      ? info.rows > 0 && !!keys?.ok && !!header?.ok && !!list?.ok && !!form?.ok && !!reauth?.ok && !!settings?.ok && !!quiet?.ok && !!allDone?.ok
+      ? info.rows > 0 &&
+        !!keys?.ok &&
+        !!header?.ok &&
+        !!list?.ok &&
+        !!form?.ok &&
+        !!reauth?.ok &&
+        !!settings?.ok &&
+        !!quiet?.ok &&
+        !!allDone?.ok &&
+        !!updates?.ok
       : !ctx.noRealAccounts && info.view === 'empty' && !!empty?.ok;
-  return { ok, report: { ...info, msSinceLaunch, packaged: app.isPackaged, reauth, form, settings, quiet, allDone, keys, header, list, empty } };
+  return {
+    ok,
+    report: { ...info, msSinceLaunch, packaged: app.isPackaged, reauth, form, settings, quiet, allDone, updates, keys, header, list, empty },
+  };
+}
+
+/**
+ * Check for Updates from the palette against smoke's own feed (the real autoUpdater, a local server): up to date says
+ * so; an update whose download fails says that, and leaves no Update mark. Restart to Update with nothing downloaded
+ * says there's nothing to install. A download that succeeds is left to a real release: here Squirrel would replace
+ * the app under test when it quits.
+ */
+async function smokeUpdates(w: BrowserWindow, ctx: SmokeContext) {
+  const d = drive(w);
+  const notes = `[...document.querySelectorAll('.toast-title')].map((t) => t.textContent).join('|')`;
+  const paletteRun = async (query: string) => {
+    await d.press('K', 1, ['meta']);
+    await d.until(`!!document.querySelector('.palette input')`);
+    await d.type(query);
+    await d.press('Return');
+  };
+  ctx.updateFeed('current');
+  await paletteRun('check for updates');
+  const current = await d.until(`(${notes}).includes('is the latest version')`, 5000);
+  ctx.updateFeed('broken');
+  await d.menuAction('update.check');
+  const failed = await d.until(`(${notes}).includes('Couldn’t update Normie')`, 10_000);
+  const noMark = await d.js<boolean>(`!document.querySelector('.update-badge')`);
+  await paletteRun('restart to update');
+  const nothingReady = await d.until(`(${notes}).includes('No update is ready')`);
+  const note = await d.js<string>(notes);
+  ctx.updateFeed('current');
+  return { ok: current && failed && noMark && nothingReady, current, failed, noMark, nothingReady, note };
 }
 
 /** "Sign in again" on an iCloud Account opens that Account's password form, filled in, not Google's sign-in. */

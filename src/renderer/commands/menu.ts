@@ -34,21 +34,26 @@ export function acceleratorOf(key: string): string | undefined {
   return parts.map((p) => ACCEL_KEYS.get(p) ?? (p.length === 1 ? p.toUpperCase() : p)).join('+');
 }
 
+/** The app menu (Normie), which main builds around these entries with the standard items. */
+export const APP_SECTION = 'Normie';
+
 const SECTION_OF = (id: string) =>
-  id.startsWith('compose.') || id.startsWith('send.')
-    ? 'Message'
-    : id.startsWith('thread.') || id === 'undo'
-      ? 'Thread'
-      : /^(dev|palette|help|theme|app|settings)\./.test(id)
-        ? 'View'
-        : 'Go';
+  id.startsWith('update.')
+    ? APP_SECTION
+    : id.startsWith('compose.') || id.startsWith('send.')
+      ? 'Message'
+      : id.startsWith('thread.') || id === 'undo'
+        ? 'Thread'
+        : /^(dev|palette|help|theme|app|settings)\./.test(id)
+          ? 'View'
+          : 'Go';
 
 /** Shortcuts the Edit menu owns (main builds it): shown on registry items, never registered twice. */
 const EDIT_MENU_KEYS = new Set(['Cmd-Z', 'Cmd-Shift-Z', 'Cmd-X', 'Cmd-C', 'Cmd-V', 'Cmd-A']);
 
 export function menuSections(actions: ReadonlyArray<ActionDef>): Array<MenuSection> {
   const sections = new Map<string, MenuSection>();
-  for (const label of ['Go', 'Thread', 'Message', 'View']) {
+  for (const label of [APP_SECTION, 'Go', 'Thread', 'Message', 'View']) {
     sections.set(label, { label, entries: [] });
   }
   for (const a of actions) {

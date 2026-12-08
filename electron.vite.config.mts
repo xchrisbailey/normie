@@ -19,6 +19,8 @@ const git = (...args: Array<string>) => execFileSync('git', args, { encoding: 'u
 const buildInfo = {
   commit: `${git('rev-parse', '--short', 'HEAD')}${git('status', '--porcelain') ? '+' : ''}`,
   time: new Date().toISOString(),
+  // Set by the release workflow: only its builds, signed with the Developer ID, can install the Releases' updates.
+  release: process.env.NORMIE_RELEASE === '1',
 };
 
 /** Images main uses at runtime (the menu bar icon, with its @2x beside it), next to main's bundle. */
