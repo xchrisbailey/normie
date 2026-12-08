@@ -83,8 +83,8 @@
       "!node_modules/better-sqlite3/{src,deps,docs,benchmark}/**"
     ],
     "mac": {
-      "identity": "-",
-      "hardenedRuntime": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
       "target": [
