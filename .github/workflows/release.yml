@@ -72,8 +72,9 @@ jobs:
       # electron-builder only warns when it skips signing or notarization, so check that both happened.
       - name: The app is signed with the Developer ID and notarized
         run: |
-          codesign -dv dist/mac-arm64/Normie.app 2>&1 | grep -q '^Authority=Developer ID Application:'
-          codesign -dv dist/mac-arm64/Normie.app 2>&1 | grep -q 'flags=.*(runtime)'
+          signature=$(codesign -dvv dist/mac-arm64/Normie.app 2>&1)
+          echo "$signature" | grep '^Authority=Developer ID Application:'
+          echo "$signature" | grep 'flags=.*(runtime)'
           xcrun stapler validate dist/mac-arm64/Normie.app
 
       # The hardened runtime and its entitlements only apply to the signed build, so smoke that one.
