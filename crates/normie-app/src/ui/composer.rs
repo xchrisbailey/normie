@@ -2,11 +2,12 @@
 //! SQLite-backed Contacts autocomplete, `;trigger` / picker Snippets, and `Outbox` undo-send toast.
 
 use crate::app::NormieApp;
+use crate::attachments::{MAX_ATTACHMENT_BYTES, format_attachment_size};
 use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::{
-    Account, AccountId, Address, AttachmentPayload, OutboxItem, OutboxState, OutgoingMessage,
-    current_address_entry, format_addresses, parse_addresses,
+    Account, AccountId, Address, AttachmentPayload, DraftContent, OutboxItem, OutboxState,
+    OutgoingMessage, current_address_entry, format_addresses, parse_addresses,
 };
 use normie_core::reply::{ReplyKind, ReplyPlan};
 use normie_core::snippets::{Snippet, filter_snippets, match_expand_at};
@@ -73,6 +74,35 @@ impl AddressFieldState {
     /// Creates an empty address field.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Parses a saved draft header string into committed address chips plus any partial remainder.
+    pub fn from_text(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::new();
+        }
+        let parsed = parse_addresses(trimmed);
+        if parsed.invalid.is_empty() && !parsed.addresses.is_empty() {
+            return Self::from_addresses(&parsed.addresses);
+        }
+        let cur = current_address_entry(trimmed);
+        let mut field = if cur.head.is_empty() {
+            Self::new()
+        } else {
+            let head_parsed = parse_addresses(&cur.head);
+            if head_parsed.invalid.is_empty() {
+                Self::from_addresses(&head_parsed.addresses)
+            } else {
+                Self::new()
+            }
+        };
+        if field.chips.is_empty() && !cur.head.is_empty() {
+            field.input = TextEdit::new(trimmed);
+        } else {
+            field.input = TextEdit::new(&cur.entry);
+        }
+        field
     }
 
     /// Initializes an address field with pre-populated address chips.
@@ -280,6 +310,9 @@ impl AddressFieldState {
 #[derive(Debug, Clone)]
 pub struct ComposerState {
     pub title: String,
+    pub draft_id: Option<i64>,
+    pub dirty: bool,
+    pub autosave_due_clock: Option<f64>,
     pub account_id: AccountId,
     pub from: Address,
     pub identity_index: usize,
@@ -299,6 +332,7 @@ pub struct ComposerState {
     pub attachments: Vec<AttachmentPayload>,
     pub remind_at: Option<i64>,
     pub remind_shown_at: i64,
+    pub drop_hover: bool,
     pub error: Option<String>,
     pub initial_focus: ComposerFocus,
 }
@@ -329,6 +363,9 @@ impl ComposerState {
         });
         Self {
             title: "New Message".to_string(),
+            draft_id: None,
+            dirty: false,
+            autosave_due_clock: None,
             account_id,
             from,
             identity_index: 0,
@@ -348,8 +385,75 @@ impl ComposerState {
             attachments: Vec::new(),
             remind_at: None,
             remind_shown_at: now_epoch_ms(),
+            drop_hover: false,
             error: None,
             initial_focus: ComposerFocus::To,
+        }
+    }
+
+    /// Reopens a saved [`DraftContent`] from SQLite inside the Composer.
+    pub fn from_draft(id: i64, draft: &DraftContent, accounts: &[Account]) -> Self {
+        let identities = available_identities(accounts);
+        let identity_index = draft
+            .from
+            .as_ref()
+            .and_then(|from| {
+                identities.iter().position(|(aid, addr)| {
+                    aid == &draft.account_id && addr.address.eq_ignore_ascii_case(&from.address)
+                })
+            })
+            .or_else(|| {
+                identities
+                    .iter()
+                    .position(|(aid, _)| aid == &draft.account_id)
+            })
+            .unwrap_or(0);
+        let from = draft
+            .from
+            .clone()
+            .or_else(|| identities.get(identity_index).map(|(_, addr)| addr.clone()))
+            .unwrap_or(Address {
+                name: None,
+                address: String::new(),
+            });
+        let show_copies = !draft.cc.trim().is_empty() || !draft.bcc.trim().is_empty();
+        let initial_focus = if draft.to.trim().is_empty() {
+            ComposerFocus::To
+        } else {
+            ComposerFocus::Body
+        };
+        let active_address_field = if initial_focus == ComposerFocus::To {
+            Some(AddressFieldKind::To)
+        } else {
+            None
+        };
+        Self {
+            title: "Draft".to_string(),
+            draft_id: Some(id),
+            dirty: false,
+            autosave_due_clock: None,
+            account_id: draft.account_id.clone(),
+            from,
+            identity_index,
+            identity_picker_open: false,
+            to: AddressFieldState::from_text(&draft.to),
+            cc: AddressFieldState::from_text(&draft.cc),
+            bcc: AddressFieldState::from_text(&draft.bcc),
+            active_address_field,
+            show_copies,
+            subject: TextEdit::new(&draft.subject),
+            body: TextEdit::new(&draft.body),
+            snippet_picker_open: false,
+            snippet_query: TextEdit::new(""),
+            snippet_selected: 0,
+            in_reply_to: draft.in_reply_to.clone(),
+            references: draft.references.clone(),
+            attachments: draft.attachments.clone(),
+            remind_at: None,
+            remind_shown_at: now_epoch_ms(),
+            drop_hover: false,
+            error: None,
+            initial_focus,
         }
     }
 
@@ -397,6 +501,9 @@ impl ComposerState {
 
         Self {
             title,
+            draft_id: None,
+            dirty: false,
+            autosave_due_clock: None,
             account_id,
             from,
             identity_index,
@@ -420,6 +527,7 @@ impl ComposerState {
             attachments: plan.attachments,
             remind_at: None,
             remind_shown_at: now_epoch_ms(),
+            drop_hover: false,
             error: None,
             initial_focus: if kind == ReplyKind::Forward {
                 ComposerFocus::To
@@ -441,6 +549,9 @@ impl ComposerState {
         let show_copies = !msg.cc.is_empty() || !msg.bcc.is_empty();
         Self {
             title: "New Message".to_string(),
+            draft_id: None,
+            dirty: false,
+            autosave_due_clock: None,
             account_id: msg.account_id.clone(),
             from: msg.from.clone(),
             identity_index,
@@ -460,8 +571,25 @@ impl ComposerState {
             attachments: msg.attachments.clone(),
             remind_at: msg.remind_at,
             remind_shown_at: now_epoch_ms(),
+            drop_hover: false,
             error: None,
             initial_focus: ComposerFocus::Body,
+        }
+    }
+
+    /// Serializes current Composer edits into a [`DraftContent`] for SQLite persistence.
+    pub fn to_draft_content(&self) -> DraftContent {
+        DraftContent {
+            account_id: self.account_id.clone(),
+            from: (!self.from.address.trim().is_empty()).then(|| self.from.clone()),
+            to: self.to.formatted(),
+            cc: self.cc.formatted(),
+            bcc: self.bcc.formatted(),
+            subject: self.subject.text.clone(),
+            body: self.body.text.clone(),
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -544,6 +672,17 @@ impl ComposerState {
         }
         if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err("Add at least one recipient.".to_string());
+        }
+        let total_attachment_bytes: usize = self
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes.unwrap_or(0) as usize)
+            .sum();
+        if total_attachment_bytes > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Attachments come to {}; the limit is 25 MB.",
+                format_attachment_size(total_attachment_bytes as u64)
+            ));
         }
         Ok(OutgoingMessage {
             account_id: self.account_id.clone(),
@@ -629,7 +768,7 @@ fn handle_address_input_key(
                 if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift =>
             {
                 if field.pick_selected_suggestion() {
-                    app.version = app.version.wrapping_add(1);
+                    app.mark_composer_dirty(Some(tx));
                     tx.focus(kind.input_key(), false);
                     return true;
                 }
@@ -653,7 +792,7 @@ fn handle_address_input_key(
                 && field.input.text.is_empty() =>
         {
             if field.remove_last_chip().is_some() {
-                app.version = app.version.wrapping_add(1);
+                app.mark_composer_dirty(Some(tx));
                 return true;
             }
             false
@@ -666,7 +805,7 @@ fn handle_address_input_key(
                 && !field.input.text.trim().is_empty() =>
         {
             if field.commit_input_if_valid() {
-                app.version = app.version.wrapping_add(1);
+                app.mark_composer_dirty(Some(tx));
                 tx.focus(kind.input_key(), false);
                 return true;
             }
@@ -715,9 +854,9 @@ fn address_field_control(
                         .on_press_tx(move |app: &mut NormieApp, tx| {
                             if let Some(c) = app.composer.as_mut() {
                                 c.address_field_mut(kind).remove_chip_at(idx);
-                                app.version = app.version.wrapping_add(1);
-                                tx.focus(kind.input_key(), false);
                             }
+                            app.mark_composer_dirty(Some(tx));
+                            tx.focus(kind.input_key(), false);
                         })
                         .child(text("×").font(label_style).color(palette.fg3)),
                 ),
@@ -752,7 +891,7 @@ fn address_field_control(
                 c.address_field_mut(kind).update_suggestions(&store, now_ms);
             }
         })
-        .on_input_change(move |app: &mut NormieApp, _tx| {
+        .on_input_change(move |app: &mut NormieApp, tx| {
             let now_ms = now_epoch_ms();
             let store = app.store.clone();
             if let Some(c) = app.composer.as_mut() {
@@ -761,6 +900,7 @@ fn address_field_control(
                 f.commit_separators();
                 f.update_suggestions(&store, now_ms);
             }
+            app.mark_composer_dirty(Some(tx));
         })
         .on_input_key(move |app: &mut NormieApp, ev, tx| {
             handle_address_input_key(app, kind, ev, tx)
@@ -770,7 +910,7 @@ fn address_field_control(
                 && !c.address_field_mut(kind).suggestions.is_empty()
                 && c.address_field_mut(kind).pick_selected_suggestion()
             {
-                app.version = app.version.wrapping_add(1);
+                app.mark_composer_dirty(Some(tx));
                 tx.focus(kind.input_key(), false);
                 return;
             }
@@ -841,9 +981,9 @@ fn suggestions_dropdown(
             .on_press_tx(move |app: &mut NormieApp, tx| {
                 if let Some(c) = app.composer.as_mut() {
                     c.address_field_mut(kind).add_chip(chosen.clone());
-                    app.version = app.version.wrapping_add(1);
-                    tx.focus(kind.input_key(), false);
                 }
+                app.mark_composer_dirty(Some(tx));
+                tx.focus(kind.input_key(), false);
             });
         if let Some(name) = addr.name.as_deref().filter(|n| !n.trim().is_empty()) {
             item = item
@@ -1047,6 +1187,20 @@ fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) 
         app.send_composer(Some(tx));
         return true;
     }
+    if ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Backspace {
+        app.discard_composer(Some(tx));
+        return true;
+    }
+    let is_attach = (ev.mods.cmd || matches!(ev.key, Key::Command(_)))
+        && ev.mods.shift
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && (matches!(ev.key, Key::Command(c) if c.eq_ignore_ascii_case(&'a'))
+            || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
+    if is_attach {
+        app.pick_composer_attachments(Some(tx));
+        return true;
+    }
     false
 }
 
@@ -1089,19 +1243,15 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 .child(text("Esc").font(mono_style).color(palette.fg2)),
         );
 
-    let mut from_control = el()
-        .key("composer-from-btn")
-        .grow(1.0)
-        .py(4.0)
-        .child(
-            text(if identities_count > 1 {
-                format!("{from_text} ▾")
-            } else {
-                from_text
-            })
-            .font(body_style)
-            .color(palette.fg),
-        );
+    let mut from_control = el().key("composer-from-btn").grow(1.0).py(4.0).child(
+        text(if identities_count > 1 {
+            format!("{from_text} ▾")
+        } else {
+            from_text
+        })
+        .font(body_style)
+        .color(palette.fg),
+    );
     if identities_count > 1 {
         from_control = from_control
             .role("button")
@@ -1153,9 +1303,10 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         );
     }
 
-    let mut fields = col()
-        .w_full()
-        .child(header_field_row("From", palette, label_style, from_control));
+    let mut fields =
+        col()
+            .w_full()
+            .child(header_field_row("From", palette, label_style, from_control));
 
     if composer.identity_picker_open && identities_count > 1 {
         let mut picker = col()
@@ -1179,12 +1330,17 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                     .px(10.0)
                     .py(5.0)
                     .radius(5.0)
-                    .fill(if active { palette.sel } else { Color::TRANSPARENT })
-                    .on_press(move |app: &mut NormieApp| {
+                    .fill(if active {
+                        palette.sel
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press_tx(move |app: &mut NormieApp, tx| {
                         let accounts = app.accounts.clone();
                         if let Some(c) = app.composer.as_mut() {
                             c.select_identity(idx, &accounts);
                         }
+                        app.mark_composer_dirty(Some(tx));
                     })
                     .child(
                         text(if active {
@@ -1193,7 +1349,11 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                             label
                         })
                         .font(label_style)
-                        .color(if active { palette.fg } else { palette.fg2 }),
+                        .color(if active {
+                            palette.fg
+                        } else {
+                            palette.fg2
+                        }),
                     ),
             );
         }
@@ -1272,6 +1432,9 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 c.active_address_field = None;
             }
         })
+        .on_input_change(|app: &mut NormieApp, tx| {
+            app.mark_composer_dirty(Some(tx));
+        })
         .on_submit(|_app: &mut NormieApp, tx| {
             tx.focus("composer-body", false);
         });
@@ -1281,25 +1444,6 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         label_style,
         subject_input,
     ));
-
-    if !composer.attachments.is_empty() {
-        let names = composer
-            .attachments
-            .iter()
-            .map(|a| a.filename.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        fields = fields.child(header_field_row(
-            "Files",
-            palette,
-            label_style,
-            text(names)
-                .key("composer-attachments")
-                .font(mono_style)
-                .color(palette.fg2)
-                .grow(1.0),
-        ));
-    }
 
     let mut body_input = text_input(&composer.body, body_style)
         .key("composer-body")
@@ -1316,7 +1460,10 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 c.active_address_field = None;
             }
         })
-        .on_input_key(|app: &mut NormieApp, ev, _tx| {
+        .on_input_change(|app: &mut NormieApp, tx| {
+            app.mark_composer_dirty(Some(tx));
+        })
+        .on_input_key(|app: &mut NormieApp, ev, tx| {
             if ev.key != Key::Tab || ev.mods.shift || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                 return false;
             }
@@ -1333,7 +1480,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             let replacement = m.snippet.text.clone();
             c.body.set_selection(m.start, m.end);
             c.body.insert(&replacement);
-            app.version = app.version.wrapping_add(1);
+            app.mark_composer_dirty(Some(tx));
             true
         })
         .on_submit(|app: &mut NormieApp, tx| {
@@ -1352,6 +1499,62 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .scroll(ScrollSpec::default())
         .child(body_input);
 
+    let attachments_strip = if composer.attachments.is_empty() && !composer.drop_hover {
+        None
+    } else {
+        let mut strip = row()
+            .key("composer-attachments")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(8.0)
+            .wrap()
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line);
+        for (idx, att) in composer.attachments.iter().enumerate() {
+            let size_bytes = att
+                .size_bytes
+                .unwrap_or_else(|| ((att.content_base64.len() * 3) / 4) as u64);
+            let size_label = format_attachment_size(size_bytes);
+            strip = strip.child(
+                row()
+                    .key(format!("composer-attachment-{idx}"))
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(palette.well)
+                    .border(1.0, palette.line)
+                    .child(text(&att.filename).font(label_style).color(palette.fg))
+                    .child(text(size_label).font(mono_style).color(palette.fg3))
+                    .child(
+                        el().key(format!("composer-attachment-remove-{idx}"))
+                            .role("button")
+                            .label(format!("Remove {}", att.filename))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .on_press_tx(move |app: &mut NormieApp, tx| {
+                                app.remove_composer_attachment(idx, Some(tx));
+                            })
+                            .child(text("×").font(label_style).color(palette.fg2)),
+                    ),
+            );
+        }
+        if composer.drop_hover {
+            strip = strip.child(
+                text("Drop files to attach")
+                    .key("composer-drop-hint")
+                    .font(mono_style)
+                    .color(palette.accent),
+            );
+        }
+        Some(strip)
+    };
+
     let status_el = if let Some(err) = &composer.error {
         text(err)
             .key("composer-error")
@@ -1364,7 +1567,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             })
             .grow(1.0)
     } else {
-        text("Markdown · ;name ⇥ snippet · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · Esc Close")
+        text("Markdown · ;name ⇥ snippet · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · ⌘⇧A Attach · Esc Draft")
             .font(mono_style)
             .color(palette.fg3)
             .grow(1.0)
@@ -1384,6 +1587,22 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             row()
                 .gap(8.0)
                 .center_y()
+                .child(
+                    el().key("composer-attach-btn")
+                        .role("button")
+                        .label("Attach")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            app.pick_composer_attachments(Some(tx));
+                        })
+                        .child(text("Attach").font(label_style).color(palette.fg2)),
+                )
                 .child(
                     el().key("composer-snippets-btn")
                         .role("button")
@@ -1432,7 +1651,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                         .fill(palette.well)
                         .border(1.0, palette.line)
                         .on_press_tx(|app: &mut NormieApp, tx| {
-                            app.close_composer(Some(tx));
+                            app.discard_composer(Some(tx));
                         })
                         .child(text("Discard").font(label_style).color(palette.fg2)),
                 )
@@ -1485,6 +1704,11 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 ),
         );
 
+    let border_color = if composer.drop_hover {
+        palette.accent
+    } else {
+        palette.line2
+    };
     let mut dialog = col()
         .key("composer-modal")
         .role("dialog")
@@ -1492,7 +1716,16 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .w(680.0)
         .radius(12.0)
         .fill(palette.paper)
-        .border(1.0, palette.line2)
+        .border(if composer.drop_hover { 2.0 } else { 1.0 }, border_color)
+        .hit()
+        .on_drop_hover(|app: &mut NormieApp, over, _| {
+            if let Some(c) = app.composer.as_mut() {
+                c.drop_hover = over;
+            }
+        })
+        .on_drop_files(|app: &mut NormieApp, paths, tx| {
+            app.attach_composer_paths(paths, Some(tx));
+        })
         .modal_tx(true, |app: &mut NormieApp, tx| {
             app.close_composer(Some(tx));
         })
@@ -1538,7 +1771,9 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             );
         dialog = dialog.child(reminder_line);
     }
-
+    if let Some(strip) = attachments_strip {
+        dialog = dialog.child(strip);
+    }
     if composer.snippet_picker_open {
         dialog = dialog.child(snippet_picker_view(
             state,
@@ -1549,7 +1784,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             mono_style,
         ));
     }
-    dialog = dialog.child(footer);
+    let dialog = dialog.child(footer);
 
     el().key("composer-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

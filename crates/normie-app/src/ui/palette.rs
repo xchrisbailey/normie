@@ -49,7 +49,21 @@ pub fn filtered_items(app: &NormieApp) -> Vec<PaletteItem> {
             .collect();
         return rank_items(&app.palette.query.text, &items, 50);
     }
-    let items = action_items(&app.actions, app.active_context());
+    let mut items = action_items(&app.actions, app.active_context());
+    for d in &app.drafts {
+        let subj = d.subject.trim();
+        let title = if subj.is_empty() {
+            "(no subject)"
+        } else {
+            subj
+        };
+        items.push(PaletteItem {
+            id: format!("draft:{}", d.id),
+            name: format!("Draft: {title}"),
+            keywords: Some(format!("draft {}", d.to)),
+            hint: (!d.to.trim().is_empty()).then(|| d.to.clone()),
+        });
+    }
     rank_items(&app.palette.query.text, &items, 50)
 }
 

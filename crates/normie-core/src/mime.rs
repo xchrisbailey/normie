@@ -5,7 +5,9 @@ use crate::domain::{Address, AttachmentInfo, AttachmentPayload, parse_addresses}
 use crate::reply::Original;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mail_parser::{HeaderName, Mailbox as MpMailbox, Message, MessageParser, MessagePart, PartKind};
+use mail_parser::{
+    HeaderName, Mailbox as MpMailbox, Message, MessageParser, MessagePart, PartKind,
+};
 use std::collections::HashMap;
 
 /// Maximum total inline image bytes embedded as `data:` URIs per message (8 MiB).
@@ -376,11 +378,15 @@ pub fn parse_original_from_raw(raw: &[u8], with_attachments: bool) -> Option<Ori
                     return None;
                 }
                 let filename = part_filename(&part, index);
-                let content_base64 = STANDARD.encode(part.decoded().as_ref());
+                let decoded = part.decoded();
+                let size_bytes = Some(decoded.len() as u64);
+                let content_base64 = STANDARD.encode(decoded.as_ref());
                 Some(AttachmentPayload {
                     filename,
                     content_type,
                     content_base64,
+                    path: None,
+                    size_bytes,
                 })
             })
             .collect()

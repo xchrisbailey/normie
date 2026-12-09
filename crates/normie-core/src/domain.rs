@@ -500,12 +500,73 @@ pub fn generate_message_id(from_address: &str, now_ms: i64, seq: u64) -> String 
 }
 
 /// An attachment payload stored with a draft or outgoing message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentPayload {
     pub filename: String,
     pub content_type: String,
+    #[serde(default, alias = "content")]
     pub content_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Editable draft content saved as the user composes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftContent {
+    pub account_id: AccountId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Address>,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentPayload>,
+}
+
+/// Summary of a saved draft shown in the Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSummary {
+    pub id: i64,
+    pub account_id: AccountId,
+    pub subject: String,
+    pub to: String,
+    pub updated_at: i64,
+}
+
+/// A draft whose latest local version has not yet synced to the server Drafts mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftToSync {
+    pub id: i64,
+    pub updated_at: i64,
+    pub message_id: String,
+    pub content: DraftContent,
+}
+
+/// A superseded or discarded server draft copy queued for `UID EXPUNGE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftDeletion {
+    pub id: i64,
+    pub account_id: AccountId,
+    pub mailbox: String,
+    pub uid: u32,
 }
 
 /// A message composed by the user waiting in the `Outbox` or ready to send.

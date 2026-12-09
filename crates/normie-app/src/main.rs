@@ -216,6 +216,12 @@ fn main() -> ExitCode {
             mgr_req.trigger_replay(account_id);
         }) as Arc<dyn Fn(&str) + Send + Sync>
     });
+    let drafts_requester = account_manager.as_ref().map(|mgr| {
+        let mgr_req = mgr.clone();
+        Arc::new(move |account_id: &str| {
+            mgr_req.trigger_drafts(account_id);
+        }) as Arc<dyn Fn(&str) + Send + Sync>
+    });
 
     let startup_records = startup_accounts.records.clone();
 
@@ -254,6 +260,9 @@ fn main() -> ExitCode {
         }
         if let Some(req) = replay_requester {
             normie = normie.with_replay_requester(req);
+        }
+        if let Some(req) = drafts_requester {
+            normie = normie.with_drafts_requester(req);
         }
         normie.reload_keymap_from_path(&keymap_path);
         normie

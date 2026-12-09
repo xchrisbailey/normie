@@ -174,6 +174,7 @@ fn forward_clears_recipients_builds_forwarded_block_and_keeps_attachments() {
         filename: "spec.pdf".to_string(),
         content_type: "application/pdf".to_string(),
         content_base64: "JVBERg==".to_string(),
+        ..Default::default()
     };
     let original = Original {
         message_id: Some("<fwd-1@example.com>".to_string()),

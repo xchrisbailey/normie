@@ -262,6 +262,9 @@ pub trait AsyncMailProvider: Send + Sync {
         flags: &[String],
     ) -> Result<Option<u32>, SyncError>;
 
+    /// Marks `uids` as `\Deleted` and expunges them from `mailbox`.
+    async fn delete_messages(&mut self, mailbox: &str, uids: &[u32]) -> Result<(), SyncError>;
+
     /// Creates a mailbox on the server.
     async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError>;
 
@@ -584,6 +587,16 @@ impl AsyncMailProvider for FakeMailProvider {
             return Err(SyncError::NotConnected);
         }
         Ok(None)
+    }
+
+    async fn delete_messages(&mut self, mailbox: &str, uids: &[u32]) -> Result<(), SyncError> {
+        if !self.connected {
+            return Err(SyncError::NotConnected);
+        }
+        for uid in uids {
+            self.raw_messages.remove(&(mailbox.to_string(), *uid));
+        }
+        Ok(())
     }
 
     async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError> {

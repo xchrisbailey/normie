@@ -156,6 +156,43 @@ pub fn build_mime(
     message_id: &str,
     date_secs: Option<i64>,
 ) -> Result<BuiltMessage, SmtpError> {
+    build_mime_inner(message, message_id, date_secs, true)
+}
+
+/// Builds an RFC 5322 MIME message for a draft (`APPEND` to Drafts), allowing empty recipients.
+pub fn build_draft_mime(
+    message: &OutgoingMessage,
+    message_id: &str,
+    date_secs: Option<i64>,
+) -> Result<BuiltMessage, SmtpError> {
+    build_mime_inner(message, message_id, date_secs, false)
+}
+
+fn attachment_bytes(att: &normie_core::domain::AttachmentPayload) -> Result<Vec<u8>, SmtpError> {
+    if !att.content_base64.trim().is_empty() {
+        return base64::engine::general_purpose::STANDARD
+            .decode(att.content_base64.trim())
+            .map_err(|e| {
+                SmtpError::Build(format!("invalid base64 attachment {}: {e}", att.filename))
+            });
+    }
+    if let Some(ref path) = att.path {
+        return std::fs::read(path).map_err(|e| {
+            SmtpError::Build(format!(
+                "failed to read attachment {} ({path}): {e}",
+                att.filename
+            ))
+        });
+    }
+    Ok(Vec::new())
+}
+
+fn build_mime_inner(
+    message: &OutgoingMessage,
+    message_id: &str,
+    date_secs: Option<i64>,
+    require_recipients: bool,
+) -> Result<BuiltMessage, SmtpError> {
     let from_addr = message.from.address.trim();
     if from_addr.is_empty() {
         return Err(SmtpError::Build("sender address is empty".to_string()));
@@ -177,7 +214,7 @@ pub fn build_mime(
             envelope_to.push(trimmed.to_string());
         }
     }
-    if envelope_to.is_empty() {
+    if require_recipients && envelope_to.is_empty() {
         return Err(SmtpError::Build("no recipients specified".to_string()));
     }
 
@@ -222,11 +259,7 @@ pub fn build_mime(
     builder = builder.text_body(message.body.as_str()).html_body(html);
 
     for att in &message.attachments {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(att.content_base64.trim())
-            .map_err(|e| {
-                SmtpError::Build(format!("invalid base64 attachment {}: {e}", att.filename))
-            })?;
+        let bytes = attachment_bytes(att)?;
         builder = builder.attachment(att.content_type.as_str(), att.filename.as_str(), bytes);
     }
 

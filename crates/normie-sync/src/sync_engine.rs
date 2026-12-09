@@ -4,9 +4,10 @@ use crate::mime::extract_text;
 use crate::provider::{
     AsyncMailProvider, ChangesOptions, ServerQuery, SyncError, search_server_with_async_provider,
 };
+use crate::smtp::build_draft_mime;
 use normie_core::domain::{
-    AccountId, AccountKind, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole, PendingStatus,
-    RemoteHeader, SNOOZED_LABEL,
+    AccountId, AccountKind, Address, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole,
+    OutgoingMessage, PendingStatus, RemoteHeader, SNOOZED_LABEL, parse_addresses,
 };
 use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
 use std::collections::HashSet;
@@ -43,6 +44,13 @@ pub struct ReplayOutcome {
     pub had_rejection: bool,
     pub had_transient_failure: bool,
     pub next_send_at: Option<i64>,
+}
+
+/// Summary returned by [`SyncEngine::sync_drafts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DraftSyncOutcome {
+    pub uploaded: usize,
+    pub deleted: usize,
 }
 
 /// Callback invoked when an `Account`'s sync status changes.
@@ -85,6 +93,7 @@ pub struct SyncEngineConfig {
     pub body_batch: usize,
     pub poll_interval: Duration,
     pub debounce: Duration,
+    pub draft_debounce: Duration,
     pub backoff_base: Duration,
 }
 
@@ -100,6 +109,7 @@ impl SyncEngineConfig {
             body_batch: 25,
             poll_interval: Duration::from_secs(120),
             debounce: Duration::from_millis(250),
+            draft_debounce: Duration::from_millis(3000),
             backoff_base: Duration::from_secs(1),
         }
     }
@@ -117,6 +127,7 @@ pub struct SyncEngineHandle {
     stop_tx: watch::Sender<bool>,
     wake: Arc<Notify>,
     wake_replay: Arc<Notify>,
+    wake_drafts: Arc<Notify>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -131,11 +142,17 @@ impl SyncEngineHandle {
         self.wake_replay.notify_one();
     }
 
+    /// Requests a debounced Drafts mailbox sync (`APPEND` + `UID EXPUNGE`) for this `Account`.
+    pub fn trigger_drafts(&self) {
+        self.wake_drafts.notify_one();
+    }
+
     /// Gracefully stops the background sync and `IDLE` watcher tasks.
     pub async fn stop(self) {
         let _ = self.stop_tx.send(true);
         self.wake.notify_waiters();
         self.wake_replay.notify_waiters();
+        self.wake_drafts.notify_waiters();
         if let Some(handle) = self.task.lock().await.take() {
             let _ = handle.await;
         }
@@ -394,6 +411,82 @@ impl SyncEngine {
             out.push(snoozed);
         }
         out
+    }
+
+    /// Syncs dirty local drafts to the server Drafts mailbox (`APPEND` + `APPENDUID`) and
+    /// expunges superseded or discarded server draft copies (`UID EXPUNGE`).
+    pub async fn sync_drafts(&self) -> Result<DraftSyncOutcome, SyncError> {
+        let drafts_mailbox = {
+            let meta = self.state.lock().await;
+            meta.mailboxes
+                .iter()
+                .find(|m| m.role == Some(MailboxRole::Drafts))
+                .map(|m| m.path.clone())
+        };
+        let Some(drafts_path) = drafts_mailbox else {
+            return Ok(DraftSyncOutcome::default());
+        };
+
+        let mut outcome = DraftSyncOutcome::default();
+        let to_sync = self
+            .store
+            .drafts_to_sync(&self.cfg.account_id)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+
+        let draft_flags = vec!["\\Draft".to_string(), "\\Seen".to_string()];
+        let now_secs = current_epoch_ms() / 1000;
+        for draft in to_sync {
+            let c = &draft.content;
+            let message = OutgoingMessage {
+                account_id: self.cfg.account_id.clone(),
+                from: c.from.clone().unwrap_or_else(|| Address {
+                    name: None,
+                    address: self.cfg.email.clone(),
+                }),
+                to: parse_addresses(&c.to).addresses,
+                cc: parse_addresses(&c.cc).addresses,
+                bcc: parse_addresses(&c.bcc).addresses,
+                subject: c.subject.clone(),
+                body: c.body.clone(),
+                in_reply_to: c.in_reply_to.clone(),
+                references: c.references.clone(),
+                attachments: c.attachments.clone(),
+                remind_at: None,
+            };
+            let built = build_draft_mime(&message, &draft.message_id, Some(now_secs))
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            let uid = {
+                let mut prov = self.provider.lock().await;
+                prov.append(&drafts_path, &built.raw, &draft_flags).await?
+            };
+            self.store
+                .mark_draft_synced(
+                    draft.id,
+                    &self.cfg.account_id,
+                    draft.updated_at,
+                    &drafts_path,
+                    uid,
+                )
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            outcome.uploaded += 1;
+        }
+
+        let deletions = self
+            .store
+            .draft_deletions(&self.cfg.account_id)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        for del in deletions {
+            {
+                let mut prov = self.provider.lock().await;
+                prov.delete_messages(&del.mailbox, &[del.uid]).await?;
+            }
+            self.store
+                .mark_draft_deleted(del.id)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            outcome.deleted += 1;
+        }
+
+        Ok(outcome)
     }
 
     /// Connects the provider, records the `Account`, identities, and mailboxes in SQLite,
@@ -730,8 +823,10 @@ impl SyncEngine {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let wake = Arc::new(Notify::new());
         let wake_replay = Arc::new(Notify::new());
+        let wake_drafts = Arc::new(Notify::new());
         let wake_loop = Arc::clone(&wake);
         let wake_replay_loop = Arc::clone(&wake_replay);
+        let wake_drafts_loop = Arc::clone(&wake_drafts);
         let engine = Arc::clone(&self);
 
         let task = tokio::spawn(async move {
@@ -808,6 +903,19 @@ impl SyncEngine {
 
             let mut replay_failures = 0u32;
             let mut replay_deadline: Option<tokio::time::Instant> = None;
+            let mut drafts_deadline: Option<tokio::time::Instant> = {
+                let has_pending_drafts = !engine
+                    .store
+                    .drafts_to_sync(&engine.cfg.account_id)
+                    .unwrap_or_default()
+                    .is_empty()
+                    || !engine
+                        .store
+                        .draft_deletions(&engine.cfg.account_id)
+                        .unwrap_or_default()
+                        .is_empty();
+                has_pending_drafts.then(|| tokio::time::Instant::now() + engine.cfg.draft_debounce)
+            };
 
             let arm_next_hold =
                 |engine: &SyncEngine, deadline: &mut Option<tokio::time::Instant>| {
@@ -822,6 +930,12 @@ impl SyncEngine {
             loop {
                 let sleep_until_replay = async {
                     match replay_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let sleep_until_drafts = async {
+                    match drafts_deadline {
                         Some(dl) => tokio::time::sleep_until(dl).await,
                         None => std::future::pending::<()>().await,
                     }
@@ -860,6 +974,18 @@ impl SyncEngine {
                     _ = wake_replay_loop.notified() => {
                         run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
                     }
+                    _ = wake_drafts_loop.notified() => {
+                        drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.draft_debounce);
+                    }
+                    _ = sleep_until_drafts => {
+                        drafts_deadline = None;
+                        if engine.sync_drafts().await.is_err() && !*stop_rx.borrow() {
+                            engine.reconnect(&stop_rx).await;
+                            if engine.sync_drafts().await.is_err() {
+                                drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.backoff_base);
+                            }
+                        }
+                    }
                     _ = sleep_until_replay => {
                         replay_deadline = None;
                         run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
@@ -869,6 +995,7 @@ impl SyncEngine {
                             engine.reconnect(&stop_rx).await;
                             let _ = engine.sync_once().await;
                         }
+                        let _ = engine.sync_drafts().await;
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
@@ -885,6 +1012,7 @@ impl SyncEngine {
             stop_tx,
             wake,
             wake_replay,
+            wake_drafts,
             task: Mutex::new(Some(task)),
         }
     }

@@ -4,7 +4,8 @@ use normie_core::domain::{Address, AttachmentPayload, OutgoingMessage};
 use normie_sync::imap_provider::StaticTokenProvider;
 use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};
 use normie_sync::smtp::{
-    MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity, SmtpSender, build_mime, markdown_to_html,
+    MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity, SmtpSender, build_draft_mime,
+    build_mime, markdown_to_html,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +40,7 @@ fn sample_message() -> OutgoingMessage {
             filename: "note.txt".to_string(),
             content_type: "text/plain".to_string(),
             content_base64: base64::engine::general_purpose::STANDARD.encode(b"attachment bytes"),
+            ..Default::default()
         }],
         remind_at: None,
     }
@@ -195,4 +197,62 @@ async fn smtp_classifies_5xx_permanent_vs_4xx_transient_errors() {
     }
     let err_4xx = transport.send(&built).await.unwrap_err();
     assert!(!err_4xx.is_permanent(), "expected 451 transient: {err_4xx}");
+}
+
+#[tokio::test]
+async fn build_draft_mime_allows_empty_recipients_and_smtp_transmits_path_and_base64_attachments() {
+    let tmp_dir = std::env::temp_dir().join(format!("normie-smtp-att-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pdf_path = tmp_dir.join("invoice.pdf");
+    let pdf_bytes = b"%PDF-1.4\nhello attachment\n";
+    std::fs::write(&pdf_path, pdf_bytes).unwrap();
+
+    // Draft with no recipients yet still builds valid MIME
+    let mut draft_msg = sample_message();
+    draft_msg.to.clear();
+    draft_msg.cc.clear();
+    draft_msg.bcc.clear();
+    let draft_built =
+        build_draft_mime(&draft_msg, "<draft-1@example.com>", Some(1_700_000_000)).unwrap();
+    let parsed_draft = MessageParser::default().parse(&draft_built.raw).unwrap();
+    assert_eq!(parsed_draft.subject(), Some("Markdown + Bcc test"));
+    assert_eq!(parsed_draft.attachments().count(), 1);
+
+    // Outgoing message with both inline base64 and file-path-backed attachments transmits over SMTP
+    let mut msg = sample_message();
+    msg.attachments.push(AttachmentPayload {
+        filename: "invoice.pdf".to_string(),
+        content_type: "application/pdf".to_string(),
+        content_base64: String::new(),
+        path: Some(pdf_path.to_string_lossy().to_string()),
+        size_bytes: Some(pdf_bytes.len() as u64),
+    });
+
+    let server = MockSmtpServer::start(MockSmtpConfig::default())
+        .await
+        .unwrap();
+    let transport = MailSendTransport::new(SmtpConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: SmtpSecurity::Plaintext,
+        auth: SmtpAuth::None,
+        tls_config: None,
+        timeout: Duration::from_secs(5),
+    });
+    let built = build_mime(&msg, "<msg-att@example.com>", Some(1_700_000_000)).unwrap();
+    transport.send(&built).await.unwrap();
+
+    let state = server.state().lock().await;
+    assert_eq!(state.received.len(), 1);
+    let parsed = MessageParser::default()
+        .parse(&state.received[0].raw_data)
+        .unwrap();
+    let atts: Vec<_> = parsed.attachments().collect();
+    assert_eq!(atts.len(), 2);
+    assert_eq!(atts[0].attachment_name(), Some("note.txt"));
+    assert_eq!(atts[0].decoded().as_ref(), b"attachment bytes");
+    assert_eq!(atts[1].attachment_name(), Some("invoice.pdf"));
+    assert_eq!(atts[1].decoded().as_ref(), pdf_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

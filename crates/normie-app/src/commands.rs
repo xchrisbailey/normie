@@ -220,6 +220,15 @@ pub fn dispatch_first_matching(app: &mut NormieApp, ids: &[String], tx: Option<&
 
 /// Central command dispatch path used uniformly by keyboard shortcuts, Command Palette, and macOS menus.
 pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) -> bool {
+    if let Some(raw_id) = id.strip_prefix("draft:")
+        && let Ok(draft_id) = raw_id.parse::<i64>()
+    {
+        let opened = app.open_draft(draft_id, tx);
+        if opened {
+            app.last_command = Some(id.to_string());
+        }
+        return opened;
+    }
     if !is_action_id(id) {
         return false;
     }

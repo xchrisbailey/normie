@@ -872,6 +872,15 @@ impl AccountManager {
         }
     }
 
+    /// Triggers debounced server Drafts sync (`APPEND` + `UID EXPUNGE`) on `account_id`'s live engine.
+    pub fn trigger_drafts(&self, account_id: &str) {
+        if let Ok(guard) = self.inner.sync_handles.lock()
+            && let Some(handle) = guard.get(account_id)
+        {
+            handle.trigger_drafts();
+        }
+    }
+
     /// Registers an externally spawned [`SyncEngineHandle`] for `account_id`.
     pub async fn register_sync_handle(&self, account_id: &str, handle: SyncEngineHandle) {
         let prev = {
@@ -937,9 +946,13 @@ impl AccountManager {
         )?;
         if let Ok(guard) = self.inner.smtp_router.lock()
             && let Some(ref router) = *guard
-            && let Ok(smtp_cfg) = self.smtp_config_for_record(record, google_client, Some(sign_in_cb))
+            && let Ok(smtp_cfg) =
+                self.smtp_config_for_record(record, google_client, Some(sign_in_cb))
         {
-            router.insert(record.id.clone(), Arc::new(MailSendTransport::new(smtp_cfg)));
+            router.insert(
+                record.id.clone(),
+                Arc::new(MailSendTransport::new(smtp_cfg)),
+            );
         }
         let engine = Arc::new(SyncEngine::new(
             eng_cfg,

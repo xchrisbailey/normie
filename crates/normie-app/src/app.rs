@@ -1,6 +1,9 @@
 //! Application state, bundled fonts, theme resolution, Reader lifecycle, and command routing.
 
-use crate::attachments::{AttachmentError, AttachmentService, safe_filename};
+use crate::attachments::{
+    AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, load_attachment_payload,
+    safe_filename,
+};
 use crate::commands::{
     active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
     token_of_key_event,
@@ -24,8 +27,8 @@ use normie_core::config::{
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
-    Account, AccountId, AccountKind, AccountStatus, Address, Identity, OutboxItem, OutboxState,
-    PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
+    Account, AccountId, AccountKind, AccountStatus, Address, DraftSummary, Identity, OutboxItem,
+    OutboxState, PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
@@ -61,7 +64,7 @@ use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
     AccountSyncStatus, ChangeRollbackNotice, SyncEngineConfig, SyncObserver,
 };
-use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx};
+use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx, WakeKey};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -75,6 +78,10 @@ pub const INBOX_LIMIT: usize = 5000;
 pub const PREFETCH_RADIUS: usize = 4;
 /// Default undo-send hold window in milliseconds (5 seconds).
 pub const DEFAULT_UNDO_SEND_MS: i64 = 5_000;
+/// Default debounce delay before autosaving Composer edits to SQLite (800 ms).
+pub const DEFAULT_DRAFT_SAVE_MS: u64 = 800;
+/// Coalesced Rune [`WakeKey`] used for debounced Composer draft autosave.
+const DRAFT_AUTOSAVE_WAKE: WakeKey = WakeKey::new(169);
 
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
@@ -533,6 +540,9 @@ pub struct NormieApp {
     pub reader_host: ReaderHost,
     pub composer: Option<ComposerState>,
     pub when_picker: WhenPickerState,
+    pub drafts: Vec<DraftSummary>,
+    pub draft_save_ms: u64,
+    pub drafts_requester: Option<ReplayRequester>,
     pub outbox_items: Vec<OutboxItem>,
     pub undo_send_ms: i64,
     pub outbox_clock_ms: i64,
@@ -589,6 +599,7 @@ impl NormieApp {
         let all_rows = store.unified_inbox(INBOX_LIMIT)?;
         let pending_status = store.pending_status().unwrap_or_default();
         let outbox_items = store.list_outbox().unwrap_or_default();
+        let drafts = store.list_drafts().unwrap_or_default();
         let prefetcher = ReaderPrefetcher::new(store.clone());
         let appearance = appearance.normalize();
         let theme_store = ThemeStore::new(user_themes_dir);
@@ -671,6 +682,9 @@ impl NormieApp {
             reader_host: ReaderHost::new(),
             composer: None,
             when_picker: WhenPickerState::default(),
+            drafts,
+            draft_save_ms: DEFAULT_DRAFT_SAVE_MS,
+            drafts_requester: None,
             outbox_items,
             undo_send_ms: DEFAULT_UNDO_SEND_MS,
             outbox_clock_ms: current_epoch_ms(),
@@ -831,6 +845,18 @@ impl NormieApp {
     /// Configures the `Outbox` undo-send hold window in milliseconds.
     pub fn with_undo_send_ms(mut self, undo_send_ms: i64) -> Self {
         self.undo_send_ms = undo_send_ms.max(0);
+        self
+    }
+
+    /// Configures the debounced SQLite draft autosave delay in milliseconds.
+    pub fn with_draft_save_ms(mut self, draft_save_ms: u64) -> Self {
+        self.draft_save_ms = draft_save_ms;
+        self
+    }
+
+    /// Attaches a callback invoked whenever local drafts change and server Drafts sync should run.
+    pub fn with_drafts_requester(mut self, requester: ReplayRequester) -> Self {
+        self.drafts_requester = Some(requester);
         self
     }
 
@@ -2268,14 +2294,216 @@ impl NormieApp {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// Closes the Composer overlay cleanly and restores Reader `WKWebView` focus if active.
+    /// Marks the active Composer draft dirty and arms the debounced SQLite autosave timer.
+    pub fn mark_composer_dirty(&mut self, tx: Option<&mut Tx>) {
+        let delay = Duration::from_millis(self.draft_save_ms);
+        let due_clock = tx.as_ref().map(|t| t.clock() + delay.as_secs_f64());
+        if let Some(c) = self.composer.as_mut() {
+            c.dirty = true;
+            c.autosave_due_clock = due_clock;
+        }
+        if let Some(tx) = tx {
+            tx.wake_after_key(DRAFT_AUTOSAVE_WAKE, delay);
+        }
+    }
+
+    /// Persists any dirty Composer edits to SQLite immediately and notifies background Drafts sync.
+    pub fn flush_composer_draft(&mut self) -> Option<i64> {
+        let (draft_id, dirty, content) = {
+            let c = self.composer.as_ref()?;
+            (c.draft_id, c.dirty, c.to_draft_content())
+        };
+        if !dirty {
+            return draft_id;
+        }
+        if content.account_id.trim().is_empty() {
+            return draft_id;
+        }
+        let now_ms = current_epoch_ms();
+        let Ok(saved_id) = self.store.save_draft(draft_id, &content, now_ms) else {
+            return draft_id;
+        };
+        if let Some(c) = self.composer.as_mut() {
+            c.draft_id = Some(saved_id);
+            c.dirty = false;
+            c.autosave_due_clock = None;
+        }
+        self.drafts = self.store.list_drafts().unwrap_or_default();
+        if let Some(ref req) = self.drafts_requester {
+            req(&content.account_id);
+        }
+        self.version = self.version.wrapping_add(1);
+        Some(saved_id)
+    }
+
+    /// Checks whether the debounced Composer draft autosave deadline has elapsed.
+    pub fn poll_draft_autosave(&mut self, tx: &mut Tx) -> bool {
+        let Some(ref composer) = self.composer else {
+            return false;
+        };
+        if !composer.dirty {
+            return false;
+        }
+        let Some(due) = composer.autosave_due_clock else {
+            return false;
+        };
+        if tx.clock() + 1e-9 >= due {
+            let _ = self.flush_composer_draft();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reopens a saved draft from SQLite inside the Composer.
+    pub fn open_draft(&mut self, draft_id: i64, _tx: Option<&mut Tx>) -> bool {
+        let Ok(Some(content)) = self.store.get_draft(draft_id) else {
+            self.drafts = self.store.list_drafts().unwrap_or_default();
+            self.push_toast(ToastKind::Note, "That draft is gone.");
+            return false;
+        };
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.key_help_open = false;
+        self.composer = Some(ComposerState::from_draft(
+            draft_id,
+            &content,
+            &self.accounts,
+        ));
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Attaches one or more local file paths to the active Composer.
+    pub fn attach_composer_paths(&mut self, paths: &[PathBuf], tx: Option<&mut Tx>) -> usize {
+        if self.composer.is_none() || paths.is_empty() {
+            if let Some(c) = self.composer.as_mut() {
+                c.drop_hover = false;
+            }
+            return 0;
+        }
+        let current_bytes: usize = self
+            .composer
+            .as_ref()
+            .map(|c| {
+                c.attachments
+                    .iter()
+                    .map(|a| a.size_bytes.unwrap_or(0) as usize)
+                    .sum()
+            })
+            .unwrap_or(0);
+        let mut total_bytes = current_bytes;
+        let mut added = 0usize;
+        let mut first_err: Option<String> = None;
+        let mut new_payloads = Vec::new();
+        for path in paths {
+            match load_attachment_payload(path) {
+                Ok(payload) => {
+                    let size = payload.size_bytes.unwrap_or(0) as usize;
+                    if total_bytes + size > MAX_ATTACHMENT_BYTES {
+                        first_err.get_or_insert_with(|| {
+                            "Attachments exceed the 25 MB limit.".to_string()
+                        });
+                        break;
+                    }
+                    total_bytes += size;
+                    new_payloads.push(payload);
+                    added += 1;
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(c) = self.composer.as_mut() {
+            c.drop_hover = false;
+            c.attachments.extend(new_payloads);
+            c.error = first_err;
+        }
+        if added > 0 {
+            self.mark_composer_dirty(tx);
+        }
+        self.version = self.version.wrapping_add(1);
+        added
+    }
+
+    /// Opens the native file chooser (`NSOpenPanel` / test stub) and attaches selected files.
+    pub fn pick_composer_attachments(&mut self, tx: Option<&mut Tx>) -> usize {
+        if self.composer.is_none() {
+            return 0;
+        }
+        match self.attachments.choose_attachments() {
+            Ok(paths) => self.attach_composer_paths(&paths, tx),
+            Err(err) => {
+                if let Some(c) = self.composer.as_mut() {
+                    c.error = Some(err);
+                }
+                self.version = self.version.wrapping_add(1);
+                0
+            }
+        }
+    }
+
+    /// Removes attachment at `index` from the active Composer.
+    pub fn remove_composer_attachment(&mut self, index: usize, tx: Option<&mut Tx>) -> bool {
+        let Some(c) = self.composer.as_mut() else {
+            return false;
+        };
+        if index >= c.attachments.len() {
+            return false;
+        }
+        c.attachments.remove(index);
+        c.error = None;
+        self.mark_composer_dirty(tx);
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Discards the active Composer draft from SQLite (and queues server Drafts deletion) and closes Composer.
+    pub fn discard_composer(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(composer) = self.composer.take() else {
+            return false;
+        };
+        if let Some(draft_id) = composer.draft_id
+            && let Ok(Some(account_id)) = self.store.delete_draft(draft_id)
+            && let Some(ref req) = self.drafts_requester
+        {
+            req(&account_id);
+        }
+        self.drafts = self.store.list_drafts().unwrap_or_default();
+        self.resolver.reset();
+        if composer.draft_id.is_some()
+            || !composer.to.chips.is_empty()
+            || !composer.to.input.text.trim().is_empty()
+            || !composer.subject.text.trim().is_empty()
+            || !composer.body.text.trim().is_empty()
+            || !composer.attachments.is_empty()
+        {
+            self.push_toast(ToastKind::Note, "Draft discarded");
+        }
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx {
+            tx.cancel_wake(DRAFT_AUTOSAVE_WAKE);
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+        true
+    }
+
+    /// Closes the Composer overlay cleanly, saving any dirty draft and restoring Reader `WKWebView` focus.
     pub fn close_composer(&mut self, tx: Option<&mut Tx>) {
-        if self.composer.take().is_none() {
+        if self.composer.is_none() {
             return;
         }
+        let _ = self.flush_composer_draft();
+        self.composer = None;
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx {
+            tx.cancel_wake(DRAFT_AUTOSAVE_WAKE);
             tx.blur();
             if self.reader.is_some() && !self.reader_host.native_view.in_window() {
                 tx.wake_after(Duration::from_millis(16));
@@ -2294,6 +2522,7 @@ impl NormieApp {
         let Some(ref composer) = self.composer else {
             return false;
         };
+        let draft_id = composer.draft_id;
         let msg = match composer.to_outgoing() {
             Ok(m) => m,
             Err(err) => {
@@ -2325,6 +2554,14 @@ impl NormieApp {
             return false;
         }
 
+        if let Some(id) = draft_id
+            && let Ok(Some(account_id)) = self.store.delete_draft(id)
+            && let Some(ref req) = self.drafts_requester
+        {
+            req(&account_id);
+        }
+        self.drafts = self.store.list_drafts().unwrap_or_default();
+
         self.outbox_clock_ms = now_ms;
         let mut sent_recipients = Vec::with_capacity(msg.to.len() + msg.cc.len() + msg.bcc.len());
         sent_recipients.extend(msg.to.iter().cloned());
@@ -2340,6 +2577,7 @@ impl NormieApp {
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx {
+            tx.cancel_wake(DRAFT_AUTOSAVE_WAKE);
             tx.blur();
             if self.reader.is_some() && !self.reader_host.native_view.in_window() {
                 tx.wake_after(Duration::from_millis(16));
@@ -2470,14 +2708,16 @@ impl NormieApp {
         composer.snippet_query.clear();
         composer.snippet_selected = 0;
         composer.body.insert(&snippet_text);
-        self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx {
             tx.focus("composer-body", false);
+            self.mark_composer_dirty(Some(tx));
+        } else {
+            self.mark_composer_dirty(None);
         }
         true
     }
     /// Cancels an `Outbox` item within its hold window (or failed state) and reopens it in Composer.
-    pub fn undo_outbox_send(&mut self, item_id: Option<i64>, _tx: Option<&mut Tx>) -> bool {
+    pub fn undo_outbox_send(&mut self, item_id: Option<i64>, tx: Option<&mut Tx>) -> bool {
         let target_id = item_id.or_else(|| {
             self.outbox_items
                 .iter()
@@ -2500,6 +2740,7 @@ impl NormieApp {
         self.palette.open = false;
         self.key_help_open = false;
         self.composer = Some(ComposerState::from_outgoing(&msg, &self.accounts));
+        self.mark_composer_dirty(tx);
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
@@ -2559,6 +2800,7 @@ impl NormieApp {
         self.palette.query.clear();
         self.palette.selected = 0;
         if self.palette.open {
+            self.drafts = self.store.list_drafts().unwrap_or_default();
             self.reader_host.resign_focus();
             self.label_picker.open = false;
             self.label_picker.query.clear();
@@ -3526,6 +3768,25 @@ impl NormieApp {
                 self.send_composer(tx);
                 return true;
             }
+            if ev.mods.cmd
+                && ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Backspace)
+            {
+                self.discard_composer(tx);
+                return true;
+            }
+            let is_attach = (ev.mods.cmd || matches!(ev.key, Key::Command(_)))
+                && ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && (matches!(ev.key, Key::Command(c) if c.eq_ignore_ascii_case(&'a'))
+                    || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
+            if is_attach {
+                self.pick_composer_attachments(tx);
+                return true;
+            }
             return false;
         }
 
@@ -3563,7 +3824,9 @@ fn field_of_setup_err(err: &AccountSetupError) -> Option<String> {
 }
 
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
-    state.poll_outbox_clock(tx)
+    let outbox_changed = state.poll_outbox_clock(tx);
+    let draft_changed = state.poll_draft_autosave(tx);
+    outbox_changed || draft_changed
 }
 
 /// Top-level view builder passed to [`AppSpec`].

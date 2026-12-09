@@ -1,6 +1,9 @@
 //! Attachment handling: safe filename sanitization, risky executable refusal,
 //! quarantine marking, on-demand `MailProvider` fetch, Open, and Save.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use normie_core::domain::AttachmentPayload;
 use normie_core::mime::{AttachmentContent, extract_attachment_content};
 use normie_core::store::{Store, StoreError};
 use normie_sync::provider::{MailProvider, SyncError};
@@ -68,6 +71,14 @@ const RISKY_EXTENSIONS: &[&str] = &[
 /// Abstraction for opening an attachment file in the OS default application.
 pub trait AttachmentOpener: Send + Sync {
     fn open_file(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Maximum total attachment payload size per outgoing message (25 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+/// Abstraction for choosing one or more files to attach in the Composer.
+pub trait AttachmentOpenChooser: Send + Sync {
+    fn choose_open_paths(&self, default_dir: Option<&Path>) -> Result<Vec<PathBuf>, String>;
 }
 
 /// Abstraction for choosing a destination path when saving an attachment.
@@ -240,6 +251,51 @@ impl AttachmentOpener for SystemAttachmentOpener {
     }
 }
 
+/// Production native open dialog (`NSOpenPanel` on macOS) for attaching Composer files.
+pub struct SystemOpenChooser;
+
+impl AttachmentOpenChooser for SystemOpenChooser {
+    fn choose_open_paths(&self, default_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+            use objc2_foundation::{NSString, NSURL};
+
+            let mtm = MainThreadMarker::new()
+                .ok_or_else(|| "NSOpenPanel must run on the macOS main thread".to_string())?;
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            panel.setAllowsMultipleSelection(true);
+            if let Some(dir) = default_dir
+                && dir.is_dir()
+            {
+                let ns_dir = NSString::from_str(&dir.to_string_lossy());
+                let dir_url = NSURL::fileURLWithPath(&ns_dir);
+                panel.setDirectoryURL(Some(&dir_url));
+            }
+            let response = panel.runModal();
+            if response != NSModalResponseOK {
+                return Ok(Vec::new());
+            }
+            let urls = panel.URLs();
+            let mut paths = Vec::with_capacity(urls.count());
+            for url in urls.iter() {
+                if let Some(p) = url.path() {
+                    paths.push(PathBuf::from(p.to_string()));
+                }
+            }
+            Ok(paths)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = default_dir;
+            Err("native open dialog is only supported on macOS".to_string())
+        }
+    }
+}
+
 /// Production native save dialog (`NSSavePanel` on macOS).
 pub struct SystemSaveChooser;
 
@@ -292,10 +348,79 @@ fn default_downloads_dir() -> Option<PathBuf> {
     downloads.is_dir().then_some(downloads)
 }
 
+/// Guesses a MIME content type from a file extension.
+pub fn guess_content_type(path: &Path) -> &'static str {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Formats an attachment byte count (`"512 B"`, `"12 KB"`, `"2.4 MB"`).
+pub fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Reads a local file from `path` into an [`AttachmentPayload`] ready for draft/Outbox storage.
+pub fn load_attachment_payload(path: &Path) -> Result<AttachmentPayload, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file.", path.display()));
+    }
+    if meta.len() as usize > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "Attachment {} is {}; the limit is 25 MB.",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            format_attachment_size(meta.len())
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let raw_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment");
+    let filename = safe_filename(raw_name);
+    let content_type = guess_content_type(path).to_string();
+    let size_bytes = bytes.len() as u64;
+    Ok(AttachmentPayload {
+        filename,
+        content_type,
+        content_base64: STANDARD.encode(&bytes),
+        path: Some(path.to_string_lossy().to_string()),
+        size_bytes: Some(size_bytes),
+    })
+}
+
 /// Attachment resolution, Open, and Save service with injectable platform seams.
 #[derive(Clone)]
 pub struct AttachmentService {
     opener: Arc<dyn AttachmentOpener>,
+    open_chooser: Arc<dyn AttachmentOpenChooser>,
     save_chooser: Arc<dyn AttachmentSaveChooser>,
     temp_root: PathBuf,
     default_save_dir: Option<PathBuf>,
@@ -318,10 +443,23 @@ impl AttachmentService {
     ) -> Self {
         Self {
             opener,
+            open_chooser: Arc::new(SystemOpenChooser),
             save_chooser,
             temp_root: std::env::temp_dir(),
             default_save_dir: default_downloads_dir(),
         }
+    }
+
+    /// Overrides the file-picker chooser used when attaching files in the Composer.
+    pub fn with_open_chooser(mut self, chooser: Arc<dyn AttachmentOpenChooser>) -> Self {
+        self.open_chooser = chooser;
+        self
+    }
+
+    /// Prompts the user to pick one or more files to attach in the Composer.
+    pub fn choose_attachments(&self) -> Result<Vec<PathBuf>, String> {
+        self.open_chooser
+            .choose_open_paths(self.default_save_dir.as_deref())
     }
 
     /// Overrides the temporary root directory used when opening attachments.
