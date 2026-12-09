@@ -1,6 +1,6 @@
 use normie_core::domain::{
-    AccountKind, Address, AttachmentPayload, DraftContent, OutboxState, OutgoingMessage,
-    format_addresses, parse_addresses,
+    AccountKind, Address, AttachmentPayload, CurrentAddressEntry, DraftContent, OutboxState,
+    OutgoingMessage, current_address_entry, format_addresses, parse_addresses,
 };
 use normie_core::store::migrations::{MIGRATIONS, SchemaError};
 use normie_core::store::{Store, StoreConfig, StoreError};
@@ -428,8 +428,7 @@ fn remove_account_cleans_all_tables_for_target_account_only() {
                 assert_eq!(victim_cnt, 0, "{table} still has rows for removed account");
                 assert_eq!(survivor_cnt, 1, "{table} lost row for surviving account");
             }
-            let body_cnt: i64 =
-                conn.query_row("SELECT count(*) FROM bodies", [], |r| r.get(0))?;
+            let body_cnt: i64 = conn.query_row("SELECT count(*) FROM bodies", [], |r| r.get(0))?;
             assert_eq!(body_cnt, 1);
             Ok(())
         })
@@ -805,6 +804,119 @@ fn drafts_crud_sync_tracking_and_deletions_round_trip() {
 }
 
 #[test]
+fn contacts_search_ranks_sent_frequent_and_recent_contacts() {
+    let db = TempDb::new("contacts");
+    let store = Store::open(db.path()).unwrap();
+    let now = 1_700_000_000_000_i64;
+    let day = 86_400_000_i64;
+
+    store
+        .upsert_account("gmail:me@example.com", AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities("gmail:me@example.com", &["alias@example.com".to_string()])
+        .unwrap();
+
+    // Seed contacts via synced messages + sent contacts
+    store
+        .with_writer_for_test(move |conn| {
+            // Seen-only contact (many received, never written to)
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('alan.seen@example.com', 'Alan Turing', 0, 20, ?1)",
+                params![now],
+            )?;
+            // Sent-to contact, older & less frequent
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('ada.old@example.com', 'Ada Lovelace', 1, 0, ?1)",
+                params![now - 45 * day],
+            )?;
+            // Sent-to contact, recent & frequent
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('alex.freq@example.com', 'Alex Rivera', 4, 2, ?1)",
+                params![now - day],
+            )?;
+            // Middle-name / last-name match
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('grace@example.com', 'Grace Alverez', 2, 1, ?1)",
+                params![now - 2 * day],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Empty or whitespace query returns empty
+    assert!(store.search_contacts("   ", 8, now).unwrap().is_empty());
+
+    // Prefix 'al' matches address start ('alex.freq@', 'alan.seen@') and name word starts ('Ada Lovelace' -> no, 'Alex Rivera', 'Alan Turing', 'Grace Alverez')
+    let matches = store.search_contacts("al", 8, now).unwrap();
+    let addrs: Vec<&str> = matches.iter().map(|a| a.address.as_str()).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            "alex.freq@example.com",
+            "grace@example.com",
+            "alan.seen@example.com"
+        ],
+        "sent-to contacts rank before seen-only, ordered by frequency/recency"
+    );
+
+    // SQL LIKE wildcards in query are sanitized safely
+    assert!(store.search_contacts("%", 8, now).unwrap().is_empty());
+    assert!(store.search_contacts("___", 8, now).unwrap().is_empty());
+
+    // record_sent_contacts records new recipients, updates existing, and excludes own Account/Identity addresses
+    store
+        .record_sent_contacts(
+            &[
+                Address {
+                    name: Some("Me".to_string()),
+                    address: "ME@example.com".to_string(),
+                },
+                Address {
+                    name: Some("Alias".to_string()),
+                    address: "alias@example.com".to_string(),
+                },
+                Address {
+                    name: Some("Ada Lovelace".to_string()),
+                    address: "ada.old@example.com".to_string(),
+                },
+                Address {
+                    name: Some("Alice Lin".to_string()),
+                    address: "alice@example.com".to_string(),
+                },
+            ],
+            now + 1000,
+        )
+        .unwrap();
+
+    assert!(
+        store
+            .search_contacts("me@", 8, now + 1000)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_contacts("alias@", 8, now + 1000)
+            .unwrap()
+            .is_empty()
+    );
+    let ada = store.search_contacts("ada", 8, now + 1000).unwrap();
+    assert_eq!(ada.len(), 1);
+    assert_eq!(ada[0].name.as_deref(), Some("Ada Lovelace"));
+
+    let al_after = store.search_contacts("ali", 8, now + 1000).unwrap();
+    assert_eq!(al_after.len(), 1);
+    assert_eq!(al_after[0].address, "alice@example.com");
+
+    store.close().unwrap();
+}
+
+#[test]
 fn outgoing_message_deserializes_legacy_attachment_json_without_path_or_size() {
     let legacy_json = r#"{
         "accountId":"gmail:me@example.com",
@@ -824,4 +936,29 @@ fn outgoing_message_deserializes_legacy_attachment_json_without_path_or_size() {
     assert_eq!(msg.attachments[0].path, None);
     assert_eq!(msg.attachments[0].size_bytes, None);
     assert_eq!(msg.attachments[1].content_base64, "aGk=");
+}
+
+#[test]
+fn current_address_entry_respects_quotes_and_angle_brackets() {
+    assert_eq!(
+        current_address_entry(r#""Lovelace, Ada" <ada@example.com>, gra"#),
+        CurrentAddressEntry {
+            head: r#""Lovelace, Ada" <ada@example.com>,"#.to_string(),
+            entry: "gra".to_string(),
+        }
+    );
+    assert_eq!(
+        current_address_entry("ada@example.com; bob"),
+        CurrentAddressEntry {
+            head: "ada@example.com;".to_string(),
+            entry: "bob".to_string(),
+        }
+    );
+    assert_eq!(
+        current_address_entry("grace"),
+        CurrentAddressEntry {
+            head: String::new(),
+            entry: "grace".to_string(),
+        }
+    );
 }

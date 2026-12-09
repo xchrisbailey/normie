@@ -27,24 +27,42 @@ impl Default for PaletteState {
     }
 }
 
+/// Prefix for snippet insertion items shown in the Command Palette while Composer is open.
+pub const SNIPPET_ITEM_PREFIX: &str = "snippet:";
+
 /// Returns filtered & ranked [`PaletteItem`]s for the current query and context.
 pub fn filtered_items(app: &NormieApp) -> Vec<PaletteItem> {
+    if app.composer.is_some() {
+        let items: Vec<PaletteItem> = app
+            .snippets
+            .iter()
+            .map(|s| PaletteItem {
+                id: format!("{SNIPPET_ITEM_PREFIX}{}", s.trigger),
+                name: format!("Snippet: {}", s.name),
+                hint: Some(format!(";{}", s.trigger)),
+                keywords: Some(format!(
+                    "{} {}",
+                    s.trigger,
+                    s.text.chars().take(60).collect::<String>()
+                )),
+            })
+            .collect();
+        return rank_items(&app.palette.query.text, &items, 50);
+    }
     let mut items = action_items(&app.actions, app.active_context());
-    if app.composer.is_none() {
-        for d in &app.drafts {
-            let subj = d.subject.trim();
-            let title = if subj.is_empty() {
-                "(no subject)"
-            } else {
-                subj
-            };
-            items.push(PaletteItem {
-                id: format!("draft:{}", d.id),
-                name: format!("Draft: {title}"),
-                keywords: Some(format!("draft {}", d.to)),
-                hint: (!d.to.trim().is_empty()).then(|| d.to.clone()),
-            });
-        }
+    for d in &app.drafts {
+        let subj = d.subject.trim();
+        let title = if subj.is_empty() {
+            "(no subject)"
+        } else {
+            subj
+        };
+        items.push(PaletteItem {
+            id: format!("draft:{}", d.id),
+            name: format!("Draft: {title}"),
+            keywords: Some(format!("draft {}", d.to)),
+            hint: (!d.to.trim().is_empty()).then(|| d.to.clone()),
+        });
     }
     rank_items(&app.palette.query.text, &items, 50)
 }
@@ -68,13 +86,20 @@ pub fn execute_selected(app: &mut NormieApp, tx: Option<&mut Tx>) -> bool {
     }
     let idx = app.palette.selected.min(items.len() - 1);
     let id = items[idx].id.clone();
+    run_palette_item(app, &id, tx)
+}
+
+fn run_palette_item(app: &mut NormieApp, id: &str, tx: Option<&mut Tx>) -> bool {
     app.palette.open = false;
     app.palette.query.clear();
     app.palette.selected = 0;
-    dispatch_command(app, &id, tx)
+    if let Some(trigger) = id.strip_prefix(SNIPPET_ITEM_PREFIX) {
+        return app.insert_snippet_by_trigger(trigger, tx);
+    }
+    dispatch_command(app, id, tx)
 }
 
-fn is_palette_toggle_key(app: &NormieApp, ev: &KeyEvent) -> bool {
+pub(crate) fn is_palette_toggle_key(app: &NormieApp, ev: &KeyEvent) -> bool {
     let Some(token) = token_of_key_event(ev) else {
         return false;
     };
@@ -205,10 +230,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     Color::TRANSPARENT
                 })
                 .on_press_tx(move |app: &mut NormieApp, tx| {
-                    app.palette.open = false;
-                    app.palette.query.clear();
-                    app.palette.selected = 0;
-                    dispatch_command(app, &action_id, Some(tx));
+                    run_palette_item(app, &action_id, Some(tx));
                 })
                 .child(
                     text(&item.name)

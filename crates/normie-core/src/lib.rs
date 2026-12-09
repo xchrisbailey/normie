@@ -10,6 +10,7 @@ pub mod reply;
 pub mod safe_storage;
 pub mod sanitize;
 pub mod search;
+pub mod snippets;
 pub mod splits;
 pub mod store;
 pub mod themes;
