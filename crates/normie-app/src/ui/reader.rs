@@ -1,12 +1,13 @@
 //! Reader view: toolbar, subject header, blocked-image banner, and hosted `WKWebView` slot.
 
 use crate::app::NormieApp;
+use crate::commands::dispatch_command;
 use crate::reader::OpenReader;
 use crate::ui::theme::ThemePalette;
 use rune::{El, Family, TextStyle, col, el, row, text};
 
 /// Builds the Reader element tree when a `Thread` is open.
-pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dark: bool) -> El {
+pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El {
     let base_size = f32::from(state.appearance.size);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
     let subject_style = TextStyle::new((base_size + 5.0).max(18.0), 600.0).family(Family::Sans);
@@ -16,7 +17,7 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
     // Sync document HTML / WKWebView state when not covered by a modal overlay.
     state
         .reader_host
-        .sync_document(open, palette, is_dark, state.palette_open);
+        .sync_document(open, palette, state.has_modal_overlay());
 
     let toolbar = row()
         .key("reader-bar")
@@ -39,7 +40,7 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
                 .radius(6.0)
                 .fill(palette.sel)
                 .on_press_tx(|app: &mut NormieApp, tx| {
-                    app.close_reader(Some(tx));
+                    dispatch_command(app, "reader.close", Some(tx));
                 })
                 .child(
                     text("← Unified Inbox · Esc")
@@ -60,8 +61,8 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
                         .radius(6.0)
                         .fill(palette.well)
                         .border(1.0, palette.line)
-                        .on_press(|app: &mut NormieApp| {
-                            app.trigger_reply();
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            dispatch_command(app, "compose.reply", Some(tx));
                         })
                         .child(text("Reply · r").font(mono_style).color(palette.fg2)),
                 )
@@ -75,7 +76,7 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
                         .fill(palette.well)
                         .border(1.0, palette.line)
                         .on_press_tx(|app: &mut NormieApp, tx| {
-                            let _ = app.mark_selected_done(Some(tx));
+                            dispatch_command(app, "thread.done", Some(tx));
                         })
                         .child(text("Done · e").font(mono_style).color(palette.fg2)),
                 ),
@@ -138,8 +139,8 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
                     .py(4.0)
                     .radius(5.0)
                     .fill(palette.sel)
-                    .on_press(|app: &mut NormieApp| {
-                        let _ = app.load_reader_images(false);
+                    .on_press_tx(|app: &mut NormieApp, tx| {
+                        dispatch_command(app, "reader.images", Some(tx));
                     })
                     .child(text("Load images · i").font(mono_style).color(palette.fg)),
             )
@@ -151,8 +152,8 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
                     .py(4.0)
                     .radius(5.0)
                     .fill(palette.sel)
-                    .on_press(|app: &mut NormieApp| {
-                        let _ = app.load_reader_images(true);
+                    .on_press_tx(|app: &mut NormieApp, tx| {
+                        dispatch_command(app, "reader.imagesAlways", Some(tx));
                     })
                     .child(text(always_label).font(mono_style).color(palette.fg)),
             );
@@ -170,10 +171,10 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette, is_dar
         );
     }
 
-    // Whenever a modal overlay (e.g. Command Palette) is open above the Reader, unmount the
+    // Whenever a modal overlay (Palette, KeyHelp, Settings) is open above the Reader, unmount the
     // NativeView so the WKWebView never composites on top of Rune's modal layer and cannot steal
     // keyboard input.
-    if state.palette_open {
+    if state.has_modal_overlay() {
         root = root.child(
             el().key("reader-hidden-under-modal")
                 .w_full()

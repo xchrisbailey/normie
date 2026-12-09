@@ -1,7 +1,12 @@
 pub mod config;
+pub mod credentials;
 pub mod domain;
 pub mod fake;
+pub mod keymap;
 pub mod paths;
 pub mod reader_cache;
+pub mod safe_storage;
 pub mod sanitize;
 pub mod store;
+pub mod themes;
+pub mod watcher;

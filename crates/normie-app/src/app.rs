@@ -1,18 +1,36 @@
-//! Application state, bundled fonts, Reader lifecycle, and keyboard/command routing.
+//! Application state, bundled fonts, theme resolution, Reader lifecycle, and command routing.
 
+use crate::commands::{
+    active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
+    token_of_key_event,
+};
 use crate::reader::{OpenReader, ReaderHost};
-use crate::ui::palette::{PaletteCommandId, filtered_commands};
+use crate::ui::palette::{self, PaletteState};
+use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
-use crate::ui::{inbox, palette, reader};
-use normie_core::config::{Appearance, ColorMode};
-use normie_core::domain::ThreadRow;
+use crate::ui::{inbox, key_help, reader};
+use normie_core::config::{
+    Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
+};
+use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::domain::{Account, AccountId, AccountKind, AccountStatus, ThreadRow};
+use normie_core::keymap::{
+    Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
+    merge_keymap,
+};
 use normie_core::reader_cache::ReaderPrefetcher;
 use normie_core::store::{Store, StoreError};
+use normie_core::themes::{
+    ActiveTheme, DEFAULT_THEME, ThemeChoice, ThemeList, ThemeStore, ThemeType,
+};
+use normie_core::watcher::WatchEvent;
 use normie_sync::provider::MailProvider;
-use rune::{AppHandle, AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, el};
-use std::collections::HashSet;
+use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, Tx};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default `Unified Inbox` query limit.
 pub const INBOX_LIMIT: usize = 5000;
@@ -43,16 +61,35 @@ pub struct NormieApp {
     pub store: Store,
     pub providers: Vec<Box<dyn MailProvider>>,
     pub prefetcher: ReaderPrefetcher,
+    pub accounts: Vec<Account>,
+    pub sign_in_errors: BTreeMap<AccountId, String>,
+    pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub rows: Vec<ThreadRow>,
     pub selected: usize,
     pub version: u64,
     pub color_mode: ColorMode,
     pub appearance: Appearance,
+    pub theme_id: String,
+    pub theme_store: ThemeStore,
+    pub theme_list: ThemeList,
+    pub active_light: ActiveTheme,
+    pub active_dark: ActiveTheme,
+    pub palette_light: ThemePalette,
+    pub palette_dark: ThemePalette,
+    pub settings_path: Option<PathBuf>,
+    pub keymap_path: Option<PathBuf>,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub actions: Vec<ResolvedAction>,
+    pub resolver: KeyResolver,
+    pub keymap_problems: Vec<String>,
+    pub palette: PaletteState,
+    pub key_help_open: bool,
+    pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
-    pub palette_open: bool,
-    pub palette_query: TextEdit,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    started_at: Instant,
 }
 
 impl NormieApp {
@@ -72,29 +109,113 @@ impl NormieApp {
         appearance: Appearance,
         color_mode: ColorMode,
     ) -> Result<Self, StoreError> {
+        Self::with_config(
+            store,
+            providers,
+            appearance,
+            color_mode,
+            DEFAULT_THEME.to_string(),
+            None,
+            PathBuf::from("/nonexistent/normie-themes"),
+        )
+    }
+
+    /// Loads `Unified Inbox`, theme catalog, and persistence paths.
+    pub fn with_config(
+        store: Store,
+        providers: Vec<Box<dyn MailProvider>>,
+        appearance: Appearance,
+        color_mode: ColorMode,
+        theme_id: String,
+        settings_path: Option<PathBuf>,
+        user_themes_dir: PathBuf,
+    ) -> Result<Self, StoreError> {
         let rows = store.unified_inbox(INBOX_LIMIT)?;
         let prefetcher = ReaderPrefetcher::new(store.clone());
         prefetcher.prefetch_adjacent(&rows, 0, PREFETCH_RADIUS);
+
+        let appearance = appearance.normalize();
+        let theme_store = ThemeStore::new(user_themes_dir);
+        let theme_list = theme_store.list();
+        let choice = ThemeChoice {
+            theme: theme_id.clone(),
+            mode: color_mode,
+        };
+        let active_light = theme_store.active(&choice, false);
+        let active_dark = theme_store.active(&choice, true);
+        let palette_light = ThemePalette::from_active(&active_light);
+        let palette_dark = ThemePalette::from_active(&active_dark);
+
+        let merged = merge_keymap(DEFAULT_ACTIONS, None);
+        let resolver = KeyResolver::new(&merged.actions, 1000);
 
         Ok(Self {
             store,
             providers,
             prefetcher,
+            accounts: Vec::new(),
+            sign_in_errors: BTreeMap::new(),
+            credential_store: None,
             rows,
             selected: 0,
             version: 1,
             color_mode,
             appearance,
+            theme_id,
+            theme_store,
+            theme_list,
+            active_light,
+            active_dark,
+            palette_light,
+            palette_dark,
+            settings_path,
+            keymap_path: None,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            actions: merged.actions,
+            resolver,
+            keymap_problems: merged.problems,
+            palette: PaletteState::default(),
+            key_help_open: false,
+            last_command: None,
             reader: None,
             reader_host: ReaderHost::new(),
-            palette_open: false,
-            palette_query: TextEdit::new(""),
             app_handle: None,
+            started_at: Instant::now(),
         })
     }
 
-    /// Attaches the live [`AppHandle`] so `WKWebView` bridge callbacks and background prefetches
-    /// can update `NormieApp` on Rune's UI thread.
+    /// Attaches [`Account`] records to [`NormieApp`].
+    pub fn with_accounts(mut self, accounts: Vec<Account>) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// Attaches per-`Account` sign-in or migration error messages.
+    pub fn with_sign_in_errors(mut self, sign_in_errors: BTreeMap<AccountId, String>) -> Self {
+        self.sign_in_errors = sign_in_errors;
+        self
+    }
+
+    /// Attaches a [`CredentialStore`] used when retrying sign-in.
+    pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.credential_store = Some(store);
+        self
+    }
+
+    /// Attaches an [`AppHandle<NormieApp>`] for dynamic native menu, color-scheme, and WebKit updates.
+    pub fn with_app_handle(mut self, handle: AppHandle<NormieApp>) -> Self {
+        self.set_app_handle(handle);
+        self
+    }
+
+    /// Attaches `keymap.json` path for live hot-reloading.
+    pub fn with_keymap_path(mut self, path: PathBuf) -> Self {
+        self.keymap_path = Some(path);
+        self
+    }
+
+    /// Attaches an [`AppHandle`] for syncing native macOS appearance, menus, WebKit bridge, and prefetch wakeups.
     pub fn set_app_handle(&mut self, handle: AppHandle<NormieApp>) {
         self.reader_host.set_app_handle(handle.clone());
         self.app_handle = Some(handle.clone());
@@ -104,6 +225,7 @@ impl NormieApp {
                 app.on_thread_prefetched(&key);
             });
         }));
+        self.sync_native_color_scheme();
     }
 
     /// Refreshes the open Reader if a background prefetch completed for its active `Thread`.
@@ -121,19 +243,259 @@ impl NormieApp {
         }
     }
 
+    /// Whether any modal overlay (`Palette`, `KeyHelp`, or `Settings`) currently covers the base view.
+    pub fn has_modal_overlay(&self) -> bool {
+        self.palette.open || self.key_help_open || self.settings_open
+    }
+
+    /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
+    pub fn accounts_needing_sign_in(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|a| a.status == AccountStatus::NeedsSignIn)
+    }
+
+    /// Retries sign-in for `account_id`.
+    ///
+    /// Fake [`Account`]s re-authenticate immediately (persisting a fake credential if a
+    /// [`CredentialStore`] is attached) and transition back to [`AccountStatus::Connected`].
+    pub fn retry_sign_in(&mut self, account_id: &str) -> bool {
+        let Some(acct) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return false;
+        };
+        match acct.kind {
+            AccountKind::Fake => {
+                if let Some(store) = &self.credential_store {
+                    let _ = store.write(
+                        &account_service_name(&acct.id),
+                        &acct.id,
+                        br#"{"password":"fake"}"#,
+                    );
+                }
+                acct.status = AccountStatus::Connected;
+                self.sign_in_errors.remove(account_id);
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            AccountKind::Gmail | AccountKind::Imap => {
+                self.sign_in_errors.insert(
+                    account_id.to_string(),
+                    "Interactive OAuth/IMAP re-authentication is not yet wired".to_string(),
+                );
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
+    }
+
+    /// Active keyboard/command context (`Reader` when a `Thread` is open, else `List`).
+    pub fn active_context(&self) -> Context {
+        resolve_active_context(self)
+    }
+
+    /// Reloads keybindings from a parsed `keymap.json` value and refreshes native menus.
+    pub fn reload_keymap(&mut self, value: Option<&Value>) {
+        let merged = merge_keymap(DEFAULT_ACTIONS, value);
+        self.actions = merged.actions;
+        self.keymap_problems = merged.problems;
+        self.resolver.set_actions(&self.actions);
+        sync_native_menu(self);
+    }
+
+    /// Reloads keybindings from `path` (`keymap.json`) on disk and refreshes native menus.
+    pub fn reload_keymap_from_path(&mut self, path: &Path) {
+        let merged = load_keymap_or_default(path);
+        self.actions = merged.actions;
+        self.keymap_problems = merged.problems;
+        self.resolver.set_actions(&self.actions);
+        sync_native_menu(self);
+    }
+
+    /// Returns the resolved [`ActiveTheme`] for the current `system_dark` state.
+    pub fn active_theme(&self, system_dark: bool) -> &ActiveTheme {
+        if system_dark {
+            &self.active_dark
+        } else {
+            &self.active_light
+        }
+    }
+
+    /// Returns the resolved [`ThemePalette`] for the current `system_dark` state.
+    pub fn active_palette(&self, system_dark: bool) -> &ThemePalette {
+        if system_dark {
+            &self.palette_dark
+        } else {
+            &self.palette_light
+        }
+    }
+
+    /// Re-resolves the theme catalog and cached light/dark palettes from `ThemeStore`.
+    pub fn refresh_themes(&mut self) {
+        self.theme_list = self.theme_store.list();
+        let choice = ThemeChoice {
+            theme: self.theme_id.clone(),
+            mode: self.color_mode,
+        };
+        self.active_light = self.theme_store.active(&choice, false);
+        self.active_dark = self.theme_store.active(&choice, true);
+        self.palette_light = ThemePalette::from_active(&self.active_light);
+        self.palette_dark = ThemePalette::from_active(&self.active_dark);
+        self.version = self.version.wrapping_add(1);
+        self.sync_native_color_scheme();
+    }
+
+    fn sync_native_color_scheme(&self) {
+        if let Some(ref handle) = self.app_handle {
+            let scheme = match self.color_mode {
+                ColorMode::System => color_scheme_of(ColorMode::System),
+                ColorMode::Light => {
+                    if self.active_light.theme.theme_type == ThemeType::Dark {
+                        ColorScheme::Dark
+                    } else {
+                        ColorScheme::Light
+                    }
+                }
+                ColorMode::Dark => {
+                    if self.active_dark.theme.theme_type == ThemeType::Light {
+                        ColorScheme::Light
+                    } else {
+                        ColorScheme::Dark
+                    }
+                }
+            };
+            handle.set_color_scheme(scheme);
+        }
+    }
+
+    /// Updates `Theme` and `Color Mode`, refreshes palettes, and persists to `settings.json` atomically.
+    pub fn choose_theme(
+        &mut self,
+        theme_id: &str,
+        mode: ColorMode,
+        _system_dark: bool,
+        _tx: Option<&mut Tx>,
+    ) {
+        if !self.theme_store.has_theme(theme_id) {
+            return;
+        }
+        self.theme_id = theme_id.to_string();
+        self.color_mode = mode;
+        self.refresh_themes();
+        self.persist_settings();
+    }
+
+    /// Updates [`ColorMode`] while keeping the selected `Theme`, persisting atomically.
+    pub fn set_color_mode(&mut self, mode: ColorMode) {
+        let id = self.theme_id.clone();
+        self.choose_theme(&id, mode, false, None);
+    }
+
+    /// Updates `Appearance` (typeface, font, size, density, width, reduce motion), syncs Rune font
+    /// families, and persists atomically.
+    pub fn set_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) {
+        let normalized = appearance.normalize();
+        let (sans, mono) = normalized.font_families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+        }
+        self.appearance = normalized;
+        self.version = self.version.wrapping_add(1);
+        self.persist_settings();
+    }
+
+    /// Opens the Settings panel on `tab`, resigning `WKWebView` focus cleanly when Reader is open.
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.reader_host.resign_focus();
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
+    /// Closes the Settings panel.
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+    }
+
+    /// Toggles the Settings panel open/closed.
+    pub fn toggle_settings(&mut self) {
+        if !self.settings_open {
+            self.reader_host.resign_focus();
+        }
+        self.settings_open = !self.settings_open;
+    }
+
+    /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
+    /// Returns `true` if UI-visible state changed.
+    pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
+        let mut changed = false;
+        let mut appearance_or_theme_changed = false;
+        let mut reload_themes = false;
+
+        for ev in events {
+            match ev {
+                WatchEvent::SettingsChanged => {
+                    if let Some(ref path) = self.settings_path {
+                        let next = load_settings_or_default(path);
+                        let next_app = next.appearance.normalize();
+                        if next.theme != self.theme_id
+                            || next.color_mode != self.color_mode
+                            || next_app != self.appearance
+                        {
+                            self.theme_id = next.theme;
+                            self.color_mode = next.color_mode;
+                            self.appearance = next_app;
+                            reload_themes = true;
+                            appearance_or_theme_changed = true;
+                            changed = true;
+                        }
+                    }
+                }
+                WatchEvent::ThemesChanged => {
+                    reload_themes = true;
+                    changed = true;
+                }
+                WatchEvent::KeymapChanged => {
+                    if let Some(path) = self.keymap_path.clone() {
+                        self.reload_keymap_from_path(&path);
+                        changed = true;
+                    }
+                }
+                WatchEvent::SplitsChanged | WatchEvent::SnippetsChanged => {}
+            }
+        }
+
+        if appearance_or_theme_changed && let Some(tx_ref) = tx {
+            let (sans, mono) = self.appearance.font_families();
+            tx_ref.set_font_families(sans, mono);
+        }
+        if reload_themes {
+            self.refresh_themes();
+        }
+        changed
+    }
+
+    fn persist_settings(&self) {
+        if let Some(ref path) = self.settings_path {
+            let settings = Settings {
+                theme: self.theme_id.clone(),
+                color_mode: self.color_mode,
+                appearance: self.appearance.clone(),
+            };
+            let _ = save_settings_atomic(path, &settings);
+        }
+    }
+
     /// Returns the currently selected [`ThreadRow`], if any.
     pub fn selected_row(&self) -> Option<&ThreadRow> {
         self.rows.get(self.selected)
     }
 
-    /// Moves selection by `delta` (`+1` for `j`/`Down`, `-1` for `k`/`Up`), prefetches adjacent
-    /// `Thread`s in the background, and navigates the open Reader if open.
-    pub fn move_selection(&mut self, delta: isize, mut tx: Option<&mut Tx>) {
+    /// Moves selection to `index` (clamped to valid bounds), prefetches adjacent `Thread`s, and
+    /// opens the newly selected `Thread` when the Reader is active.
+    pub fn select_index(&mut self, index: usize, mut tx: Option<&mut Tx>) {
         if self.rows.is_empty() {
             return;
         }
-        let max = self.rows.len() - 1;
-        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
+        let next = index.min(self.rows.len() - 1);
         if next != self.selected {
             self.selected = next;
             self.prefetcher
@@ -150,6 +512,16 @@ impl NormieApp {
                 self.open_selected_thread(tx);
             }
         }
+    }
+
+    /// Moves selection by `delta` (`+1` for `j`/`Down`, `-1` for `k`/`Up`) and scrolls into view.
+    pub fn move_selection(&mut self, delta: isize, tx: Option<&mut Tx>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max = self.rows.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
+        self.select_index(next, tx);
     }
 
     /// Selects row `index` and opens its `Thread` in the Reader.
@@ -192,9 +564,9 @@ impl NormieApp {
         self.version = self.version.wrapping_add(1);
 
         if let Some(open) = self.reader.as_ref() {
-            let palette = ThemePalette::resolve(self.color_mode, false);
+            let palette = self.active_palette(false);
             self.reader_host
-                .sync_document(open, &palette, false, self.palette_open);
+                .sync_document(open, palette, self.has_modal_overlay());
         }
         if let Some(tx) = tx
             && !self.reader_host.native_view.in_window()
@@ -213,6 +585,7 @@ impl NormieApp {
         self.reader_host.clear_loaded();
         self.reader = None;
         self.version = self.version.wrapping_add(1);
+        self.resolver.reset();
         if let Some(tx) = tx {
             tx.blur();
         }
@@ -272,7 +645,7 @@ impl NormieApp {
     pub fn handle_reader_attachment(&mut self, action: &str, message_id: i64, index: usize) {
         if let Some(open) = self.reader.as_mut() {
             let summary = format!("{action}:{message_id}:{index}");
-            open.last_attachment_event = Some(summary.clone());
+            open.last_attachment_event = Some(summary);
             open.status_note = Some(format!(
                 "Attachment {action} requested for message {message_id} (part {index})"
             ));
@@ -288,59 +661,52 @@ impl NormieApp {
         }
     }
 
-    /// Opens the Command Palette modal overlay above Inbox or Reader, resigning `WKWebView` focus.
-    pub fn open_palette(&mut self, tx: Option<&mut Tx>) {
-        self.reader_host.resign_focus();
-        self.palette_open = true;
-        self.palette_query = TextEdit::new("");
-        self.version = self.version.wrapping_add(1);
-        if let Some(tx) = tx {
-            tx.focus_when_shown("palette-input", false);
-        }
-    }
-
-    /// Closes the Command Palette modal overlay.
-    pub fn close_palette(&mut self, tx: Option<&mut Tx>) {
-        if !self.palette_open {
-            return;
-        }
-        self.palette_open = false;
-        self.version = self.version.wrapping_add(1);
-        if let Some(tx) = tx {
+    /// Opens or closes the `Cmd+K` Command Palette overlay, resigning `WKWebView` focus on open.
+    pub fn toggle_palette(&mut self, tx: Option<&mut Tx>) {
+        self.palette.open = !self.palette.open;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        if self.palette.open {
+            self.reader_host.resign_focus();
+            self.key_help_open = false;
+        } else if let Some(tx) = tx {
             tx.blur();
             if self.reader.is_some() && !self.reader_host.native_view.in_window() {
                 tx.wake_after(Duration::from_millis(16));
             }
         }
+        self.resolver.reset();
     }
 
-    /// Executes a Command Palette item and dismisses the overlay.
-    pub fn run_palette_command(&mut self, cmd: PaletteCommandId, mut tx: Option<&mut Tx>) {
-        self.close_palette(tx.as_deref_mut());
-        match cmd {
-            PaletteCommandId::OpenSelected => {
-                let _ = self.open_selected_thread(tx);
+    /// Opens or closes the `?` keyboard shortcut help overlay, resigning `WKWebView` focus on open.
+    pub fn toggle_key_help(&mut self, tx: Option<&mut Tx>) {
+        self.key_help_open = !self.key_help_open;
+        if self.key_help_open {
+            self.reader_host.resign_focus();
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.palette.selected = 0;
+        } else if let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
             }
-            PaletteCommandId::CloseReader => {
-                self.close_reader(tx);
-            }
-            PaletteCommandId::LoadImages => {
-                let _ = self.load_reader_images(false);
-            }
-            PaletteCommandId::AlwaysLoadImages => {
-                let _ = self.load_reader_images(true);
-            }
-            PaletteCommandId::MarkDone => {
-                let _ = self.mark_selected_done(tx);
-            }
-            PaletteCommandId::NextThread => {
-                self.move_selection(1, tx);
-            }
-            PaletteCommandId::PrevThread => {
-                self.move_selection(-1, tx);
-            }
-            PaletteCommandId::Reply => {
-                self.trigger_reply();
+        }
+        self.resolver.reset();
+    }
+
+    /// Dismisses any open modal overlay (`Palette` or `KeyHelp`).
+    pub fn close_overlays(&mut self, tx: Option<&mut Tx>) {
+        let was_open = self.palette.open || self.key_help_open;
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.key_help_open = false;
+        self.resolver.reset();
+        if was_open && let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
             }
         }
     }
@@ -369,10 +735,10 @@ impl NormieApp {
             }
             return true;
         }
-        if let Some(tx_ref) = tx
+        if let Some(tx) = tx
             && let Some(next_row) = self.selected_row()
         {
-            tx_ref.scroll_into_view_in(
+            tx.scroll_into_view_in(
                 "inbox-scroll",
                 format!("row-{}-{}", next_row.account_id, next_row.thread_key),
             );
@@ -380,121 +746,54 @@ impl NormieApp {
         true
     }
 
-    /// Routes keyboard events for Inbox, Reader, and Command Palette modal overlay.
+    /// Routes keyboard events uniformly through Settings/overlay dismissal and the central command registry.
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
-        // Cmd+K toggles the Command Palette from both Inbox and Reader.
-        if ev.mods.cmd
-            && !ev.mods.ctrl
-            && !ev.mods.alt
-            && !ev.mods.shift
-            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k"))
-        {
-            if self.palette_open {
-                self.close_palette(tx);
-            } else {
-                self.open_palette(tx);
+        if self.settings_open {
+            if ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(&ev.key, Key::Text(t) if t == ",")
+            {
+                self.close_settings();
+                return true;
             }
-            return true;
-        }
-
-        if self.palette_open {
-            match &ev.key {
-                Key::Escape => {
-                    self.close_palette(tx);
-                    return true;
-                }
-                Key::Enter => {
-                    if let Some(first) = filtered_commands(self).into_iter().next() {
-                        self.run_palette_command(first.id, tx);
-                    } else {
-                        self.close_palette(tx);
-                    }
-                    return true;
-                }
-                _ => return false,
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_settings();
+                return true;
             }
-        }
-
-        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
             return false;
         }
 
-        if self.reader.is_some() {
-            match &ev.key {
-                Key::Escape => {
-                    self.close_reader(tx);
-                    true
-                }
-                Key::Down => {
-                    self.move_selection(1, tx);
-                    true
-                }
-                Key::Up => {
-                    self.move_selection(-1, tx);
-                    true
-                }
-                Key::Text(t) if t == " " => {
-                    self.reader_host
-                        .scroll_page(if ev.mods.shift { -1 } else { 1 });
-                    true
-                }
-                Key::Text(t) if t == "j" => {
-                    self.move_selection(1, tx);
-                    true
-                }
-                Key::Text(t) if t == "k" => {
-                    self.move_selection(-1, tx);
-                    true
-                }
-                Key::Text(t) if t == "i" && !ev.mods.shift => self.load_reader_images(false),
-                Key::Text(t) if t == "I" || (ev.mods.shift && t.eq_ignore_ascii_case("i")) => {
-                    self.load_reader_images(true)
-                }
-                Key::Text(t) if t == "e" => self.mark_selected_done(tx),
-                Key::Text(t) if t == "r" => {
-                    self.trigger_reply();
-                    true
-                }
-                _ => false,
-            }
-        } else {
-            match &ev.key {
-                Key::Down => {
-                    self.move_selection(1, tx);
-                    true
-                }
-                Key::Up => {
-                    self.move_selection(-1, tx);
-                    true
-                }
-                Key::Enter => self.open_selected_thread(tx),
-                Key::Text(t) if t == "j" => {
-                    self.move_selection(1, tx);
-                    true
-                }
-                Key::Text(t) if t == "k" => {
-                    self.move_selection(-1, tx);
-                    true
-                }
-                Key::Text(t) if t == "e" => self.mark_selected_done(tx),
-                _ => false,
-            }
+        if (self.palette.open || self.key_help_open)
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && matches!(ev.key, Key::Escape)
+        {
+            self.close_overlays(tx);
+            return true;
         }
-    }
-}
 
-/// Global key capture so `Cmd+K` and `Escape` work cleanly even when a child field has focus.
-pub fn on_key_capture(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let is_cmd_k = ev.mods.cmd
-        && !ev.mods.ctrl
-        && !ev.mods.alt
-        && !ev.mods.shift
-        && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k"));
-    let is_palette_esc = state.palette_open && matches!(&ev.key, Key::Escape | Key::Enter);
-    if is_cmd_k || is_palette_esc {
-        state.handle_key(ev, Some(tx))
-    } else {
-        false
+        if !self.palette.open
+            && !self.key_help_open
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && matches!(&ev.key, Key::Text(t) if t == ",")
+        {
+            self.open_settings(SettingsTab::Appearance);
+            return true;
+        }
+
+        let Some(token) = token_of_key_event(ev) else {
+            return false;
+        };
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        match self.resolver.feed(&token, self.active_context(), now_ms) {
+            Resolution::Action(id) => dispatch_command(self, &id, tx),
+            Resolution::Pending => true,
+            Resolution::None => false,
+        }
     }
 }
 
@@ -505,27 +804,22 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Top-level view builder passed to [`AppSpec`].
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
-    let is_dark = match state.color_mode {
-        ColorMode::System => cx.system_dark(),
-        ColorMode::Dark => true,
-        ColorMode::Light => false,
-    };
-    let palette_tokens = ThemePalette::resolve(state.color_mode, cx.system_dark());
-    let base = if let Some(open) = &state.reader {
-        reader::view(state, open, &palette_tokens, is_dark)
-    } else {
-        inbox::view(state, &palette_tokens)
-    };
-
-    if state.palette_open {
-        el().key("app-layer")
-            .w_full()
-            .h_full()
-            .child(base)
-            .child(palette::view(state, &palette_tokens))
-    } else {
-        base
+    let system_dark = cx.system_dark();
+    let palette = state.active_palette(system_dark);
+    if state.settings_open {
+        return settings::view(state, palette, system_dark);
     }
+    let mut root = if let Some(open) = &state.reader {
+        reader::view(state, open, palette)
+    } else {
+        inbox::view(state, palette)
+    };
+    if state.palette.open {
+        root = root.child(palette::view(state, palette));
+    } else if state.key_help_open {
+        root = root.child(key_help::view(state, palette));
+    }
+    root
 }
 
 /// Builds the [`AppSpec`] configured with Normie's bundled Geist & Katagami fonts.

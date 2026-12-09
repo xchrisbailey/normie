@@ -691,7 +691,7 @@ pub fn run_webview_selftest() -> Result<String, String> {
 
     let session_allowed = HashSet::new();
     let palette = ThemePalette::normie_dark();
-    let (html_blocked, csp_blocked) = build_reader_html(&doc, &session_allowed, &palette, true);
+    let (html_blocked, csp_blocked) = build_reader_html(&doc, &session_allowed, &palette);
     if csp_blocked {
         return Err("CSP must default to blocking remote images".to_string());
     }
@@ -842,7 +842,7 @@ pub fn run_webview_selftest() -> Result<String, String> {
     if let Some(m) = doc.messages.get_mut(0) {
         let _ = m.sanitized_html(true);
     }
-    let (html_allowed, csp_allowed) = build_reader_html(&doc, &session_after_i, &palette, true);
+    let (html_allowed, csp_allowed) = build_reader_html(&doc, &session_after_i, &palette);
     if !csp_allowed {
         return Err("CSP after `i` must allow remote images".to_string());
     }

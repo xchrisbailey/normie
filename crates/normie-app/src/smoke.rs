@@ -1,12 +1,22 @@
 //! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
-//! `j`/`k` navigation, `Done` persistence, and headless `--tree` tooling.
+//! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
-use normie_core::config::{Appearance, ColorMode};
+use crate::commands::configure_app_menus;
+use crate::credentials::RuneCredentialStore;
+use crate::ui::palette;
+use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
+use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
+use normie_core::themes::ThemeType;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -49,6 +59,28 @@ fn send_key(rt: &mut rune::Runtime<NormieApp>, key: Key) {
     rt.frame(1.0 / 60.0);
 }
 
+fn send_cmd(rt: &mut rune::Runtime<NormieApp>, ch: char) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_shift_text(rt: &mut rune::Runtime<NormieApp>, ch: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(ch.to_string()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
 fn placeholder_init() -> NormieApp {
     unreachable!("App::init overrides AppSpec::init")
 }
@@ -77,11 +109,42 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
+    let init_settings_path = settings_path.clone();
+    let init_themes_dir = themes_dir.clone();
+
+    let fake_account_id = "fake:me@example.com";
+    let cred_store = Arc::new(RuneCredentialStore::memory());
+    let cred_store_check = Arc::clone(&cred_store);
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
-            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
-                .expect("load NormieApp from seeded store")
+            let mut errors = BTreeMap::new();
+            errors.insert(
+                fake_account_id.to_string(),
+                "Sign-in expired or migration failed".to_string(),
+            );
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(init_settings_path),
+                init_themes_dir,
+            )
+            .expect("load NormieApp from seeded store")
+            .with_accounts(vec![Account {
+                id: fake_account_id.to_string(),
+                kind: AccountKind::Fake,
+                email: "me@example.com".to_string(),
+                status: AccountStatus::NeedsSignIn,
+                identities: Vec::new(),
+            }])
+            .with_sign_in_errors(errors)
+            .with_credential_store(cred_store)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -128,9 +191,32 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("accessibility tree missing 'Unified Inbox'".to_string());
     }
 
+    // Verify fake-Account needs-sign-in banner and retry affordance in rune-headless.
+    let retry_key = format!("retry-sign-in-{fake_account_id}");
+    if rt.find("needs-sign-in-banner").is_none() || rt.find(&retry_key).is_none() {
+        return Err("missing needs-sign-in-banner or retry button for fake Account".to_string());
+    }
+    if !a11y.contains("Sign in again") {
+        return Err("accessibility tree missing 'Sign in again' retry affordance".to_string());
+    }
+    rt.click(&retry_key);
+    if rt.state.accounts[0].status != AccountStatus::Connected {
+        return Err("clicking fake-Account retry must transition status to Connected".to_string());
+    }
+    if rt.find("needs-sign-in-banner").is_some() {
+        return Err("needs-sign-in-banner should disappear after successful retry".to_string());
+    }
+    if cred_store_check
+        .read(&account_service_name(fake_account_id))
+        .map_err(|e| format!("read retried credential: {e}"))?
+        .is_none()
+    {
+        return Err("retried fake Account did not persist credential".to_string());
+    }
+
     // Verify Reader open (Enter on The Normie Weekly), Shadow DOM + CSP default blocking,
-    // `i` session unlock, `Shift+I` permanent sender allowlist, `Cmd+K` overlay unmounting
-    // NativeView and accepting typing cleanly, and `Escape` close.
+    // `i` session unlock, `Shift+I` permanent sender allowlist, `Cmd+K` Palette + `?` KeyHelp
+    // overlays unmounting NativeView cleanly above Reader, and `Escape` close.
     if rt.state.rows[0].subject != "The Normie Weekly" {
         return Err(format!(
             "expected first seeded thread to be 'The Normie Weekly', got '{}'",
@@ -197,14 +283,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
             "pressing 'k' back to The Normie Weekly must restore blocked images-bar".to_string(),
         );
     }
-    rt.key(KeyEvent {
-        key: Key::Text("I".to_string()),
-        mods: Mods {
-            shift: true,
-            ..Mods::default()
-        },
-    });
-    rt.frame(1.0 / 60.0);
+    send_shift_text(&mut rt, "I");
     if !rt
         .state
         .store
@@ -217,34 +296,39 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("images-bar should hide after Shift+I permanent sender allow".to_string());
     }
 
-    // `Cmd+K` opens Command Palette modal above Reader, unmounting NativeView so typing works cleanly.
-    rt.key(KeyEvent {
-        key: Key::Text("k".to_string()),
-        mods: Mods {
-            cmd: true,
-            logo: true,
-            ..Mods::default()
-        },
-    });
-    rt.frame(1.0 / 60.0);
-    if !rt.state.palette_open
-        || rt.find("command-palette").is_none()
+    // `Cmd+K` opens central Command Palette modal above Reader, unmounting NativeView so typing works cleanly.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open
+        || rt.find("palette-modal").is_none()
         || rt.find("palette-input").is_none()
         || !rt.native_views().is_empty()
     {
         return Err("Cmd+K above Reader must open palette and unmount NativeView".to_string());
     }
-    send_text(&mut rt, "d");
-    send_text(&mut rt, "o");
-    if rt.state.palette_query.text != "do" {
+    send_text(&mut rt, "b");
+    send_text(&mut rt, "a");
+    if rt.state.palette.query.text != "ba" {
         return Err(format!(
-            "typing into palette above Reader failed, got '{}'",
-            rt.state.palette_query.text
+            "typing into central palette above Reader failed, got '{}'",
+            rt.state.palette.query.text
         ));
     }
     send_key(&mut rt, Key::Escape);
-    if rt.state.palette_open || rt.native_views().len() != 1 {
+    if rt.state.palette.open || rt.native_views().len() != 1 {
         return Err("Escape must close palette and restore Reader NativeView".to_string());
+    }
+
+    // `?` Key Help overlay above Reader also unmounts NativeView and restores it on Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open
+        || rt.find("key-help-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'?' above Reader must open Key Help and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.native_views().len() != 1 {
+        return Err("Escape must close Key Help and restore Reader NativeView".to_string());
     }
 
     // Escape closes Reader back to Unified Inbox.
@@ -308,8 +392,168 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread still present in NormieApp state".to_string());
     }
 
-    // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree run.
+    // Verify Appearance settings, grouped Themes, diagonal split preview tiles, and 3-way Color Mode.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings button: {e}"))?;
+    if !rt.state.settings_open || rt.find("settings-panel").is_none() {
+        return Err("settings-panel did not open".to_string());
+    }
+    if rt.find("theme-preview-catppuccin").is_none() {
+        return Err("missing diagonal split theme-preview-catppuccin tile".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click settings-mode-light: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click theme-tile-catppuccin: {e}"))?;
+    if rt.state.active_theme(true).theme.id != "catppuccin-latte" {
+        return Err(format!(
+            "expected catppuccin-latte in Light mode, got {}",
+            rt.state.active_theme(true).theme.id
+        ));
+    }
+    // Single-look dark theme renders dark while preserving saved ColorMode::Light
+    rt.try_click("theme-tile-dracula")
+        .map_err(|e| format!("click theme-tile-dracula: {e}"))?;
+    if rt.state.color_mode != ColorMode::Light
+        || rt.state.active_theme(false).theme.theme_type != ThemeType::Dark
+    {
+        return Err(
+            "single-look theme must render in its look without mutating saved ColorMode"
+                .to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.settings_open {
+        return Err("Escape must close Settings panel".to_string());
+    }
+
+    // Verify Cmd+K Command Palette open, fuzzy filter, arrow & j/k selection, Escape, and Enter execution.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open || rt.find("palette-modal").is_none() {
+        return Err("Cmd+K must open the Command Palette modal".to_string());
+    }
+    for ch in ["t", "h", "r", "e", "a", "d"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.palette.query.text != "thread" {
+        return Err(format!(
+            "expected palette query 'thread', got {:?}",
+            rt.state.palette.query.text
+        ));
+    }
+    if palette::filtered_items(&rt.state).len() < 2 {
+        return Err("expected at least 2 matches for 'thread' in Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Down);
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Down, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Up);
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after Up, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    // Tab moves focus to palette-list where j/k also move selection.
+    send_key(&mut rt, Key::Tab);
+    send_text(&mut rt, "j");
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Tab + 'j', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_text(&mut rt, "k");
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after 'k', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Escape must dismiss the Command Palette".to_string());
+    }
+
+    // Reopen Command Palette with Cmd+K, filter to "done", and press Enter to mark Done.
+    send_cmd(&mut rt, 'k');
+    for ch in ["d", "o", "n", "e"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-thread.done").is_none() {
+        return Err("palette missing 'thread.done' when filtering for 'done'".to_string());
+    }
+    let count_before_palette = rt.state.rows.len();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Enter must close Command Palette after running command".to_string());
+    }
+    if rt.state.rows.len() != count_before_palette - 1
+        || rt.state.last_command.as_deref() != Some("thread.done")
+    {
+        return Err("Executing 'Mark Done' from Cmd+K did not mark thread Done".to_string());
+    }
+
+    // Verify '?' Key Help overlay opens, shows shortcuts, and closes with Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open || rt.find("key-help-modal").is_none() {
+        return Err("'?' must open the Key Help overlay".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.find("key-help-modal").is_some() {
+        return Err("Escape must dismiss the Key Help overlay".to_string());
+    }
+
+    // Verify dynamic keymap.json reload updates keybindings, Cmd+K shortcut, and '?' help sheet.
+    let keymap_path = tmp.dir.join("keymap.json");
+    std::fs::write(
+        &keymap_path,
+        r#"{"thread.done": "d", "palette.open": "Cmd-P"}"#,
+    )
+    .map_err(|e| format!("write smoke keymap.json: {e}"))?;
+    rt.state.reload_keymap_from_path(&keymap_path);
+    rt.frame(1.0 / 60.0);
+
+    let count_before_rebind = rt.state.rows.len();
+    send_text(&mut rt, "e");
+    if rt.state.rows.len() != count_before_rebind {
+        return Err(
+            "old 'e' binding should not run thread.done after keymap.json reload".to_string(),
+        );
+    }
+    send_text(&mut rt, "d");
+    if rt.state.rows.len() != count_before_rebind - 1 {
+        return Err("new 'd' binding from keymap.json must run thread.done".to_string());
+    }
+
+    // Rebound Cmd-P opens the Command Palette.
+    send_cmd(&mut rt, 'p');
+    if !rt.state.palette.open {
+        return Err("rebound 'Cmd-P' must open the Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // '?' Key Help overlay reflects custom 'D' and '⌘P' bindings.
+    send_shift_text(&mut rt, "?");
+    let help_a11y = rt.accessibility_json().to_string();
+    if !help_a11y.contains("⌘P") {
+        return Err("Key Help overlay did not reflect overridden '⌘P' binding".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
+
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {
+        return Err(format!(
+            "settings.json did not persist theme/color_mode across restart: {persisted_settings:?}"
+        ));
+    }
 
     let reopened = Store::open(&tmp.db).map_err(|e| format!("reopen smoke store: {e}"))?;
     let persisted = reopened
@@ -322,19 +566,46 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread was not persisted as archived in SQLite".to_string());
     }
 
-    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--tree`).
+    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus).
     let tree_path = tmp.dir.join("tree.json");
     let tree_arg = tree_path
         .to_str()
         .ok_or_else(|| "non-utf8 temp path".to_string())?
         .to_string();
+    let script_path = tmp.dir.join("script.json");
+    std::fs::write(
+        &script_path,
+        serde_json::to_string(&json!([
+            {"t": 0.02, "menu": "palette.open"}
+        ]))
+        .map_err(|e| format!("serialize smoke script: {e}"))?,
+    )
+    .map_err(|e| format!("write smoke script: {e}"))?;
+    let script_arg = script_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 script path".to_string())?
+        .to_string();
 
-    App::new(app_spec(placeholder_init))
+    let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    configure_app_menus(app, &actions)
         .init(move || {
-            NormieApp::from_store(reopened, Appearance::default(), ColorMode::System)
-                .expect("load NormieApp for --tree")
+            NormieApp::with_config(
+                reopened,
+                Vec::new(),
+                persisted_settings.appearance,
+                persisted_settings.color_mode,
+                persisted_settings.theme,
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("load NormieApp for --tree")
+            .with_app_handle(handle)
         })
         .args([
+            "--script".to_string(),
+            script_arg,
             "--tree".to_string(),
             tree_arg,
             "--scale".to_string(),
@@ -344,8 +615,13 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     let tree_json =
         std::fs::read_to_string(&tree_path).map_err(|e| format!("read tree.json: {e}"))?;
-    if !tree_json.contains("top-bar") || !tree_json.contains("inbox-scroll") {
-        return Err("tree.json missing expected Unified Inbox nodes".to_string());
+    if !tree_json.contains("top-bar")
+        || !tree_json.contains("inbox-scroll")
+        || !tree_json.contains("palette-modal")
+    {
+        return Err(
+            "tree.json missing expected Unified Inbox or Command Palette nodes".to_string(),
+        );
     }
 
     Ok(())

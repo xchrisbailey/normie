@@ -291,11 +291,11 @@ pub fn build_reader_html(
     doc: &PreparedThread,
     session_allowed: &HashSet<i64>,
     palette: &ThemePalette,
-    is_dark: bool,
 ) -> (String, bool) {
     let csp_allows_remote = doc.allows_any_remote_images(session_allowed);
     let csp = build_csp(csp_allows_remote);
 
+    let is_dark = palette.is_dark;
     let ground = color_hex(palette.ground);
     let fg = color_hex(palette.fg);
     let fg3 = color_hex(palette.fg3);
@@ -501,13 +501,7 @@ impl ReaderHost {
     }
 
     /// Synchronizes the `WKWebView` contents with `open` whenever the host container is attached to an `NSWindow`.
-    pub fn sync_document(
-        &self,
-        open: &OpenReader,
-        palette: &ThemePalette,
-        is_dark: bool,
-        overlay_active: bool,
-    ) {
+    pub fn sync_document(&self, open: &OpenReader, palette: &ThemePalette, overlay_active: bool) {
         if overlay_active {
             self.resign_focus();
             return;
@@ -515,8 +509,7 @@ impl ReaderHost {
         let Some(doc) = open.doc.as_ref() else {
             return;
         };
-        let (html, csp_remote) =
-            build_reader_html(doc, &open.session_allowed_messages, palette, is_dark);
+        let (html, csp_remote) = build_reader_html(doc, &open.session_allowed_messages, palette);
         *self.last_html.borrow_mut() = Some(html.clone());
 
         if !self.native_view.in_window() {
@@ -535,7 +528,7 @@ impl ReaderHost {
             thread_key: open.key.clone(),
             revision: open.render_revision,
             csp_remote,
-            dark: is_dark,
+            dark: palette.is_dark,
         };
         if self.loaded.borrow().as_ref() != Some(&desired)
             && let Some(bridge) = self.bridge.borrow().as_ref()
