@@ -130,7 +130,9 @@ async function smokeHeader(w: BrowserWindow) {
     `(() => { const r = document.querySelector('${nthTab(0)}').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`,
   );
   w.webContents.sendInputEvent({ type: 'mouseMove', ...first });
-  await sleep(900);
+  // The peek opens 500 ms after the pointer arrives, and Chromium hands a hidden window's mouse moves over on its
+  // (throttled) frames, so wait for the cards rather than a fixed time.
+  await d.until(`document.querySelectorAll('.peek[data-open] .peek-card').length > 0`, 3000);
   await d.shot('header-peek');
   const peekCards = await d.js<number>(`document.querySelectorAll('.peek[data-open] .peek-card').length`);
   w.webContents.sendInputEvent({ type: 'mouseMove', x: first.x, y: first.y + 300 });
@@ -557,19 +559,20 @@ async function smokeMailPrefs(d: ReturnType<typeof drive>) {
 /** Moving through the list with keys fades the header; moving the mouse brings it back. */
 async function smokeQuiet(w: BrowserWindow) {
   const d = drive(w);
-  const header = () =>
-    d.js<{ quiet: boolean; opacity: number }>(
-      `({ quiet: 'quiet' in document.documentElement.dataset, opacity: Number(getComputedStyle(document.querySelector('.top-row .tools')).opacity) })`,
-    );
+  const state = `({ quiet: 'quiet' in document.documentElement.dataset, opacity: Number(getComputedStyle(document.querySelector('.top-row .tools')).opacity) })`;
+  const header = () => d.js<{ quiet: boolean; opacity: number }>(state);
+  // Each change lands when the page gets to it (mouse moves wait for a frame, the fade is a transition), so wait for
+  // the state each step expects, then read it.
+  const until = (test: string) => d.until(`(({ quiet, opacity }) => ${test})(${state})`, 3000);
   w.webContents.sendInputEvent({ type: 'mouseMove', x: 700, y: 400 });
-  await sleep(100);
+  await until('!quiet');
   const awake = await header();
   await d.press('j');
-  await sleep(900);
+  await until('quiet && opacity < 0.3');
   const faded = await header();
   await d.shot('quiet');
   w.webContents.sendInputEvent({ type: 'mouseMove', x: 720, y: 420 });
-  await sleep(900);
+  await until('!quiet && opacity > 0.9');
   const back = await header();
   await d.press('k');
   const ok = !awake.quiet && faded.quiet && faded.opacity < 0.3 && !back.quiet && back.opacity > 0.9;
@@ -700,9 +703,16 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   const isStarred = () => d.js<boolean>(`!!document.querySelector('.row[data-selected] .star')`);
   const starBefore = await isStarred();
   writeFileSync(ctx.userFile('keymap.json'), JSON.stringify({ 'thread.star': 'y' }));
-  await sleep(600);
-  await press('y');
-  const keymapOk = (await isStarred()) !== starBefore;
+  // The file reaches the page through a folder watch, a debounce and IPC: on a busy machine that has taken over 600 ms.
+  // y means nothing by default, so press it until it stars, as a person would try again.
+  let keymapOk = false;
+  for (let waited = 0; waited < 4000 && !keymapOk; waited += 250) {
+    await press('y');
+    keymapOk = (await isStarred()) !== starBefore;
+    if (!keymapOk) {
+      await sleep(150);
+    }
+  }
   // c, type a message, Cmd-Enter sends; Cmd-Z inside the undo window brings it back; Esc closes.
   const typeText = d.type;
   await press('c');
