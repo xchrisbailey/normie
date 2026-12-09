@@ -1,0 +1,565 @@
+//! OS integration: notifications, tray/dock, login items, updater, theme/config reload,
+//! the filesystem watcher, and toasts.
+
+use super::*;
+
+impl NormieApp {
+    /// Pushes a floating toast notification (status note or rollback error).
+    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) -> u64 {
+        let text = text.into();
+        if kind == ToastKind::Note {
+            self.toasts.retain(|t| t.kind != ToastKind::Note);
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(ToastMessage { id, kind, text });
+        if self.toasts.len() > 6 {
+            let drain = self.toasts.len() - 6;
+            self.toasts.drain(..drain);
+        }
+        self.version = self.version.wrapping_add(1);
+        id
+    }
+
+    /// Dismisses a visible toast notification by `id`.
+    pub fn dismiss_toast(&mut self, id: u64) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.id != id);
+        let changed = self.toasts.len() != before;
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Attaches or replaces the [`TraySink`] and synchronizes the live tray badge and menu.
+    pub fn set_tray_sink(&mut self, sink: Arc<dyn TraySink>) {
+        self.tray_sink = Some(sink);
+        self.last_tray_snapshot = None;
+        self.sync_tray();
+    }
+
+    /// Returns the unread `Thread` count across the `Unified Inbox` shown on the menu-bar badge.
+    pub fn tray_unread_count(&self) -> usize {
+        tray_unread_count(&self.all_rows)
+    }
+
+    /// Synchronizes the menu-bar tray title and menu items whenever unread count or update readiness changes.
+    pub fn sync_tray(&mut self) {
+        let Some(ref sink) = self.tray_sink else {
+            return;
+        };
+        let unread = self.tray_unread_count();
+        let update_ready = matches!(self.update_state, UpdateState::ReadyToRestart { .. });
+        if self.last_tray_snapshot == Some((unread, update_ready)) {
+            return;
+        }
+        self.last_tray_snapshot = Some((unread, update_ready));
+        sink.set_title(&format_tray_title(unread));
+        sink.set_menu(build_tray_menu(unread, update_ready));
+    }
+
+    /// Forces a refresh of the menu-bar tray context menu (for example on `TrayEvent::MenuOpened`).
+    pub fn refresh_tray_menu(&self) {
+        let Some(ref sink) = self.tray_sink else {
+            return;
+        };
+        let unread = self.tray_unread_count();
+        let update_ready = matches!(self.update_state, UpdateState::ReadyToRestart { .. });
+        sink.set_menu(build_tray_menu(unread, update_ready));
+    }
+
+    /// Handles the main window closing while `App::keep_running` keeps Normie alive in the menu bar.
+    pub fn on_window_closed(&mut self) {
+        self.window_hidden = true;
+        self.reader_host.resign_focus();
+        if !rune::quitting()
+            && let Some(ref handle) = self.app_handle
+        {
+            handle.set_dock_icon(false);
+        }
+    }
+
+    /// Brings Normie's main window back to the foreground and restores the Dock icon.
+    pub fn reopen_main_window(&mut self, _tx: Option<&mut Tx>) {
+        self.window_hidden = false;
+        if let Some(ref handle) = self.app_handle {
+            handle.set_dock_icon(true);
+            handle.open();
+        }
+    }
+
+    /// Applies default launch-at-login registration on packaged startup (`docs/adr/0002-no-backend.md`).
+    ///
+    /// When `is_packaged` is `true`, if the user has not disabled launch-at-login and the system
+    /// login item is not yet registered (`Disabled`), registers it while ignoring benign errors.
+    pub fn sync_launch_at_login_on_startup(&mut self, is_packaged: bool) {
+        if !is_packaged {
+            return;
+        }
+        let desired = self.launch_at_login.unwrap_or(true);
+        let current = self.login_item_backend.status();
+        self.login_item_status = current;
+        if desired && current == LoginItemStatus::Disabled {
+            if let Ok(status) = self.login_item_backend.set_enabled(true) {
+                self.login_item_status = status;
+                self.login_item_note = None;
+            }
+        } else if !desired
+            && current == LoginItemStatus::Enabled
+            && let Ok(status) = self.login_item_backend.set_enabled(false)
+        {
+            self.login_item_status = status;
+            self.login_item_note = None;
+        }
+    }
+
+    /// Toggles launch-at-login registration through the configured [`LoginItemBackend`].
+    pub fn toggle_launch_at_login(&mut self) -> bool {
+        let target = !self.login_item_status.is_enabled();
+        self.set_launch_at_login(target)
+    }
+
+    /// Sets launch-at-login registration to `enabled` (off the UI thread when `app_handle` is live).
+    pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
+        self.login_item_note = None;
+        if let Some(handle) = self.app_handle.clone() {
+            let backend = Arc::clone(&self.login_item_backend);
+            std::thread::spawn(move || {
+                let res = backend.set_enabled(enabled);
+                handle.update(move |app, _| {
+                    app.apply_login_item_result(enabled, res);
+                });
+            });
+            true
+        } else {
+            let res = self.login_item_backend.set_enabled(enabled);
+            self.apply_login_item_result(enabled, res)
+        }
+    }
+
+    pub(super) fn apply_login_item_result(
+        &mut self,
+        requested: bool,
+        res: Result<LoginItemStatus, rune::login_item::LoginItemError>,
+    ) -> bool {
+        match res {
+            Ok(status) => {
+                self.login_item_status = status;
+                self.login_item_note = None;
+                self.launch_at_login = Some(requested);
+                self.persist_settings();
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            Err(err) => {
+                self.login_item_status = self.login_item_backend.status();
+                self.login_item_note = Some(err.to_string());
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
+    }
+
+    /// Opens macOS System Settings -> Login Items when approval is required.
+    pub fn open_login_item_settings(&mut self) -> bool {
+        if let Some(handle) = self.app_handle.clone() {
+            let backend = Arc::clone(&self.login_item_backend);
+            std::thread::spawn(move || {
+                if let Err(err) = backend.open_settings() {
+                    let msg = err.to_string();
+                    handle.update(move |app, _| {
+                        app.login_item_note = Some(msg);
+                        app.version = app.version.wrapping_add(1);
+                    });
+                }
+            });
+            true
+        } else {
+            match self.login_item_backend.open_settings() {
+                Ok(()) => true,
+                Err(err) => {
+                    self.login_item_note = Some(err.to_string());
+                    self.version = self.version.wrapping_add(1);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Evaluates newly arrived `Thread` keys from sync against `Split`s with `notify = true`
+    /// and emits native notifications while suppressing duplicates within [`NOTIFY_QUIET_MS`].
+    pub fn on_arrived_threads(&mut self, arrived_keys: &[String]) -> usize {
+        self.on_arrived_threads_at(arrived_keys, normie_core::current_epoch_ms())
+    }
+
+    /// Clock-injected variant of [`NormieApp::on_arrived_threads`] for deterministic tests.
+    pub fn on_arrived_threads_at(&mut self, arrived_keys: &[String], now_ms: i64) -> usize {
+        let mut seen = HashSet::new();
+        let mut emitted = 0usize;
+        for key in arrived_keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            if let Some(&last_ms) = self.recent_notifications.get(key)
+                && now_ms.saturating_sub(last_ms) < NOTIFY_QUIET_MS
+            {
+                continue;
+            }
+            let row = self
+                .all_rows
+                .iter()
+                .find(|r| r.key == *key)
+                .cloned()
+                .or_else(|| {
+                    parse_thread_key(key)
+                        .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
+                });
+            let Some(row) = row else {
+                continue;
+            };
+            if !self.splits.iter().any(|s| s.notify && s.matches(&row)) {
+                continue;
+            }
+            let payload = build_notification_payload(&row);
+            if self.notification_sink.post(&payload) {
+                self.recent_notifications.insert(key.clone(), now_ms);
+                emitted += 1;
+            }
+        }
+        emitted
+    }
+
+    /// Brings Normie to focus / reopens the window and opens the clicked notification's `Thread`.
+    pub fn on_notification_clicked(&mut self, thread_key: &str, mut tx: Option<&mut Tx>) -> bool {
+        self.reopen_main_window(tx.as_deref_mut());
+        self.settings_open = false;
+        self.composer = None;
+        self.close_overlays(tx.as_deref_mut());
+
+        let row = self
+            .all_rows
+            .iter()
+            .find(|r| r.key == thread_key)
+            .cloned()
+            .or_else(|| {
+                parse_thread_key(thread_key)
+                    .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
+            });
+        let Some(row) = row else {
+            return false;
+        };
+
+        self.active_split_id = "inbox".to_string();
+        self.account_filter = None;
+        self.recompute_visible_rows();
+        self.open_thread_row(row, tx)
+    }
+
+    /// Handles a [`rune::TrayEvent`] delivered from the menu-bar icon.
+    pub fn handle_tray_event(&mut self, event: rune::TrayEvent, tx: Option<&mut Tx>) {
+        match event {
+            rune::TrayEvent::Activate { .. } => {
+                self.reopen_main_window(tx);
+            }
+            rune::TrayEvent::MenuOpened => {
+                self.refresh_tray_menu();
+            }
+            rune::TrayEvent::Menu(id) => match id.as_str() {
+                "tray.show" => self.reopen_main_window(tx),
+                "tray.update.check" => {
+                    self.reopen_main_window(None);
+                    self.check_for_updates(tx);
+                }
+                "tray.update.install" => {
+                    self.install_or_download_update(tx);
+                }
+                "tray.quit" => {
+                    if let Some(tx_ref) = tx {
+                        tx_ref.quit();
+                    }
+                    if let Some(ref handle) = self.app_handle {
+                        handle.quit();
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Applies an [`UpdateState`] transition to UI state and updates the quiet status note.
+    pub fn apply_update_state(&mut self, next: UpdateState, explicit: bool) {
+        let current_version = self.updater.config().current_version.clone();
+        self.update_note = match &next {
+            UpdateState::Idle => {
+                if explicit {
+                    Some(update_note(&next, &current_version))
+                } else {
+                    None
+                }
+            }
+            _ => Some(update_note(&next, &current_version)),
+        };
+        self.update_state = next.clone();
+        self.update_history.push(next);
+        self.sync_tray();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Triggers an update check (async via `AppHandle` in GUI runs, synchronous in headless/test runs).
+    pub fn check_for_updates(&mut self, _tx: Option<&mut Tx>) {
+        if matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
+            let current_version = self.updater.config().current_version.clone();
+            self.update_note = Some(update_note(&self.update_state, &current_version));
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            self.update_note = Some("Checking for updates…".to_string());
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+
+        if let Some(handle) = self.app_handle.clone() {
+            self.apply_update_state(UpdateState::Checking, true);
+            self.updater.spawn_check(move |state| {
+                handle.update(move |app, _tx| {
+                    app.apply_update_state(state, true);
+                });
+            });
+        } else {
+            let mut states = Vec::new();
+            self.updater.check_now_blocking(|s| states.push(s));
+            for state in states {
+                self.apply_update_state(state, true);
+            }
+        }
+    }
+
+    /// Installs and relaunches when ready, or opens the browser download URL on `ManualDownload`.
+    pub fn install_or_download_update(&mut self, tx: Option<&mut Tx>) -> bool {
+        match self.update_state.clone() {
+            UpdateState::ReadyToRestart { .. } => match self.updater.install_and_relaunch() {
+                Ok(()) => {
+                    if let Some(tx) = tx {
+                        tx.quit();
+                    }
+                    if let Some(ref handle) = self.app_handle {
+                        handle.quit();
+                    }
+                    true
+                }
+                Err(err) => {
+                    self.apply_update_state(
+                        UpdateState::Error {
+                            message: err.to_string(),
+                        },
+                        true,
+                    );
+                    false
+                }
+            },
+            UpdateState::ManualDownload { url, .. } => {
+                self.last_opened_url = Some(url.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.open_url(&url);
+                } else {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg(&url)
+                        .spawn();
+                }
+                true
+            }
+            _ => {
+                self.update_note = Some(
+                    "No update is ready to install. Check for Updates looks for one.".to_string(),
+                );
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
+    }
+
+    /// Returns whether the last rendered Rune frame reported dark system appearance.
+    pub fn last_system_dark(&self) -> bool {
+        self.last_system_dark.load(Ordering::Relaxed)
+    }
+
+    /// Updates `last_system_dark` (called from `view` and tests).
+    pub fn set_last_system_dark(&self, dark: bool) {
+        self.last_system_dark.store(dark, Ordering::Relaxed);
+    }
+
+    /// Returns the resolved [`ActiveTheme`] for the current `system_dark` state.
+    pub fn active_theme(&self, system_dark: bool) -> &ActiveTheme {
+        if system_dark {
+            &self.active_dark
+        } else {
+            &self.active_light
+        }
+    }
+
+    /// Returns the resolved [`ThemePalette`] for the current `system_dark` state.
+    pub fn active_palette(&self, system_dark: bool) -> &ThemePalette {
+        if system_dark {
+            &self.palette_dark
+        } else {
+            &self.palette_light
+        }
+    }
+
+    /// Re-resolves the theme catalog and cached light/dark palettes from `ThemeStore`.
+    pub fn refresh_themes(&mut self) {
+        self.theme_list = self.theme_store.list();
+        let choice = ThemeChoice {
+            theme: self.theme_id.clone(),
+            mode: self.color_mode,
+        };
+        self.active_light = self.theme_store.active(&choice, false);
+        self.active_dark = self.theme_store.active(&choice, true);
+        self.palette_light = ThemePalette::from_active(&self.active_light);
+        self.palette_dark = ThemePalette::from_active(&self.active_dark);
+        self.version = self.version.wrapping_add(1);
+        self.sync_native_color_scheme();
+    }
+
+    pub(super) fn sync_native_color_scheme(&self) {
+        if let Some(ref handle) = self.app_handle {
+            let scheme = match self.color_mode {
+                ColorMode::System => color_scheme_of(ColorMode::System),
+                ColorMode::Light => {
+                    if self.active_light.theme.theme_type == ThemeType::Dark {
+                        ColorScheme::Dark
+                    } else {
+                        ColorScheme::Light
+                    }
+                }
+                ColorMode::Dark => {
+                    if self.active_dark.theme.theme_type == ThemeType::Light {
+                        ColorScheme::Light
+                    } else {
+                        ColorScheme::Dark
+                    }
+                }
+            };
+            handle.set_color_scheme(scheme);
+        }
+    }
+
+    /// Updates `Theme` and `Color Mode`, refreshes palettes, and persists to `settings.json` atomically.
+    pub fn choose_theme(
+        &mut self,
+        theme_id: &str,
+        mode: ColorMode,
+        _system_dark: bool,
+        _tx: Option<&mut Tx>,
+    ) {
+        if !self.theme_store.has_theme(theme_id) {
+            return;
+        }
+        self.theme_id = theme_id.to_string();
+        self.color_mode = mode;
+        self.refresh_themes();
+        self.persist_settings();
+    }
+
+    /// Updates [`ColorMode`] while keeping the selected `Theme`, persisting atomically.
+    pub fn set_color_mode(&mut self, mode: ColorMode) {
+        let id = self.theme_id.clone();
+        self.choose_theme(&id, mode, false, None);
+    }
+
+    /// Updates `Appearance` (typeface, font, size, density, width, reduce motion), syncs Rune font
+    /// families, and persists atomically.
+    pub fn set_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) {
+        let normalized = appearance.normalize();
+        let (sans, mono) = normalized.font_families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+        }
+        self.appearance = normalized;
+        self.version = self.version.wrapping_add(1);
+        self.persist_settings();
+    }
+
+    /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
+    /// Returns `true` if UI-visible state changed.
+    pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
+        let mut changed = false;
+        let mut appearance_or_theme_changed = false;
+        let mut reload_themes = false;
+
+        for ev in events {
+            match ev {
+                WatchEvent::SettingsChanged => {
+                    if let Some(ref path) = self.settings_path {
+                        let next = load_settings_or_default(path);
+                        let next_app = next.appearance.normalize();
+                        if next.theme != self.theme_id
+                            || next.color_mode != self.color_mode
+                            || next_app != self.appearance
+                        {
+                            self.theme_id = next.theme;
+                            self.color_mode = next.color_mode;
+                            self.appearance = next_app;
+                            reload_themes = true;
+                            appearance_or_theme_changed = true;
+                            changed = true;
+                        }
+                        if next.launch_at_login != self.launch_at_login {
+                            self.launch_at_login = next.launch_at_login;
+                            changed = true;
+                        }
+                    }
+                }
+                WatchEvent::ThemesChanged => {
+                    reload_themes = true;
+                    changed = true;
+                }
+                WatchEvent::KeymapChanged => {
+                    if let Some(path) = self.keymap_path.clone() {
+                        self.reload_keymap_from_path(&path);
+                        changed = true;
+                    }
+                }
+                WatchEvent::SplitsChanged => {
+                    if let Some(path) = self.splits_path.clone() {
+                        self.reload_splits_from_path(&path);
+                        changed = true;
+                    }
+                }
+                WatchEvent::SnippetsChanged => {
+                    if let Some(path) = self.snippets_path.clone() {
+                        self.reload_snippets_from_path(&path);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if appearance_or_theme_changed && let Some(tx_ref) = tx {
+            let (sans, mono) = self.appearance.font_families();
+            tx_ref.set_font_families(sans, mono);
+        }
+        if reload_themes {
+            self.refresh_themes();
+        }
+        changed
+    }
+
+    pub(super) fn persist_settings(&self) {
+        if let Some(ref path) = self.settings_path {
+            let settings = Settings {
+                theme: self.theme_id.clone(),
+                color_mode: self.color_mode,
+                appearance: self.appearance.clone(),
+                launch_at_login: self.launch_at_login,
+            };
+            let _ = save_settings_atomic(path, &settings);
+        }
+    }
+}

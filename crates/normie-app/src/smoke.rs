@@ -2089,7 +2089,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
         }
         send_cmd(&mut reopened_rt, 'k');
         if !reopened_rt.state.palette.open || reopened_rt.find("palette-modal").is_none() {
-            return Err("reopened release smoke runtime failed to open Command Palette".to_string());
+            return Err(
+                "reopened release smoke runtime failed to open Command Palette".to_string(),
+            );
         }
     }
 

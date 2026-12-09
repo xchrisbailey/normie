@@ -5,6 +5,7 @@ use crate::app::NormieApp;
 use crate::attachments::{MAX_ATTACHMENT_BYTES, format_attachment_size};
 use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
+use normie_core::current_epoch_ms;
 use normie_core::domain::{
     Account, AccountId, Address, AttachmentPayload, DraftContent, OutboxItem, OutboxState,
     OutgoingMessage, current_address_entry, format_addresses, parse_addresses,
@@ -17,7 +18,6 @@ use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
     text, text_input,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Which Composer field should receive initial focus on open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -384,7 +384,7 @@ impl ComposerState {
             references: None,
             attachments: Vec::new(),
             remind_at: None,
-            remind_shown_at: now_epoch_ms(),
+            remind_shown_at: current_epoch_ms(),
             drop_hover: false,
             error: None,
             initial_focus: ComposerFocus::To,
@@ -450,7 +450,7 @@ impl ComposerState {
             references: draft.references.clone(),
             attachments: draft.attachments.clone(),
             remind_at: None,
-            remind_shown_at: now_epoch_ms(),
+            remind_shown_at: current_epoch_ms(),
             drop_hover: false,
             error: None,
             initial_focus,
@@ -526,7 +526,7 @@ impl ComposerState {
             references: plan.references,
             attachments: plan.attachments,
             remind_at: None,
-            remind_shown_at: now_epoch_ms(),
+            remind_shown_at: current_epoch_ms(),
             drop_hover: false,
             error: None,
             initial_focus: if kind == ReplyKind::Forward {
@@ -570,7 +570,7 @@ impl ComposerState {
             references: msg.references.clone(),
             attachments: msg.attachments.clone(),
             remind_at: msg.remind_at,
-            remind_shown_at: now_epoch_ms(),
+            remind_shown_at: current_epoch_ms(),
             drop_hover: false,
             error: None,
             initial_focus: ComposerFocus::Body,
@@ -698,13 +698,6 @@ impl ComposerState {
             remind_at: self.remind_at,
         })
     }
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 fn format_identity(from: &Address) -> String {
@@ -882,7 +875,7 @@ fn address_field_control(
         .single_line()
         .on_edit(move |app: &mut NormieApp| &mut app.composer_mut().address_field_mut(kind).input)
         .on_focus_change(move |app: &mut NormieApp, focused, _tx| {
-            let now_ms = now_epoch_ms();
+            let now_ms = current_epoch_ms();
             let store = app.store.clone();
             if let Some(c) = app.composer.as_mut()
                 && focused
@@ -892,7 +885,7 @@ fn address_field_control(
             }
         })
         .on_input_change(move |app: &mut NormieApp, tx| {
-            let now_ms = now_epoch_ms();
+            let now_ms = current_epoch_ms();
             let store = app.store.clone();
             if let Some(c) = app.composer.as_mut() {
                 c.active_address_field = Some(kind);

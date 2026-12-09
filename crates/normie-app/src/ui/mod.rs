@@ -4,6 +4,7 @@ pub mod icons;
 pub mod inbox;
 pub mod key_help;
 pub mod label_picker;
+pub mod list_nav;
 pub mod palette;
 pub mod reader;
 pub mod search;

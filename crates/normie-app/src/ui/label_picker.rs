@@ -2,6 +2,7 @@
 
 use crate::app::NormieApp;
 use crate::commands::token_of_key_event;
+use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::{AccountId, SNOOZED_LABEL};
 use normie_core::keymap::{PaletteItem, rank_items};
@@ -102,15 +103,10 @@ pub fn filtered_items(state: &LabelPickerState) -> Vec<LabelPickerItem> {
     out
 }
 
-/// Moves the `Label` picker selection by `delta` within the filtered list.
-pub fn move_selection(app: &mut NormieApp, delta: isize) {
+/// Moves the `Label` picker selection one row in `direction` within the filtered list.
+pub fn move_selection(app: &mut NormieApp, direction: ListNavDirection) {
     let count = filtered_items(&app.label_picker).len();
-    if count == 0 {
-        app.label_picker.selected = 0;
-        return;
-    }
-    let current = app.label_picker.selected.min(count - 1) as isize;
-    app.label_picker.selected = (current + delta).clamp(0, (count - 1) as isize) as usize;
+    step_selection_clamped(&mut app.label_picker.selected, count, direction);
 }
 
 /// Applies/toggles/creates `item` on the selected `Thread` and closes the `Label` picker.
@@ -155,42 +151,14 @@ fn handle_nav_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx, allow_jk: boo
         app.close_overlays(Some(tx));
         return true;
     }
-    match &ev.key {
-        Key::Down => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Up => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Command(ch) if *ch == 'n' || *ch == 'j' => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Command(ch) if *ch == 'p' || *ch == 'k' => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "n" || t == "j") => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "p" || t == "k") => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "j" => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "k" => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Enter if allow_jk => execute_selected(app, Some(tx)),
-        _ => false,
+    if let Some(direction) = list_nav_direction(ev, allow_jk) {
+        move_selection(app, direction);
+        return true;
     }
+    if allow_jk && ev.key == Key::Enter {
+        return execute_selected(app, Some(tx));
+    }
+    false
 }
 
 /// Renders the `l` `Label` picker modal overlay.

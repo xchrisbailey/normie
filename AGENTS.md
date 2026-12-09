@@ -16,6 +16,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 
 Every push (`.githooks/pre-push`) and CI (`.github/workflows/verify.yml`, macOS) runs:
 
+- `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
 - `cargo run -p normie-app -- --smoke`

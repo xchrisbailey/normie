@@ -5,6 +5,7 @@ use crate::provider::{
     AsyncMailProvider, ChangesOptions, ServerQuery, SyncError, search_server_with_async_provider,
 };
 use crate::smtp::build_draft_mime;
+use normie_core::current_epoch_ms;
 use normie_core::domain::{
     AccountId, AccountKind, Address, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole,
     OutgoingMessage, PendingStatus, RemoteHeader, SNOOZED_LABEL, parse_addresses,
@@ -12,7 +13,7 @@ use normie_core::domain::{
 use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 const DAY_MS: i64 = 86_400_000;
@@ -117,13 +118,6 @@ impl SyncEngineConfig {
             backoff_base: Duration::from_secs(1),
         }
     }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 /// Handle controlling a running background [`SyncEngine`] live loop.

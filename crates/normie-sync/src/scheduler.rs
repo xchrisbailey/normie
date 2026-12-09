@@ -3,10 +3,11 @@
 
 use crate::smtp::{SmtpSender, build_mime};
 use async_trait::async_trait;
+use normie_core::current_epoch_ms;
 use normie_core::store::{Store, StoreError};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
 
@@ -143,13 +144,6 @@ impl SchedulerHandle {
             let _ = handle.await;
         }
     }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 /// Unified Tokio scheduler waking via `sleep_until` + `Notify` at the earliest scheduled job.

@@ -2,6 +2,7 @@
 
 use crate::app::NormieApp;
 use crate::commands::{dispatch_command, token_of_key_event};
+use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::keymap::{PaletteItem, action_items, rank_items};
 use rune::{
@@ -67,15 +68,10 @@ pub fn filtered_items(app: &NormieApp) -> Vec<PaletteItem> {
     rank_items(&app.palette.query.text, &items, 50)
 }
 
-/// Moves the Command Palette selection by `delta` within the filtered list.
-pub fn move_selection(app: &mut NormieApp, delta: isize) {
+/// Moves the Command Palette selection one row in `direction` within the filtered list.
+pub fn move_selection(app: &mut NormieApp, direction: ListNavDirection) {
     let count = filtered_items(app).len();
-    if count == 0 {
-        app.palette.selected = 0;
-        return;
-    }
-    let current = app.palette.selected.min(count - 1) as isize;
-    app.palette.selected = (current + delta).clamp(0, (count - 1) as isize) as usize;
+    step_selection_clamped(&mut app.palette.selected, count, direction);
 }
 
 /// Executes the currently selected Command Palette item and closes the palette.
@@ -114,42 +110,14 @@ fn handle_palette_nav_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx, allow
         app.close_overlays(Some(tx));
         return true;
     }
-    match &ev.key {
-        Key::Down => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Up => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Command(ch) if *ch == 'n' || *ch == 'j' => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Command(ch) if *ch == 'p' || *ch == 'k' => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "n" || t == "j") => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "p" || t == "k") => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "j" => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "k" => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Enter if allow_jk => execute_selected(app, Some(tx)),
-        _ => false,
+    if let Some(direction) = list_nav_direction(ev, allow_jk) {
+        move_selection(app, direction);
+        return true;
     }
+    if allow_jk && ev.key == Key::Enter {
+        return execute_selected(app, Some(tx));
+    }
+    false
 }
 
 /// Renders the `Cmd+K` Command Palette modal overlay.

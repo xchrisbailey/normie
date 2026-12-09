@@ -1,9 +1,9 @@
 //! Fake store / seed generator for development and `rune-headless` tests.
 
+use crate::current_epoch_ms;
 use crate::domain::INBOX_LABEL;
 use crate::store::{Store, StoreError};
 use rusqlite::params;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Options controlling fake mailbox seeding.
 #[derive(Debug, Clone, Copy)]
@@ -23,13 +23,6 @@ impl Default for FakeSeedOptions {
             now_ms: None,
         }
     }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 /// Seeds a demo mailbox into `store` if no `Account` exists yet.

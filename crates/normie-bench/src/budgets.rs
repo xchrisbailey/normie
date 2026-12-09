@@ -19,6 +19,8 @@ pub struct PerfBudgets {
     pub thread_open_p95_ms: f64,
     /// `Done` triage frame p95 latency in ms.
     pub triage_done_p95_ms: f64,
+    /// Local SQLite FTS5 search p95 latency in ms (Electron `searchMs` parity).
+    pub search_p95_ms: f64,
     /// Settled process RSS memory ceiling in MB after idle + `PRAGMA shrink_memory`.
     pub settled_memory_mb: f64,
 }
@@ -33,6 +35,7 @@ impl Default for PerfBudgets {
             palette_p95_ms: 16.0,
             thread_open_p95_ms: 16.0,
             triage_done_p95_ms: 16.0,
+            search_p95_ms: 100.0,
             settled_memory_mb: 400.0,
         }
     }
@@ -106,6 +109,10 @@ pub struct InteractiveMetrics {
     pub thread_open: LatencyStats,
     pub thread_open_cache_hits: usize,
     pub triage_done: LatencyStats,
+    /// Local FTS5 search latency per query (Electron `searchMs` parity).
+    pub search: LatencyStats,
+    /// Total rows returned across all sampled searches; `0` means the queries never matched.
+    pub search_matches: usize,
 }
 
 /// Process memory measurements before and after idle + `PRAGMA shrink_memory`.
@@ -273,6 +280,21 @@ pub fn evaluate_budgets(report: &BenchReport, budgets: &PerfBudgets) -> (Vec<Bud
                 report.interactive.triage_done.samples
             ),
             Some(report.interactive.triage_done.samples),
+        ),
+        check_limit(
+            "search_p95_ms",
+            report.interactive.search.p95_ms,
+            budgets.search_p95_ms,
+            "ms",
+            format!(
+                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} queries, {} matches)",
+                report.interactive.search.p50_ms,
+                report.interactive.search.p95_ms,
+                report.interactive.search.max_ms,
+                report.interactive.search.samples,
+                report.interactive.search_matches
+            ),
+            Some(report.interactive.search.samples),
         ),
         check_limit(
             "settled_memory_mb",

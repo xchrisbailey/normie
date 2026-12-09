@@ -83,6 +83,13 @@ fn sample_passing_report() -> BenchReport {
                 p95_ms: 3.1,
                 max_ms: 4.0,
             },
+            search: LatencyStats {
+                samples: 20,
+                p50_ms: 2.0,
+                p95_ms: 4.5,
+                max_ms: 6.0,
+            },
+            search_matches: 340,
         },
         memory: MemoryMetrics {
             peak_rss_mb: 110.0,
@@ -107,12 +114,13 @@ fn budgets_pass_within_limits_and_fail_on_regression() {
     assert_eq!(budgets.palette_p95_ms, 16.0);
     assert_eq!(budgets.thread_open_p95_ms, 16.0);
     assert_eq!(budgets.triage_done_p95_ms, 16.0);
+    assert_eq!(budgets.search_p95_ms, 100.0);
     assert_eq!(budgets.settled_memory_mb, 400.0);
 
     let mut ok_report = sample_passing_report();
     let (checks, passed) = evaluate_budgets(&ok_report, &budgets);
     assert!(passed, "expected budgets to pass: {checks:?}");
-    assert_eq!(checks.len(), 8);
+    assert_eq!(checks.len(), 9);
     assert!(checks.iter().all(|c| c.passed));
 
     ok_report.checks = checks;
@@ -120,9 +128,10 @@ fn budgets_pass_within_limits_and_fail_on_regression() {
     let json_text = ok_report.to_json_pretty().expect("serialize report json");
     let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
     assert_eq!(parsed["passed"], true);
-    assert_eq!(parsed["checks"].as_array().map(Vec::len), Some(8));
+    assert_eq!(parsed["checks"].as_array().map(Vec::len), Some(9));
     assert!(parsed["cold_start"]["median_ms"].is_number());
     assert!(parsed["interactive"]["key_move"]["p95_ms"].is_number());
+    assert!(parsed["interactive"]["search"]["p95_ms"].is_number());
     assert!(parsed["memory"]["settled_rss_mb"].is_number());
 
     // Regress interactive p95 above 16 ms -> must fail that check and overall passed=false.
@@ -145,6 +154,17 @@ fn budgets_pass_within_limits_and_fail_on_regression() {
         checks
             .iter()
             .any(|c| c.name == "cold_start_ms" && !c.passed)
+    );
+
+    // Regress local FTS5 search above 100 ms -> must fail.
+    let mut search_report = sample_passing_report();
+    search_report.interactive.search.p95_ms = 101.0;
+    let (checks, passed) = evaluate_budgets(&search_report, &budgets);
+    assert!(!passed, "expected >100ms search p95 to fail budget");
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.name == "search_p95_ms" && !c.passed)
     );
 
     // Regress settled memory above 400 MB -> must fail.
@@ -203,7 +223,7 @@ fn smoke_benchmark_executes_all_paths_fails_on_regression_and_never_mutates_sour
         "expected smoke bench to pass configured budgets: {:?}",
         smoke_report.checks
     );
-    assert_eq!(smoke_report.checks.len(), 8);
+    assert_eq!(smoke_report.checks.len(), 9);
     assert!(smoke_report.cold_start.samples_ms.len() >= 2);
     assert!(smoke_report.interactive.key_move.samples >= 20);
     assert!(smoke_report.interactive.split_switch.samples >= 6);
@@ -212,6 +232,12 @@ fn smoke_benchmark_executes_all_paths_fails_on_regression_and_never_mutates_sour
     assert!(smoke_report.interactive.thread_open.samples >= 5);
     assert!(smoke_report.interactive.thread_open_cache_hits > 0);
     assert!(smoke_report.interactive.triage_done.samples >= 5);
+    assert!(smoke_report.interactive.search.samples >= 5);
+    assert!(
+        smoke_report.interactive.search_matches > 0,
+        "expected FTS5 search queries to match rows: {:?}",
+        smoke_report.interactive.search
+    );
     assert!(smoke_report.memory.writer_shrink_count >= 1);
     assert!(smoke_report.memory.reader_shrink_count >= 1);
     assert!(smoke_report.memory.settled_rss_mb > 0.0);
@@ -331,5 +357,5 @@ fn cli_parses_flags_and_binary_outputs_valid_json_and_fails_on_missing_db() {
         serde_json::from_str(&stdout).expect("binary --json output must be valid JSON");
     assert_eq!(parsed["mode"], "synthetic");
     assert_eq!(parsed["total_messages"], 300);
-    assert_eq!(parsed["checks"].as_array().map(Vec::len), Some(8));
+    assert_eq!(parsed["checks"].as_array().map(Vec::len), Some(9));
 }

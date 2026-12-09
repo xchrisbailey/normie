@@ -3,6 +3,7 @@
 use crate::mime::extract_text;
 use async_trait::async_trait;
 use mail_parser::MessageParser;
+use normie_core::current_epoch_ms;
 use normie_core::domain::{
     Address, Caps, ChangeSet, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage,
     RemoteHeader, SyncState,
@@ -12,7 +13,6 @@ pub use normie_core::search::{SearchField, ServerQuery, server_query};
 use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -621,13 +621,6 @@ const MAX_SERVER_SEARCH_PER_MAILBOX: usize = 200;
 pub struct ServerSearchOutcome {
     pub fetched: usize,
     pub inbox_changed: bool,
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 /// Selects target mailboxes for server search: Gmail searches `[Gmail]/All Mail` (or `All`);
