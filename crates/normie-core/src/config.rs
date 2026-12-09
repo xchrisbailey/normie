@@ -86,13 +86,24 @@ impl Density {
 }
 
 /// Reader / compose column width preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColumnWidth {
     Narrow,
     #[default]
     Standard,
     Wide,
+}
+
+impl ColumnWidth {
+    /// Column width in logical pixels matching Electron's `--column` (`600 / 720 / 900`).
+    pub const fn width_px(self) -> f32 {
+        match self {
+            Self::Narrow => 600.0,
+            Self::Standard => 720.0,
+            Self::Wide => 900.0,
+        }
+    }
 }
 
 /// Appearance settings persisted in `settings.json`.
@@ -127,6 +138,11 @@ impl Appearance {
     /// Returns the row height in logical pixels for the configured [`Density`].
     pub const fn row_height_px(&self) -> f32 {
         self.density.row_height_px()
+    }
+
+    /// Returns the column width in logical pixels for the configured [`ColumnWidth`].
+    pub const fn column_width_px(&self) -> f32 {
+        self.width.width_px()
     }
 
     /// Normalizes `font` (must be supported by `family`) and `size` (`12..=16`, defaulting to `13`).

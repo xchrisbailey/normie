@@ -1,14 +1,17 @@
 //! Virtualized `Unified Inbox` view.
 
 use crate::app::NormieApp;
+use crate::commands::dispatch_command;
 use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
 use crate::ui::update_badge;
-use crate::ui::{splits, sync_badge};
+use crate::ui::{icons, splits, sync_badge};
 use normie_core::when::describe_when_ms;
-use rune::{Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{
+    Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, row, text,
+};
 
-/// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
+/// Builds the root `Unified Inbox` element tree centered at the configured zen column width.
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -> El {
     let base_size = f32::from(state.appearance.size);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
@@ -16,62 +19,116 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
     let row_height = state.appearance.row_height_px();
+    let col_w = state.appearance.column_width_px();
+    let top_drag_h = if cx.titlebar_inset() > 0.0 {
+        40.0
+    } else {
+        16.0
+    };
 
     let count = state.rows.len();
-    let show_hints = cx.window_size().0 >= 980.0;
-    let mut tools = row().gap(10.0).center_y();
+    let tool_btn = |key: &'static str,
+                    a11y_label: &'static str,
+                    svg: &'static rune::Icon,
+                    cmd_id: &'static str| {
+        el().key(key)
+            .role("button")
+            .label(a11y_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(28.0, 28.0)
+            .center()
+            .radius(6.0)
+            .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                dispatch_command(app, cmd_id, Some(tx));
+            })
+            .child(icons::svg_icon(svg, 18.0, palette.fg3))
+    };
+
+    let mut tools = row().gap(6.0).center_y();
     if let Some(badge) = update_badge::view(state, palette) {
         tools = tools.child(badge);
     }
-    tools = tools.child(sync_badge::view(state, palette, label_style));
-    if show_hints {
-        tools = tools.child(
-            text("j/k move · / search · Tab/] split · ⌘K")
-                .key("key-hints")
-                .font(mono_style)
-                .color(palette.fg3),
+    tools = tools
+        .child(sync_badge::view(state, palette, label_style))
+        .child(
+            row()
+                .key("inbox-toolbar")
+                .role("toolbar")
+                .label("App")
+                .gap(2.0)
+                .center_y()
+                .child(tool_btn(
+                    "tool-inbox-btn",
+                    "Inbox",
+                    &icons::MAIL_ICON,
+                    "go.inbox",
+                ))
+                .child(tool_btn(
+                    "tool-search-btn",
+                    "Search",
+                    &icons::SEARCH_ICON,
+                    "search.open",
+                ))
+                .child(tool_btn(
+                    "tool-compose-btn",
+                    "Compose",
+                    &icons::COMPOSE_ICON,
+                    "compose.new",
+                ))
+                .child(
+                    el().key("settings-open-btn")
+                        .role("button")
+                        .label("Settings")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(6.0)
+                        .on_press(|app: &mut NormieApp| {
+                            app.open_settings(SettingsTab::Appearance);
+                        })
+                        .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
+                ),
         );
-    }
-    tools = tools.child(
-        el().key("settings-open-btn")
-            .role("button")
-            .label("Settings")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(palette.well)
-            .border(1.0, palette.line)
-            .on_press(|app: &mut NormieApp| {
-                app.open_settings(SettingsTab::Appearance);
-            })
-            .child(text("Settings").font(label_style).color(palette.fg)),
-    );
 
-    // The window is full-size-content: the traffic lights sit over this bar's leading edge, and
-    // the bar stands in for the titlebar, so it drags the window.
-    let header = row()
+    // Full-width macOS drag band above/around the centered zen header row so traffic lights
+    // sit in the empty top band rather than colliding with Split tabs on narrow windows.
+    let header = col()
         .key("top-bar")
         .w_full()
-        .h(44.0)
-        .pl(16.0 + cx.titlebar_inset())
-        .pr(16.0)
+        .pt(top_drag_h)
+        .pb(12.0)
         .window_drag()
-        .gap(12.0)
-        .center_y()
-        .justify_between()
+        .items_center()
         .fill(palette.ground)
-        .border(1.0, palette.line)
-        .child(splits::tab_bar(state, cx, palette))
-        .child(tools);
+        .child(
+            row()
+                .key("top-bar-inner")
+                .w_full()
+                .max_w(col_w)
+                .h(36.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(splits::tab_bar(state, cx, palette))
+                .child(tools),
+        );
 
     let content = if count == 0 {
-        el().key("inbox-empty").w_full().grow(1.0).center().child(
-            text(format!("No Threads in {}", state.active_split().name))
-                .font(body_style)
-                .color(palette.fg3),
-        )
+        col()
+            .key("inbox-empty")
+            .w_full()
+            .max_w(col_w)
+            .grow(1.0)
+            .center()
+            .gap(12.0)
+            .child(icons::svg_icon(&icons::DONE_MARK, 48.0, palette.fg3))
+            .child(
+                text(format!("No Threads in {}", state.active_split().name))
+                    .font(body_style)
+                    .color(palette.fg3),
+            )
     } else {
         let ver = (
             state.version,
@@ -79,6 +136,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             count,
             state.active_split_id.clone(),
             state.account_filter.clone(),
+            state.appearance.width,
         );
         let p = *palette;
         let list = col()
@@ -117,8 +175,10 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                         .key(format!("inner-{}-{}", r.account_id, r.thread_key))
                         .w_full()
                         .h(row_height)
-                        .px(16.0)
+                        .px(12.0)
                         .gap(10.0)
+                        .radius(8.0)
+                        .cursor(Cursor::Pointer)
                         .center_y()
                         .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
                         .on_press_tx(move |app: &mut NormieApp, tx| {
@@ -146,22 +206,29 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                             text(&r.from)
                                 .font(from_font)
                                 .color(if r.unread { p.fg } else { p.fg2 })
-                                .w(180.0)
+                                .w(140.0)
                                 .truncate(),
                         )
                         .child(
-                            text(&r.subject)
-                                .font(subj_font)
-                                .color(if is_sel || r.unread { p.fg } else { p.fg2 })
-                                .w(300.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(&r.snippet)
-                                .font(label_style)
-                                .color(p.fg3)
+                            row()
                                 .grow(1.0)
-                                .truncate(),
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(&r.subject)
+                                        .font(subj_font)
+                                        .color(if is_sel || r.unread { p.fg } else { p.fg2 })
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(&r.snippet)
+                                        .font(label_style)
+                                        .color(p.fg3)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
                         );
 
                     for lbl in &r.tags.labels {
@@ -188,20 +255,24 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                     }
                     if r.tags.reminder {
                         row_el = row_el.child(
-                            text("⏰ Reminder")
+                            row()
                                 .key(format!("reminder-{}-{}", r.account_id, r.thread_key))
                                 .label("Back because nobody replied")
-                                .font(mono_style)
-                                .color(p.accent),
+                                .gap(4.0)
+                                .center_y()
+                                .child(icons::svg_icon(&icons::SNOOZE_ICON, 13.0, p.accent))
+                                .child(text("Reminder").font(mono_style).color(p.accent)),
                         );
                     } else if let Some(wake_at) = r.tags.snoozed_until {
                         let until = describe_when_ms(wake_at, st.outbox_clock_ms, true);
                         row_el = row_el.child(
-                            text(format!("⏰ {until}"))
+                            row()
                                 .key(format!("snoozed-{}-{}", r.account_id, r.thread_key))
                                 .label(format!("Snoozed until {until}"))
-                                .font(mono_style)
-                                .color(p.accent),
+                                .gap(4.0)
+                                .center_y()
+                                .child(icons::svg_icon(&icons::SNOOZE_ICON, 13.0, p.accent))
+                                .child(text(until).font(mono_style).color(p.accent)),
                         );
                     }
 
@@ -212,6 +283,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
 
         el().key("inbox-scroll")
             .w_full()
+            .max_w(col_w)
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
@@ -222,6 +294,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         .key("root")
         .w_full()
         .h_full()
+        .px(24.0)
+        .items_center()
         .fill(palette.ground)
         .child(header);
     if let Some(acct_bar) = splits::account_filter_bar(state, palette) {
@@ -252,10 +326,12 @@ fn needs_sign_in_banner(
     let mut banner = row()
         .key("needs-sign-in-banner")
         .w_full()
-        .px(16.0)
+        .max_w(state.appearance.column_width_px())
+        .px(14.0)
         .py(10.0)
         .gap(8.0)
         .center_y()
+        .radius(8.0)
         .fill(palette.paper)
         .border(1.0, palette.line2);
 

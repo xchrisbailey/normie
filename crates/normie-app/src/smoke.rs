@@ -1342,7 +1342,17 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     send_key(&mut rt, Key::Escape);
     if rt.find("split-tab-receipts").is_none() {
-        return Err("newly created Split tab must appear live in header tab bar".to_string());
+        rt.try_click("split-more-btn")
+            .map_err(|e| format!("open More Splits to check receipts: {e}"))?;
+        if rt.find("split-more-item-receipts").is_none() {
+            return Err(
+                "newly created Split must appear live in header tab bar or More menu".to_string(),
+            );
+        }
+        send_key(&mut rt, Key::Escape);
+        if rt.state.split_more_open {
+            return Err("Escape must close More Splits menu".to_string());
+        }
     }
 
     // Verify `/` opens Search overlay, live FTS5 filtering works, j/k/Arrow selection works,

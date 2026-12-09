@@ -1,5 +1,6 @@
 pub mod add_account;
 pub mod composer;
+pub mod icons;
 pub mod inbox;
 pub mod key_help;
 pub mod label_picker;

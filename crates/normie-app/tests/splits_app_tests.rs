@@ -1,7 +1,7 @@
 use normie_app::app::{NormieApp, app_spec};
 use normie_app::commands::dispatch_command;
 use normie_app::ui::settings::SettingsTab;
-use normie_core::config::{Appearance, ColorMode};
+use normie_core::config::{Appearance, ColorMode, ColumnWidth};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::splits::{SplitEntry, StringOrList, load_splits_file};
@@ -440,8 +440,14 @@ fn settings_splits_tab_creates_edits_reorders_and_deletes_splits_live() {
     });
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.settings_open);
-    assert!(rt.find("split-tab-receipts").is_some());
-    rt.try_click("split-tab-receipts").unwrap();
+    if rt.find("split-tab-receipts").is_some() {
+        rt.try_click("split-tab-receipts").unwrap();
+    } else {
+        rt.try_click("split-more-btn").unwrap();
+        rt.frame(1.0 / 60.0);
+        rt.try_click("split-more-item-receipts").unwrap();
+    }
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_split_id, "receipts");
     assert!(rt.state.rows.iter().any(|r| r.thread_key == "h-2"));
     assert!(rt.state.rows.iter().all(|r| {
@@ -524,4 +530,91 @@ fn top_bars_keep_their_first_control_clear_of_the_traffic_lights() {
         close >= lights,
         "Settings Back starts at {close}, under the traffic lights (to {lights})"
     );
+}
+
+#[test]
+fn zen_column_tracks_appearance_width_and_clears_top_drag_band_with_header_icons() {
+    let (tmp, store, accounts) = seed_two_accounts();
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    let splits_path = tmp.splits_path.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!("App::init overrides")))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                None,
+                themes_dir,
+            )
+            .unwrap()
+            .with_accounts(accounts)
+            .with_splits_path(splits_path)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    // Standard width = 720px centered inside 1280px window -> x ~= 280.0
+    let (inbox_rect, _) = rt.presented("inbox-scroll").unwrap();
+    assert!((inbox_rect[2] - 720.0).abs() < 1.0, "got {}", inbox_rect[2]);
+    assert!(
+        (inbox_rect[0] - 280.0).abs() < 2.0,
+        "expected centered x~280, got {}",
+        inbox_rect[0]
+    );
+
+    // Narrow = 600px centered -> x ~= 340.0
+    rt.state.appearance.width = ColumnWidth::Narrow;
+    rt.state.version = rt.state.version.wrapping_add(1);
+    rt.invalidate();
+    rt.frame(0.05);
+    let (narrow_rect, _) = rt.presented("inbox-scroll").unwrap();
+    assert!(
+        (narrow_rect[2] - 600.0).abs() < 1.0,
+        "got {}",
+        narrow_rect[2]
+    );
+    assert!(
+        (narrow_rect[0] - 340.0).abs() < 2.0,
+        "got {}",
+        narrow_rect[0]
+    );
+
+    // Wide = 900px centered -> x ~= 190.0
+    rt.state.appearance.width = ColumnWidth::Wide;
+    rt.state.version = rt.state.version.wrapping_add(1);
+    rt.invalidate();
+    rt.frame(0.1);
+    let (wide_rect, _) = rt.presented("inbox-scroll").unwrap();
+    assert!((wide_rect[2] - 900.0).abs() < 1.0, "got {}", wide_rect[2]);
+    assert!((wide_rect[0] - 190.0).abs() < 2.0, "got {}", wide_rect[0]);
+
+    // Header tool icon buttons exist and work
+    for key in [
+        "tool-inbox-btn",
+        "tool-search-btn",
+        "tool-compose-btn",
+        "settings-open-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing header icon button {key}");
+    }
+    let (tab_rect, _) = rt.presented("split-tab-inbox").unwrap();
+    assert!(
+        tab_rect[1] >= 40.0,
+        "Split tab top {} should clear 40px macOS drag band",
+        tab_rect[1]
+    );
+
+    rt.try_click("tool-search-btn").unwrap();
+    rt.frame(0.15);
+    assert!(rt.state.search.open, "search icon button opens search");
+    rt.key(key_ev(Key::Escape, false));
+    rt.frame(0.2);
+
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.frame(0.25);
+    assert!(rt.state.composer.is_some(), "compose icon opens composer");
 }

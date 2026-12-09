@@ -90,6 +90,10 @@ fn settings_loader_uses_defaults_for_missing_or_partial_json() {
     assert_eq!(missing.appearance.font, FontChoice::Sans);
     assert_eq!(missing.appearance.density, Density::Comfortable);
     assert_eq!(missing.appearance.row_height_px(), 44.0);
+    assert_eq!(missing.appearance.column_width_px(), 720.0);
+    assert_eq!(ColumnWidth::Narrow.width_px(), 600.0);
+    assert_eq!(ColumnWidth::Standard.width_px(), 720.0);
+    assert_eq!(ColumnWidth::Wide.width_px(), 900.0);
 
     std::fs::write(
         &tmp,

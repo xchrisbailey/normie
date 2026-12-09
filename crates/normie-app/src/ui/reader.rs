@@ -3,13 +3,12 @@
 use crate::app::NormieApp;
 use crate::commands::dispatch_command;
 use crate::reader::OpenReader;
-use crate::ui::sync_badge;
 use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::ToastKind;
-use rune::{El, Family, TextStyle, col, el, row, text};
+use crate::ui::{icons, sync_badge};
+use rune::{Color, Cursor, El, Family, TextStyle, col, el, row, text};
 
-/// Builds the Reader element tree when a `Thread` is open.
-/// `titlebar_inset` is `Cx::titlebar_inset`: the traffic lights' width over the toolbar's leading edge.
+/// Builds the Reader element tree centered at the configured zen column width.
 pub fn view(
     state: &NormieApp,
     open: &OpenReader,
@@ -21,6 +20,8 @@ pub fn view(
     let subject_style = TextStyle::new((base_size + 5.0).max(18.0), 600.0).family(Family::Sans);
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
+    let col_w = state.appearance.column_width_px();
+    let top_drag_h = if titlebar_inset > 0.0 { 40.0 } else { 16.0 };
 
     // Sync document HTML / WKWebView state when not covered by a modal overlay.
     state
@@ -34,142 +35,167 @@ pub fn view(
 
     let toolbar_btn = |key: &'static str,
                        a11y_label: &'static str,
+                       svg: Option<&'static rune::Icon>,
                        caption: String,
                        cmd_id: &'static str,
                        active: bool| {
-        el().key(key)
+        let fg = if active { palette.accent } else { palette.fg2 };
+        let mut btn = row()
+            .key(key)
             .role("button")
             .label(a11y_label)
-            .px(10.0)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(8.0)
             .py(5.0)
+            .gap(4.0)
+            .center_y()
             .radius(6.0)
             .fill(if active { palette.sel } else { palette.well })
             .border(1.0, if active { palette.accent } else { palette.line })
             .on_press_tx(move |app: &mut NormieApp, tx| {
                 dispatch_command(app, cmd_id, Some(tx));
-            })
-            .child(text(caption).font(mono_style).color(if active {
-                palette.accent
-            } else {
-                palette.fg2
-            }))
+            });
+        if let Some(icon_def) = svg {
+            btn = btn.child(icons::svg_icon(icon_def, 14.0, fg));
+        }
+        if !caption.is_empty() {
+            btn = btn.child(text(caption).font(mono_style).color(fg));
+        }
+        btn
     };
 
-    let toolbar = row()
+    let toolbar = col()
         .key("reader-bar")
         .role("toolbar")
         .label("Thread")
         .w_full()
-        .h(44.0)
-        .pl(16.0 + titlebar_inset)
-        .pr(16.0)
+        .pt(top_drag_h)
+        .pb(10.0)
         .window_drag()
-        .gap(8.0)
-        .center_y()
-        .justify_between()
+        .items_center()
         .fill(palette.ground)
-        .border(1.0, palette.line)
-        .child(
-            el().key("reader-back")
-                .role("button")
-                .label("Back to Unified Inbox")
-                .px(10.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(palette.sel)
-                .on_press_tx(|app: &mut NormieApp, tx| {
-                    dispatch_command(app, "reader.close", Some(tx));
-                })
-                .child(
-                    text("← Unified Inbox · Esc")
-                        .font(bold_style)
-                        .color(palette.fg),
-                ),
-        )
         .child(
             row()
+                .w_full()
+                .max_w(col_w)
+                .h(36.0)
                 .gap(8.0)
                 .center_y()
-                .child(sync_badge::view(state, palette, label_style))
-                .child(toolbar_btn(
-                    "reader-reply",
-                    "Reply",
-                    "Reply · r".to_string(),
-                    "compose.reply",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-reply-all",
-                    "Reply All",
-                    "Reply All · a".to_string(),
-                    "compose.replyAll",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-forward",
-                    "Forward",
-                    "Forward · f".to_string(),
-                    "compose.forward",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-star",
-                    if is_starred { "Unstar" } else { "Star" },
-                    if is_starred {
-                        "★ Starred · s".to_string()
-                    } else {
-                        "Star · s".to_string()
-                    },
-                    "thread.star",
-                    is_starred,
-                ))
-                .child(toolbar_btn(
-                    "reader-read",
-                    if is_unread {
-                        "Mark Read"
-                    } else {
-                        "Mark Unread"
-                    },
-                    if is_unread {
-                        "Mark read · u".to_string()
-                    } else {
-                        "Unread · u".to_string()
-                    },
-                    "thread.toggleRead",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-mute",
-                    if is_muted { "Unmute" } else { "Mute" },
-                    if is_muted {
-                        "Unmute · m".to_string()
-                    } else {
-                        "Mute · m".to_string()
-                    },
-                    "thread.mute",
-                    is_muted,
-                ))
-                .child(toolbar_btn(
-                    "reader-label",
-                    "Apply Label",
-                    "Label · l".to_string(),
-                    "thread.label",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-delete",
-                    "Delete",
-                    "Delete · #".to_string(),
-                    "thread.delete",
-                    false,
-                ))
-                .child(toolbar_btn(
-                    "reader-done",
-                    "Done",
-                    "Done · e".to_string(),
-                    "thread.done",
-                    false,
-                )),
+                .justify_between()
+                .child(
+                    row()
+                        .key("reader-back")
+                        .role("button")
+                        .label("Back to Unified Inbox")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(Color::TRANSPARENT)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            dispatch_command(app, "reader.close", Some(tx));
+                        })
+                        .child(icons::svg_icon(&icons::BACK_ICON, 16.0, palette.fg2))
+                        .child(text("Back").font(bold_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(sync_badge::view(state, palette, label_style))
+                        .child(toolbar_btn(
+                            "reader-reply",
+                            "Reply",
+                            Some(&icons::REPLY_ICON),
+                            "Reply".to_string(),
+                            "compose.reply",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-reply-all",
+                            "Reply All",
+                            None,
+                            "All".to_string(),
+                            "compose.replyAll",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-forward",
+                            "Forward",
+                            None,
+                            "Fwd".to_string(),
+                            "compose.forward",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-star",
+                            if is_starred { "Unstar" } else { "Star" },
+                            None,
+                            if is_starred {
+                                "★".to_string()
+                            } else {
+                                "☆".to_string()
+                            },
+                            "thread.star",
+                            is_starred,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-read",
+                            if is_unread {
+                                "Mark Read"
+                            } else {
+                                "Mark Unread"
+                            },
+                            None,
+                            if is_unread {
+                                "Read".to_string()
+                            } else {
+                                "Unread".to_string()
+                            },
+                            "thread.toggleRead",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-mute",
+                            if is_muted { "Unmute" } else { "Mute" },
+                            None,
+                            if is_muted {
+                                "Unmute".to_string()
+                            } else {
+                                "Mute".to_string()
+                            },
+                            "thread.mute",
+                            is_muted,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-label",
+                            "Apply Label",
+                            None,
+                            "Label".to_string(),
+                            "thread.label",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-delete",
+                            "Delete",
+                            None,
+                            "#".to_string(),
+                            "thread.delete",
+                            false,
+                        ))
+                        .child(toolbar_btn(
+                            "reader-done",
+                            "Done",
+                            Some(&icons::DONE_ICON),
+                            "Done".to_string(),
+                            "thread.done",
+                            false,
+                        )),
+                ),
         );
 
     let subject_text = if open.subject.is_empty() {
@@ -184,7 +210,7 @@ pub fn view(
     let mut subject_col = col()
         .key("reader-subject")
         .w_full()
-        .px(28.0)
+        .max_w(col_w)
         .py(14.0)
         .gap(8.0)
         .fill(palette.ground)
@@ -216,6 +242,8 @@ pub fn view(
         .key("reader-root")
         .w_full()
         .h_full()
+        .px(24.0)
+        .items_center()
         .fill(palette.ground)
         .child(toolbar)
         .child(subject_header);
@@ -230,10 +258,12 @@ pub fn view(
         let images_bar = row()
             .key("images-bar")
             .w_full()
-            .px(28.0)
+            .max_w(col_w)
+            .px(12.0)
             .py(8.0)
             .gap(10.0)
             .center_y()
+            .radius(8.0)
             .fill(palette.well)
             .border(1.0, palette.line)
             .child(
@@ -275,7 +305,7 @@ pub fn view(
         root = root.child(
             el().key("reader-status")
                 .w_full()
-                .px(28.0)
+                .max_w(col_w)
                 .py(6.0)
                 .fill(palette.paper)
                 .child(text(note).font(label_style).color(palette.fg2)),
@@ -290,8 +320,10 @@ pub fn view(
                 .role(if is_err { "alert" } else { "status" })
                 .label(latest_toast.text.clone())
                 .w_full()
-                .px(28.0)
+                .max_w(col_w)
+                .px(12.0)
                 .py(8.0)
+                .radius(8.0)
                 .fill(palette.paper)
                 .border(
                     1.0,
@@ -316,6 +348,7 @@ pub fn view(
         root = root.child(
             el().key("reader-hidden-under-modal")
                 .w_full()
+                .max_w(col_w)
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(palette.ground),
@@ -324,6 +357,7 @@ pub fn view(
         root = root.child(
             el().key("reader-loading")
                 .w_full()
+                .max_w(col_w)
                 .grow(1.0)
                 .center()
                 .child(text("Loading…").font(label_style).color(palette.fg3)),
@@ -332,6 +366,7 @@ pub fn view(
         root = root.child(
             el().key("reader-webview")
                 .w_full()
+                .max_w(col_w)
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(palette.ground)

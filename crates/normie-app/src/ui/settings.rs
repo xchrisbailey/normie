@@ -3,6 +3,7 @@
 use crate::app::{NormieApp, TriRule};
 use crate::shell::login_item_note;
 use crate::ui::add_account::{self, AddAccountMode};
+use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 use crate::updater::{UpdateState, update_note};
 use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
@@ -57,8 +58,7 @@ impl SettingsTab {
     }
 }
 
-/// Builds the Settings panel view over the active [`ThemePalette`].
-/// `titlebar_inset` is `Cx::titlebar_inset`: the traffic lights' width over the header's leading edge.
+/// Builds the Settings panel view centered at the configured zen column width.
 pub fn view(
     state: &NormieApp,
     palette: &ThemePalette,
@@ -71,48 +71,60 @@ pub fn view(
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let label_style = TextStyle::new(base_size, 500.0).family(Family::Sans);
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
+    let col_w = state.appearance.column_width_px();
+    let top_drag_h = if titlebar_inset > 0.0 { 40.0 } else { 16.0 };
 
-    let header = row()
+    let header = col()
         .key("settings-header")
         .w_full()
-        .h(48.0)
-        .pl(20.0 + titlebar_inset)
-        .pr(20.0)
+        .pt(top_drag_h)
+        .pb(10.0)
         .window_drag()
-        .gap(12.0)
-        .center_y()
-        .justify_between()
+        .items_center()
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
         .child(
             row()
+                .w_full()
+                .max_w(col_w)
+                .h(36.0)
                 .gap(12.0)
                 .center_y()
+                .justify_between()
                 .child(
-                    el().key("settings-close-btn")
-                        .role("button")
-                        .label("Close Settings")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
-                        .on_press(|app: &mut NormieApp| {
-                            app.close_settings();
-                        })
-                        .child(text("← Back").font(label_style).color(palette.fg)),
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("settings-close-btn")
+                                .role("button")
+                                .label("Close Settings")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(8.0)
+                                .py(5.0)
+                                .gap(4.0)
+                                .center_y()
+                                .radius(6.0)
+                                .fill(palette.well)
+                                .border(1.0, palette.line)
+                                .on_press(|app: &mut NormieApp| {
+                                    app.close_settings();
+                                })
+                                .child(icons::svg_icon(&icons::BACK_ICON, 15.0, palette.fg2))
+                                .child(text("Back").font(label_style).color(palette.fg)),
+                        )
+                        .child(text("Settings").font(title_style).color(palette.fg)),
                 )
-                .child(text("Settings").font(title_style).color(palette.fg)),
-        )
-        .child(text("Esc to close").font(note_style).color(palette.fg3));
+                .child(text("Esc to close").font(note_style).color(palette.fg3)),
+        );
 
     let mut tabs = row()
         .key("settings-tabs")
         .role("tablist")
         .w_full()
-        .px(20.0)
+        .max_w(col_w)
         .py(8.0)
         .gap(6.0)
         .fill(palette.ground)
@@ -196,17 +208,11 @@ pub fn view(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(
-            col().w_full().items_center().py(24.0).px(24.0).child(
+            col().w_full().items_center().py(24.0).child(
                 col()
                     .key("settings-body")
                     .w_full()
-                    .max_w(
-                        if matches!(state.settings_tab, SettingsTab::Splits | SettingsTab::Mail) {
-                            920.0
-                        } else {
-                            720.0
-                        },
-                    )
+                    .max_w(col_w)
                     .gap(28.0)
                     .child(body_content),
             ),
@@ -216,6 +222,8 @@ pub fn view(
         .key("settings-panel")
         .w_full()
         .h_full()
+        .px(24.0)
+        .items_center()
         .fill(palette.ground)
         .child(header)
         .child(tabs)

@@ -1,17 +1,18 @@
 //! `Split` tab bar with `tab-fit` overflow into `More`, plus the `Account` filter bar.
 
 use crate::app::NormieApp;
+use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 use normie_core::splits::{SplitDef, SplitSummary, split_tabs, tabs_that_fit};
 use rune::{Color, Cursor, Cx, El, Family, TextStyle, Tx, col, el, row, text};
 use std::collections::BTreeMap;
 
-const TAB_GAP: f32 = 4.0;
+const TAB_GAP: f32 = 2.0;
 
 fn tab_styles(base_size: f32) -> (TextStyle, TextStyle, TextStyle) {
     let name_style = TextStyle::new(base_size, 500.0).family(Family::Sans);
     let active_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
-    let count_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
+    let count_style = TextStyle::new((base_size - 2.0).max(10.0), 400.0).family(Family::Sans);
     (name_style, active_style, count_style)
 }
 
@@ -24,22 +25,20 @@ fn tab_face(
     active_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
-    let mut inner = row().gap(6.0).center_y().child(
-        text(&split.name)
-            .font(if active { active_style } else { name_style })
-            .color(if active { palette.fg } else { palette.fg2 }),
-    );
-
-    if summary.unread_count > 0 {
-        inner = inner
-            .child(el().size(6.0, 6.0).radius(3.0).fill(palette.accent))
-            .child(
-                text(format!("{}", summary.unread_count))
-                    .key(format!("split-unread-{}", split.id))
-                    .font(count_style)
-                    .color(palette.accent),
-            );
-    }
+    let icon_color = icons::split_icon_color(&split.id, palette);
+    let mut inner = row()
+        .gap(5.0)
+        .center_y()
+        .child(icons::svg_icon(
+            icons::split_icon(&split.id),
+            15.0,
+            icon_color,
+        ))
+        .child(
+            text(&split.name)
+                .font(if active { active_style } else { name_style })
+                .color(if active { palette.fg } else { palette.fg2 }),
+        );
 
     if summary.count > 0 {
         inner = inner.child(
@@ -47,6 +46,15 @@ fn tab_face(
                 .key(format!("split-count-{}", split.id))
                 .font(count_style)
                 .color(palette.fg3),
+        );
+    }
+
+    if summary.unread_count > 0 || summary.unread {
+        inner = inner.child(
+            el().key(format!("split-unread-{}", split.id))
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(icon_color),
         );
     }
 
@@ -72,7 +80,7 @@ pub fn measure_row(state: &NormieApp, palette: &ThemePalette) -> El {
         let active = split.id == state.active_split_id;
         strip = strip.child(
             el().key(format!("measure-{}", split.id))
-                .px(10.0)
+                .px(7.0)
                 .py(5.0)
                 .child(tab_face(
                     split,
@@ -88,9 +96,9 @@ pub fn measure_row(state: &NormieApp, palette: &ThemePalette) -> El {
 
     strip.child(
         el().key("measure-more")
-            .px(10.0)
+            .px(6.0)
             .py(5.0)
-            .child(text("More ▾").font(name_style).color(palette.fg2)),
+            .child(icons::svg_icon(&icons::MORE_ICON, 18.0, palette.fg2)),
     )
 }
 
@@ -99,22 +107,24 @@ fn compute_fit(
     cx: &Cx<NormieApp>,
     summaries: &BTreeMap<String, SplitSummary>,
 ) -> usize {
-    let fallback_room = (cx.window_size().0 - 240.0).max(160.0);
+    let col_w = state.appearance.column_width_px();
+    let fallback_room = (cx.window_size().0.min(col_w) - 180.0).max(120.0);
     let room = cx
         .layout_size("split-room")
         .map_or(fallback_room, |sz| sz[0]);
     let more_w = cx
         .layout_size_in("split-measure-row", "measure-more")
-        .map_or(68.0, |sz| sz[0]);
+        .map_or(36.0, |sz| sz[0]);
     let widths: Vec<f32> = state
         .splits
         .iter()
         .map(|s| {
             let measure_key = format!("measure-{}", s.id);
             let sum = summaries.get(&s.id);
-            let approx = (s.name.len() as f32) * 8.0
+            let approx = 21.0
+                + (s.name.len() as f32) * 8.0
                 + if sum.is_some_and(|x| x.unread_count > 0) {
-                    28.0
+                    26.0
                 } else {
                     0.0
                 }
@@ -123,7 +133,7 @@ fn compute_fit(
                 } else {
                     0.0
                 }
-                + 24.0;
+                + 20.0;
             cx.layout_size_in("split-measure-row", &measure_key)
                 .map_or(approx, |sz| sz[0])
         })
@@ -165,7 +175,7 @@ pub fn tab_bar(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette
                 .checked(active)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(10.0)
+                .px(7.0)
                 .py(5.0)
                 .radius(6.0)
                 .fill(if active {
@@ -206,23 +216,22 @@ pub fn tab_bar(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette
             .label("More Splits")
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .px(10.0)
+            .px(6.0)
             .py(5.0)
-            .gap(6.0)
+            .gap(5.0)
             .center_y()
             .radius(6.0)
             .fill(if state.split_more_open {
                 palette.sel
             } else {
-                palette.well
+                Color::TRANSPARENT
             })
-            .border(1.0, palette.line)
             .on_press(|app: &mut NormieApp| {
                 app.split_more_open = !app.split_more_open;
             })
-            .child(text("More ▾").font(name_style).color(palette.fg2));
+            .child(icons::svg_icon(&icons::MORE_ICON, 18.0, palette.fg2));
         if any_unread {
-            more_btn = more_btn.child(el().size(6.0, 6.0).radius(3.0).fill(palette.accent));
+            more_btn = more_btn.child(el().size(5.0, 5.0).radius(2.5).fill(palette.accent));
         }
         bar = bar.child(more_btn);
     }
@@ -244,6 +253,19 @@ pub fn more_menu(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) 
 
     let base_size = f32::from(state.appearance.size);
     let (name_style, active_style, count_style) = tab_styles(base_size);
+    let col_w = state.appearance.column_width_px();
+    let drag_top = if cx.titlebar_inset() > 0.0 {
+        40.0
+    } else {
+        16.0
+    };
+    let (menu_left, menu_top) = cx.layout("split-more-btn").map_or_else(
+        || {
+            let fallback_left = ((cx.window_size().0 - col_w).max(48.0) * 0.5) + 16.0;
+            (fallback_left, drag_top + 42.0)
+        },
+        |r| (r[0], r[1] + r[3] + 6.0),
+    );
 
     let mut list = col()
         .key("split-more-menu")
@@ -300,7 +322,10 @@ pub fn more_menu(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) 
             .on_press(|app: &mut NormieApp| {
                 app.split_more_open = false;
             })
-            .child(el().pin(Some(16.0), Some(48.0), None, None).child(list)),
+            .child(
+                el().pin(Some(menu_left), Some(menu_top), None, None)
+                    .child(list),
+            ),
     )
 }
 
@@ -311,6 +336,7 @@ pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<E
     }
 
     let base_size = f32::from(state.appearance.size);
+    let col_w = state.appearance.column_width_px();
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Sans);
     let active_style = TextStyle::new((base_size - 1.0).max(11.0), 600.0).family(Family::Sans);
     let count_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
@@ -324,7 +350,7 @@ pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<E
         .role("tablist")
         .label("Accounts")
         .w_full()
-        .px(16.0)
+        .max_w(col_w)
         .py(6.0)
         .gap(6.0)
         .center_y()
