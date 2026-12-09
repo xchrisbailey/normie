@@ -1,5 +1,6 @@
 //! Application state, bundled fonts, theme resolution, Reader lifecycle, and command routing.
 
+use crate::attachments::{AttachmentError, AttachmentService, safe_filename};
 use crate::commands::{
     active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
     token_of_key_event,
@@ -267,6 +268,7 @@ pub struct NormieApp {
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
+    pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
     pub updater: Updater,
     pub update_state: UpdateState,
@@ -372,6 +374,7 @@ impl NormieApp {
             last_command: None,
             reader: None,
             reader_host: ReaderHost::new(),
+            attachments: AttachmentService::default(),
             app_handle: None,
             updater: Updater::new(UpdaterConfig::from_env()),
             update_state: UpdateState::Idle,
@@ -417,6 +420,12 @@ impl NormieApp {
     /// Attaches a [`CredentialStore`] used when retrying sign-in.
     pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
         self.credential_store = Some(store);
+        self
+    }
+
+    /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
+    pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
+        self.attachments = service;
         self
     }
 
@@ -1011,14 +1020,57 @@ impl NormieApp {
 
     /// Handles an attachment Open/Save click forwarded from Shadow DOM via `WKScriptMessageHandler`.
     pub fn handle_reader_attachment(&mut self, action: &str, message_id: i64, index: usize) {
-        if let Some(open) = self.reader.as_mut() {
-            let summary = format!("{action}:{message_id}:{index}");
-            open.last_attachment_event = Some(summary);
-            open.status_note = Some(format!(
-                "Attachment {action} requested for message {message_id} (part {index})"
-            ));
+        let Some(open) = self.reader.as_mut() else {
+            return;
+        };
+        open.last_attachment_event = Some(format!("{action}:{message_id}:{index}"));
+        if action != "open" && action != "save" {
+            open.status_note = Some(format!("Unsupported attachment action: {action}"));
             self.version = self.version.wrapping_add(1);
+            return;
         }
+
+        let content = match self.attachments.resolve_attachment(
+            &self.store,
+            &mut self.providers,
+            message_id,
+            index,
+        ) {
+            Ok(c) => c,
+            Err(AttachmentError::NotFound) => {
+                open.status_note = Some("That attachment is no longer available.".to_string());
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+            Err(err) => {
+                open.status_note = Some(format!("Couldn't load attachment: {err}"));
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        };
+
+        let display_name = safe_filename(&content.filename);
+        let note = match action {
+            "open" => match self.attachments.open_attachment(&content) {
+                Ok(_) => format!("Opened {display_name}"),
+                Err(AttachmentError::RiskyFile(name)) => format!(
+                    "\"{name}\" could run code, so Normie won't open it. Save it to look at it."
+                ),
+                Err(err) => format!("Couldn't open \"{display_name}\": {err}"),
+            },
+            "save" => match self.attachments.save_attachment(&content) {
+                Ok(Some(dest)) => format!("Saved {}", dest.display()),
+                Ok(None) => {
+                    self.version = self.version.wrapping_add(1);
+                    return;
+                }
+                Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+            },
+            _ => return,
+        };
+
+        open.status_note = Some(note);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Marks the Reply action on the active `Thread`.

@@ -113,6 +113,8 @@ fn reader_html_embeds_shadow_templates_attachments_and_csp() {
                 filename: "report.pdf".to_string(),
                 content_type: "application/pdf".to_string(),
                 size: 2048,
+                part_id: None,
+                content_id: None,
             }],
         }],
     );
@@ -180,4 +182,72 @@ fn reader_uses_central_command_registry_context_and_palette() {
     assert!(app.reader.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reader_preserves_resolved_cid_data_images_and_attachment_metadata_when_remote_blocked() {
+    use normie_core::mime::parse_message_body;
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let pdf_b64 = "JVBERi0xLjQKYm9keQ=="; // "%PDF-1.4\nbody" (13 bytes)
+    let raw = format!(
+        "From: Ada <ada@example.com>\r\n\
+         Subject: CID & Attachment\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"mix\"\r\n\
+         \r\n\
+         --mix\r\n\
+         Content-Type: multipart/related; boundary=\"rel\"\r\n\
+         \r\n\
+         --rel\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         \r\n\
+         <img src=\"cid:logo@normie\"><img src=\"https://tracker.example/x.gif\">\r\n\
+         --rel\r\n\
+         Content-Type: image/png\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-ID: <logo@normie>\r\n\
+         Content-Disposition: inline\r\n\
+         \r\n\
+         {png_b64}\r\n\
+         --rel--\r\n\
+         --mix\r\n\
+         Content-Type: application/pdf; name=\"report.pdf\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+         Content-ID: <doc-1@normie>\r\n\
+         \r\n\
+         {pdf_b64}\r\n\
+         --mix--\r\n"
+    );
+    let parsed = parse_message_body(raw.as_bytes());
+    let doc = PreparedThread::from_messages(
+        "fake:me@example.com",
+        "t-cid",
+        "CID & Attachment",
+        vec![ThreadMessage {
+            id: 77,
+            from: None,
+            to: Vec::new(),
+            date: 1_700_000_000_000,
+            subject: "CID & Attachment".to_string(),
+            text: parsed.text,
+            html: parsed.html,
+            images_allowed: false,
+            attachments: parsed.attachments,
+        }],
+    );
+
+    let (html, remote) = build_reader_html(&doc, &HashSet::new(), &ThemePalette::normie_dark());
+    assert!(!remote);
+    assert!(html.contains(build_csp(false)));
+    assert!(html.contains(&format!("data:image/png;base64,{png_b64}")));
+    assert!(!html.contains("tracker.example"));
+    assert!(html.contains("report.pdf"));
+    assert!(html.contains(r#"data-mime-type="application/pdf""#));
+    assert!(html.contains(r#"data-size-bytes="13""#));
+    assert!(html.contains(r#"data-content-id="doc-1@normie""#));
+    assert!(html.contains(r#"data-part-id=""#));
+    assert!(html.contains(r#"data-attachment="open:77:1""#));
+    assert!(html.contains(r#"data-attachment="save:77:1""#));
 }

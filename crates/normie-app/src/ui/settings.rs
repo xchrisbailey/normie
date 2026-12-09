@@ -249,8 +249,19 @@ fn general_tab(
         .px(12.0)
         .py(6.0)
         .radius(6.0)
-        .fill(if is_install { palette.sel } else { palette.well })
-        .border(1.0, if is_install { palette.accent } else { palette.line })
+        .fill(if is_install {
+            palette.sel
+        } else {
+            palette.well
+        })
+        .border(
+            1.0,
+            if is_install {
+                palette.accent
+            } else {
+                palette.line
+            },
+        )
         .on_press_tx(move |app: &mut NormieApp, tx| {
             if is_install {
                 app.install_or_download_update(Some(tx));
@@ -258,11 +269,11 @@ fn general_tab(
                 app.check_for_updates(Some(tx));
             }
         })
-        .child(
-            text(btn_label)
-                .font(label_style)
-                .color(if is_install { palette.accent } else { palette.fg }),
-        );
+        .child(text(btn_label).font(label_style).color(if is_install {
+            palette.accent
+        } else {
+            palette.fg
+        }));
 
     col()
         .gap(16.0)

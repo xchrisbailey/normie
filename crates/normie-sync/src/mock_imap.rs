@@ -501,7 +501,10 @@ async fn handle_connection(
             "CAPABILITY" => {
                 let caps = state.lock().await.capabilities.join(" ");
                 writer
-                    .write_all(format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n").as_bytes())
+                    .write_all(
+                        format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n")
+                            .as_bytes(),
+                    )
                     .await?;
             }
             "NOOP" => {
@@ -511,7 +514,12 @@ async fn handle_connection(
             }
             "LOGOUT" => {
                 writer
-                    .write_all(format!("* BYE Normie Mock IMAP logging out\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                    .write_all(
+                        format!(
+                            "* BYE Normie Mock IMAP logging out\r\n{tag} OK LOGOUT completed\r\n"
+                        )
+                        .as_bytes(),
+                    )
                     .await?;
                 writer.flush().await?;
                 break;
@@ -548,12 +556,17 @@ async fn handle_connection(
                     && !decoded.windows(12).any(|w| w == b"auth=Bearer ")
                 {
                     writer
-                        .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] missing Bearer token\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] missing Bearer token\r\n")
+                                .as_bytes(),
+                        )
                         .await?;
                 } else {
                     let caps = st.capabilities.join(" ");
                     writer
-                        .write_all(format!("{tag} OK [CAPABILITY {caps}] Authenticated\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} OK [CAPABILITY {caps}] Authenticated\r\n").as_bytes(),
+                        )
                         .await?;
                 }
             }
@@ -600,9 +613,9 @@ async fn handle_connection(
                 let mbox_name = decode_mailbox_arg(args);
                 let mut st = state.lock().await;
                 let uv = (st.mailboxes.len() as u32 + 1) * 100;
-                st.mailboxes
-                    .entry(mbox_name.clone())
-                    .or_insert_with(|| MockMailbox::new(mbox_name, vec!["\\HasNoChildren".to_string()], uv));
+                st.mailboxes.entry(mbox_name.clone()).or_insert_with(|| {
+                    MockMailbox::new(mbox_name, vec!["\\HasNoChildren".to_string()], uv)
+                });
                 writer
                     .write_all(format!("{tag} OK CREATE completed\r\n").as_bytes())
                     .await?;
@@ -619,7 +632,10 @@ async fn handle_connection(
                 }
                 let Some(mb) = st.mailboxes.get(&mbox_name) else {
                     writer
-                        .write_all(format!("{tag} NO [NONEXISTENT] Unknown mailbox {mbox_name}\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} NO [NONEXISTENT] Unknown mailbox {mbox_name}\r\n")
+                                .as_bytes(),
+                        )
                         .await?;
                     writer.flush().await?;
                     continue;
@@ -629,7 +645,11 @@ async fn handle_connection(
                 let unext = mb.uid_next;
                 let hms = mb.highest_modseq;
                 selected_mailbox = Some(mbox_name);
-                let ro = if cmd == "EXAMINE" { "READ-ONLY" } else { "READ-WRITE" };
+                let ro = if cmd == "EXAMINE" {
+                    "READ-ONLY"
+                } else {
+                    "READ-WRITE"
+                };
                 let _ = condstore;
                 writer
                     .write_all(
@@ -930,7 +950,9 @@ async fn handle_uid_fetch(
             .collect();
         if !vanished_uids.is_empty() {
             writer
-                .write_all(format!("* VANISHED (EARLIER) {}\r\n", vanished_uids.join(",")).as_bytes())
+                .write_all(
+                    format!("* VANISHED (EARLIER) {}\r\n", vanished_uids.join(",")).as_bytes(),
+                )
                 .await?;
         }
     }
@@ -974,8 +996,11 @@ async fn handle_uid_fetch(
         }
         if let Some(ref field_list) = want_header_fields {
             let hdr_bytes = extract_raw_header_block(&msg.raw);
-            let mut item = format!("BODY[HEADER.FIELDS ({field_list})] {{{}}}\r\n", hdr_bytes.len())
-                .into_bytes();
+            let mut item = format!(
+                "BODY[HEADER.FIELDS ({field_list})] {{{}}}\r\n",
+                hdr_bytes.len()
+            )
+            .into_bytes();
             item.extend_from_slice(&hdr_bytes);
             attrs.push(item);
         }
@@ -1029,7 +1054,10 @@ async fn handle_uid_store(
     let is_add = item_upper.starts_with('+');
     let is_remove = item_upper.starts_with('-');
     let silent = item_upper.contains(".SILENT");
-    let inner = values_part.trim().trim_start_matches('(').trim_end_matches(')');
+    let inner = values_part
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')');
     let items = tokenize_imap(inner);
 
     let mut st = state.lock().await;
@@ -1307,7 +1335,11 @@ async fn handle_uid_expunge(
 }
 
 fn decode_mailbox_arg(raw: &str) -> String {
-    let unquoted = raw.trim().trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\");
+    let unquoted = raw
+        .trim()
+        .trim_matches('"')
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\");
     utf7_imap::decode_utf7_imap(unquoted)
 }
 
@@ -1380,9 +1412,21 @@ fn parse_uid_set(spec: &str, uid_next: u32) -> BTreeSet<u32> {
             continue;
         }
         if let Some((a, b)) = part.split_once(':') {
-            let start: u32 = if a == "*" { max_uid } else { a.parse().unwrap_or(1) };
-            let end: u32 = if b == "*" { max_uid } else { b.parse().unwrap_or(max_uid) };
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            let start: u32 = if a == "*" {
+                max_uid
+            } else {
+                a.parse().unwrap_or(1)
+            };
+            let end: u32 = if b == "*" {
+                max_uid
+            } else {
+                b.parse().unwrap_or(max_uid)
+            };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             for u in lo..=hi {
                 out.insert(u);
             }

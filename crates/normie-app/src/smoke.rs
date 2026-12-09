@@ -2,6 +2,7 @@
 //! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
+use crate::attachments::{AttachmentOpener, AttachmentSaveChooser, AttachmentService};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
@@ -30,6 +31,35 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Default)]
+struct SmokeAttachmentOpener {
+    opened: Mutex<Vec<(PathBuf, Vec<u8>)>>,
+}
+
+impl AttachmentOpener for SmokeAttachmentOpener {
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read opened smoke file: {e}"))?;
+        if let Ok(mut g) = self.opened.lock() {
+            g.push((path.to_path_buf(), bytes));
+        }
+        Ok(())
+    }
+}
+
+struct SmokeSaveChooser {
+    dest: PathBuf,
+}
+
+impl AttachmentSaveChooser for SmokeSaveChooser {
+    fn choose_save_path(
+        &self,
+        _suggested_filename: &str,
+        _default_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.dest.clone()))
+    }
+}
 
 struct TempSmokeDir {
     dir: PathBuf,
@@ -322,6 +352,15 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let cred_store = Arc::new(RuneCredentialStore::memory());
     let cred_store_check = Arc::clone(&cred_store);
 
+    let smoke_opener = Arc::new(SmokeAttachmentOpener::default());
+    let smoke_opener_check = Arc::clone(&smoke_opener);
+    let smoke_saved_path = tmp.dir.join("saved-agenda.txt");
+    let smoke_save_chooser = Arc::new(SmokeSaveChooser {
+        dest: smoke_saved_path.clone(),
+    });
+    let smoke_att_service = AttachmentService::new(smoke_opener, smoke_save_chooser)
+        .with_temp_root(tmp.dir.join("open-tmp"));
+
     // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
     let apps_dir = tmp.dir.join("Applications");
     let build_dir = tmp.dir.join("build-update");
@@ -394,6 +433,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
             .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
+            .with_attachment_service(smoke_att_service)
             .with_updater(smoke_updater)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
@@ -428,7 +468,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
         || rt.find("inbox-scroll").is_none()
         || rt.find("sync-badge").is_none()
     {
-        return Err("missing top-bar, sync-badge, or inbox-scroll in rendered element tree".to_string());
+        return Err(
+            "missing top-bar, sync-badge, or inbox-scroll in rendered element tree".to_string(),
+        );
     }
 
     // Verify quiet sync-badge reflects Syncing, Error, and Idle states cleanly.
@@ -436,7 +478,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .set_sync_status(fake_account_id, AccountSyncStatus::Syncing);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    if !rt.accessibility_json().to_string().contains("Sync status: Syncing") {
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Syncing")
+    {
         return Err("sync-badge did not reflect Syncing state".to_string());
     }
     rt.state.set_sync_status(
@@ -528,11 +574,49 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .ok_or_else(|| "missing Reader HTML snapshot on open".to_string())?;
     if !snapshot_blocked.contains("img-src data:; font-src data:")
         || !snapshot_blocked.contains(r#"<template class="msg-html-template">"#)
+        || !snapshot_blocked.contains("data:image/png;base64,")
+        || !snapshot_blocked.contains("agenda.txt")
+        || !snapshot_blocked.contains(r#"data-mime-type="text/plain""#)
+        || snapshot_blocked.contains("cid:weekly-logo@normie.test")
         || snapshot_blocked.contains("<script")
         || snapshot_blocked.contains("tracker.example")
         || snapshot_blocked.contains("javascript:")
     {
-        return Err("Reader HTML snapshot failed default CSP / sanitization check".to_string());
+        return Err(
+            "Reader HTML snapshot failed default CSP / inline cid: / attachment / sanitization check"
+                .to_string(),
+        );
+    }
+
+    // Verify Open & Save attachment actions decode real MIME bytes from seeded Thread.
+    let (weekly_msg_id, weekly_att_idx) = rt
+        .state
+        .reader
+        .as_ref()
+        .and_then(|r| r.doc.as_ref())
+        .and_then(|d| d.messages.first())
+        .and_then(|m| m.attachments.first().map(|a| (m.id, a.index)))
+        .ok_or_else(|| "missing seeded attachment metadata on The Normie Weekly".to_string())?;
+    rt.state
+        .handle_reader_attachment("open", weekly_msg_id, weekly_att_idx);
+    let opened_ok = smoke_opener_check
+        .opened
+        .lock()
+        .map(|g| {
+            g.len() == 1
+                && g[0].0.file_name().and_then(|s| s.to_str()) == Some("agenda.txt")
+                && g[0].1 == b"1. Review M4\n2. Ship #159\n"
+        })
+        .unwrap_or(false);
+    if !opened_ok {
+        return Err("Reader attachment open did not write and open decoded agenda.txt".to_string());
+    }
+    rt.state
+        .handle_reader_attachment("save", weekly_msg_id, weekly_att_idx);
+    let saved_bytes = std::fs::read(&smoke_saved_path)
+        .map_err(|e| format!("read saved smoke attachment: {e}"))?;
+    if saved_bytes != b"1. Review M4\n2. Ship #159\n" {
+        return Err("Reader attachment save wrote unexpected bytes".to_string());
     }
 
     // `i` unlocks remote images for active Thread and reloads CSP.

@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::TryStreamExt;
 use normie_core::domain::{
-    Address, Caps, ChangeSet, FlagChange, MailEvent, Mailbox, MailboxRole, MessageEdit,
-    RawMessage, RemoteHeader, SyncState,
+    Address, Caps, ChangeSet, FlagChange, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage,
+    RemoteHeader, SyncState,
 };
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::pin::Pin;
@@ -213,7 +213,9 @@ async fn connect_session(
             .await
             .map_err(map_imap_err)?;
         let ImapStream::Plaintext(tcp) = client.into_inner() else {
-            return Err(SyncError::Other("expected plaintext stream for STARTTLS".to_string()));
+            return Err(SyncError::Other(
+                "expected plaintext stream for STARTTLS".to_string(),
+            ));
         };
         let tls_cfg = match &cfg.tls_config {
             Some(c) => Arc::clone(c),
@@ -378,8 +380,7 @@ impl AsyncMailProvider for ImapProvider {
             server_threads: gmail,
             saves_sent: self.config.saves_sent,
         };
-        self.has_special_use =
-            server_caps.has_str("SPECIAL-USE") || server_caps.has_str("XLIST");
+        self.has_special_use = server_caps.has_str("SPECIAL-USE") || server_caps.has_str("XLIST");
         self.selected_mailbox = None;
         self.session = Some(session);
         Ok(())
@@ -649,7 +650,10 @@ impl AsyncMailProvider for ImapProvider {
             format!("TEXT \"{escaped}\"")
         };
         let session = self.session_mut()?;
-        let set = session.uid_search(&imap_query).await.map_err(map_imap_err)?;
+        let set = session
+            .uid_search(&imap_query)
+            .await
+            .map_err(map_imap_err)?;
         let mut uids: Vec<u32> = set.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
@@ -685,10 +689,7 @@ impl AsyncMailProvider for ImapProvider {
                 .await
                 .map_err(map_imap_err)?;
             let _: Vec<Fetch> = store.try_collect().await.map_err(map_imap_err)?;
-            let exp = session
-                .uid_expunge(&uid_set)
-                .await
-                .map_err(map_imap_err)?;
+            let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
             let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
             copied
         };
@@ -1007,7 +1008,9 @@ fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> Remote
     let references = if gmail {
         None
     } else {
-        header_bytes.map(references_from_headers).filter(|v| !v.is_empty())
+        header_bytes
+            .map(references_from_headers)
+            .filter(|v| !v.is_empty())
     };
     let is_list = header_bytes.map(is_list_headers);
 

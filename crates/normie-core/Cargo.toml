@@ -11,6 +11,7 @@ cipher.workspace = true
 cssparser = "0.38"
 hmac.workspace = true
 html5ever = "0.40"
+mail-parser = "1.0.4"
 markup5ever_rcdom = "0.40.1"
 notify = "9"
 pbkdf2.workspace = true

@@ -2357,6 +2357,7 @@ dependencies = [
  "cssparser",
  "hmac",
  "html5ever",
+ "mail-parser",
  "markup5ever_rcdom",
  "notify",
  "pbkdf2",

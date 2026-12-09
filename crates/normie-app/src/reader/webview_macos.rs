@@ -21,7 +21,8 @@ use crate::reader::{
 };
 use crate::ui::theme::ThemePalette;
 use block2::RcBlock;
-use normie_core::domain::{Address, AttachmentInfo, ThreadMessage};
+use normie_core::domain::{Address, ThreadMessage};
+use normie_core::mime::parse_message_body;
 use normie_core::reader_cache::PreparedThread;
 use normie_core::sanitize::{SanitizeOptions, sanitize_html};
 use objc2::rc::Retained;
@@ -568,22 +569,56 @@ pub fn run_webview_selftest() -> Result<String, String> {
 
     let bridge = WebViewBridge::attach_to_view(content_view.clone(), callbacks)?;
 
-    // Build two adversarial messages sanitized through normie_core::sanitize.
+    // Build two adversarial messages: msg1 parsed from raw RFC 5322 MIME (with inline cid: PNG,
+    // data:image/png, blocked remote tracker, XSS vectors, and agenda.txt attachment).
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    let msg1_html = format!(
-        r#"
-          <style>p {{ color: rgb(220, 20, 60); }}</style>
-          <p class="m1">Message 1</p>
-          <script>window.__xss = 1;</script>
-          <img id="xss_img" src=x onerror="window.__xss = 2">
-          <iframe src="https://evil.example"></iframe>
-          <img id="remote_img" src="https://127.0.0.1:9/pixel.png">
-          <img id="data_img" src="data:image/png;base64,{png_b64}">
-          <a id="safe_link" href="https://example.com/read">read</a>
-          <a id="file_link" href="file:///etc/passwd">passwd</a>
-          <a id="js_link" href="javascript:alert(1)">js</a>
-        "#
+    let msg1_raw = format!(
+        "From: Tester <tester@example.com>\r\n\
+         Subject: Selftest\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"st-mix\"\r\n\
+         \r\n\
+         --st-mix\r\n\
+         Content-Type: multipart/related; boundary=\"st-rel\"\r\n\
+         \r\n\
+         --st-rel\r\n\
+         Content-Type: text/html; charset=\"utf-8\"\r\n\
+         \r\n\
+         <style>p {{ color: rgb(220, 20, 60); }}</style>\
+         <p class=\"m1\">Message 1</p>\
+         <script>window.__xss = 1;</script>\
+         <img id=\"xss_img\" src=x onerror=\"window.__xss = 2\">\
+         <iframe src=\"https://evil.example\"></iframe>\
+         <img id=\"remote_img\" src=\"https://127.0.0.1:9/pixel.png\">\
+         <img id=\"cid_img\" src=\"cid:logo@selftest\">\
+         <img id=\"data_img\" src=\"data:image/png;base64,{png_b64}\">\
+         <a id=\"safe_link\" href=\"https://example.com/read\">read</a>\
+         <a id=\"file_link\" href=\"file:///etc/passwd\">passwd</a>\
+         <a id=\"js_link\" href=\"javascript:alert(1)\">js</a>\r\n\
+         --st-rel\r\n\
+         Content-Type: image/png; name=\"logo.png\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-ID: <logo@selftest>\r\n\
+         Content-Disposition: inline; filename=\"logo.png\"\r\n\
+         \r\n\
+         {png_b64}\r\n\
+         --st-rel--\r\n\
+         --st-mix\r\n\
+         Content-Type: text/plain; name=\"agenda.txt\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"agenda.txt\"\r\n\
+         \r\n\
+         MS4gU2VsZnRlc3QK\r\n\
+         --st-mix--\r\n"
     );
+    let parsed_msg1 = parse_message_body(msg1_raw.as_bytes());
+    let msg1_html = parsed_msg1
+        .html
+        .clone()
+        .ok_or_else(|| "selftest MIME parse missing HTML body".to_string())?;
+    if msg1_html.contains("cid:logo@selftest") || !msg1_html.contains("data:image/png;base64,") {
+        return Err("selftest MIME parse did not resolve cid:logo@selftest".to_string());
+    }
     let msg2_html = r#"<style>.m2 { color: rgb(10, 120, 200); }</style><p class="m1">Message 2</p><p class="m2">Styled 2</p>"#;
 
     // Also test that raw sanitizer strips XSS cleanly.
@@ -611,15 +646,10 @@ pub fn run_webview_selftest() -> Result<String, String> {
                 to: Vec::new(),
                 date: 1_700_000_000_000,
                 subject: "Selftest".to_string(),
-                text: None,
+                text: parsed_msg1.text,
                 html: Some(msg1_html),
                 images_allowed: false,
-                attachments: vec![AttachmentInfo {
-                    index: 0,
-                    filename: "agenda.txt".to_string(),
-                    content_type: "text/plain".to_string(),
-                    size: 16,
-                }],
+                attachments: parsed_msg1.attachments,
             },
             ThreadMessage {
                 id: 2,
@@ -732,16 +762,19 @@ pub fn run_webview_selftest() -> Result<String, String> {
         return Err(format!("Shadow DOM isolation check failed: {shadow_info}"));
     }
 
-    // 3. Verify strict CSP: data:image/png loads (width > 0) while remote image is blocked.
+    // 3. Verify strict CSP: both resolved cid: and inline data:image/png load (width > 0)
+    // inside Shadow DOM while remote images remain blocked.
     let img_info = eval_client_world(
         &bridge.web_view,
         mtm,
         r#"(() => {
           const r0 = document.querySelectorAll('.html')[0].shadowRoot;
+          const c = r0.getElementById('cid_img');
           const d = r0.getElementById('data_img');
           const rem = r0.getElementById('remote_img');
           const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content || '';
           return JSON.stringify({
+            cid_w: c ? c.naturalWidth : 0,
             data_w: d ? d.naturalWidth : 0,
             has_remote_attr: rem ? rem.hasAttribute('src') : false,
             csp_allows_remote: csp.includes('https:')
@@ -750,8 +783,10 @@ pub fn run_webview_selftest() -> Result<String, String> {
     )?;
     let img_val: serde_json::Value =
         serde_json::from_str(&img_info).map_err(|e| format!("parse img_info: {e}"))?;
+    let cid_img_w = img_val["cid_w"].as_u64().unwrap_or(0);
     let data_img_w = img_val["data_w"].as_u64().unwrap_or(0);
-    if data_img_w == 0
+    if cid_img_w == 0
+        || data_img_w == 0
         || img_val["has_remote_attr"].as_bool() != Some(false)
         || img_val["csp_allows_remote"].as_bool() != Some(false)
     {
@@ -760,32 +795,53 @@ pub fn run_webview_selftest() -> Result<String, String> {
         ));
     }
 
-    // 4. Verify attachment click via composedPath() reaches WKScriptMessageHandler.
+    // 4. Verify attachment clicks (both Open button and a Shadow DOM Save button via
+    // e.composedPath()) reach WKScriptMessageHandler.
     let _ = eval_client_world(
         &bridge.web_view,
         mtm,
-        "document.querySelector('[data-attachment=\"open:1:0\"]').click(); 'ok'",
+        r#"(() => {
+          document.querySelector('[data-attachment="open:1:1"]').click();
+          const r0 = document.querySelectorAll('.html')[0].shadowRoot;
+          const shadowBtn = document.createElement('button');
+          shadowBtn.dataset.attachment = 'save:1:1';
+          r0.appendChild(shadowBtn);
+          shadowBtn.click();
+          return 'ok';
+        })()"#,
     )?;
     pump_runloop(Duration::from_millis(80));
-    let attachment_roundtrip = messages_rx
+    let (open_roundtrip, shadow_save_roundtrip) = messages_rx
         .lock()
         .map(|g| {
-            g.iter().any(|m| {
+            let open_ok = g.iter().any(|m| {
                 matches!(
                     m,
                     WebKitBridgeMessage::Attachment {
                         action,
                         message_id: 1,
-                        index: 0
+                        index: 1
                     } if action == "open"
                 )
-            })
+            });
+            let save_ok = g.iter().any(|m| {
+                matches!(
+                    m,
+                    WebKitBridgeMessage::Attachment {
+                        action,
+                        message_id: 1,
+                        index: 1
+                    } if action == "save"
+                )
+            });
+            (open_ok, save_ok)
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false));
+    let attachment_roundtrip = open_roundtrip && shadow_save_roundtrip;
     if !attachment_roundtrip {
-        return Err(
-            "attachment composedPath click did not arrive via WKScriptMessageHandler".to_string(),
-        );
+        return Err(format!(
+            "attachment composedPath click did not arrive via WKScriptMessageHandler (open={open_roundtrip}, shadow_save={shadow_save_roundtrip})"
+        ));
     }
 
     // 5. Verify keyboard handoff for Reader keys and native retention for Cmd+C / Cmd+A.
@@ -917,7 +973,7 @@ pub fn run_webview_selftest() -> Result<String, String> {
 
     let summary = format!(
         "{{xss_ran:{xss_ran}, shadow_isolated:{shadow_isolated}, shadow_hosts:{shadow_hosts}, \
-         csp_default:\"{}\", csp_after_i:\"{}\", data_img_w:{data_img_w}, \
+         csp_default:\"{}\", csp_after_i:\"{}\", cid_img_w:{cid_img_w}, data_img_w:{data_img_w}, \
          attachment_roundtrip:{attachment_roundtrip}, forwarded_keys:{}, \
          remote_allowed_after_i:{remote_allowed_after_i}, focus_reclaimed:{reclaimed}}}",
         build_csp(false),
