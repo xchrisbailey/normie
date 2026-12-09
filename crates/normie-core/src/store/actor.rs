@@ -2,9 +2,13 @@
 
 use crate::domain::{
     AccountId, AccountKind, Address, AttachmentInfo, ChangeResult, FLAGGED_FLAG, FlagChange,
-    INBOX_LABEL, Mailbox, MailboxRole, MessageEdit, PendingChange, PendingStatus, RemoteHeader,
-    RowTags, SEEN_FLAG, SNOOZED_LABEL, SyncState, TRASH_LABEL, ThreadAction, ThreadMessage,
-    ThreadRow, parse_thread_key, thread_row_key,
+    INBOX_LABEL, Mailbox, MailboxRole, MessageEdit, OutboxItem, OutboxState, OutgoingMessage,
+    PendingChange, PendingStatus, RemoteHeader, RowTags, SEEN_FLAG, SNOOZED_LABEL, SyncState,
+    TRASH_LABEL, ThreadAction, ThreadMessage, ThreadRow, parse_thread_key, thread_row_key,
+};
+use crate::mime::{
+    AttachmentContent, ParsedBody, extract_attachment_content, parse_message_body,
+    resolve_cid_images,
 };
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -44,6 +48,15 @@ impl Default for StoreConfig {
             idle_shrink_after: DEFAULT_IDLE_SHRINK,
         }
     }
+}
+
+/// Server coordinates (`account_id`, `mailbox`, `uid`) for a stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLocator {
+    pub id: i64,
+    pub account_id: String,
+    pub mailbox: String,
+    pub uid: u32,
 }
 
 /// Runtime PRAGMA and memory-shrink diagnostics for a [`Store`].
@@ -779,6 +792,88 @@ impl Store {
         })
     }
 
+    /// Returns server coordinates (`account_id`, `mailbox`, `uid`) for `message_id`.
+    pub fn message_locator(&self, message_id: i64) -> Result<Option<MessageLocator>, StoreError> {
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT id, account_id, mailbox, uid FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| {
+                    let uid_i64: i64 = r.get(3)?;
+                    Ok(MessageLocator {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        mailbox: r.get(2)?,
+                        uid: u32::try_from(uid_i64).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Returns stored raw RFC 5322 bytes for `message_id`, if present in `bodies`.
+    pub fn message_raw_bytes(&self, message_id: i64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT raw FROM bodies WHERE message_id = ?1",
+                params![message_id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map(|opt| opt.filter(|b| !b.is_empty()))
+        })
+    }
+
+    /// Extracts decoded attachment bytes for `(message_id, index)` from local `bodies.raw`.
+    pub fn message_attachment(
+        &self,
+        message_id: i64,
+        index: usize,
+    ) -> Result<Option<AttachmentContent>, StoreError> {
+        let Some(raw) = self.message_raw_bytes(message_id)? else {
+            return Ok(None);
+        };
+        Ok(extract_attachment_content(&raw, index))
+    }
+
+    /// Persists fetched RFC 5322 raw bytes for `message_id`, extracting `text`, `html` (with
+    /// inline `cid:` images embedded as `data:` URIs), and `attachments_json`.
+    pub fn store_message_body_raw(
+        &self,
+        message_id: i64,
+        raw: &[u8],
+    ) -> Result<ParsedBody, StoreError> {
+        let parsed = parse_message_body(raw);
+        let raw_owned = raw.to_vec();
+        let text = parsed.text.clone().unwrap_or_default();
+        let html = parsed.html.clone().unwrap_or_default();
+        let attachments_json =
+            serde_json::to_string(&parsed.attachments).unwrap_or_else(|_| "[]".to_string());
+
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO bodies(message_id, raw, text, html, attachments_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(message_id) DO UPDATE SET
+                   raw = excluded.raw,
+                   text = excluded.text,
+                   html = excluded.html,
+                   attachments_json = excluded.attachments_json",
+                params![message_id, raw_owned, text, html, attachments_json],
+            )?;
+            tx.execute(
+                "UPDATE messages SET has_body = 1 WHERE id = ?1",
+                params![message_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        Ok(parsed)
+    }
+
     /// Upserts `mailboxes` for `account_id`, pruning any un-synced stale entries.
     pub fn set_mailboxes(&self, account_id: &str, mailboxes: &[Mailbox]) -> Result<(), StoreError> {
         let account_id = account_id.to_string();
@@ -936,6 +1031,185 @@ impl Store {
         let bodies = bodies.to_vec();
         self.with_writer(move |conn| put_bodies_tx(conn, &account_id, &mailbox, &bodies))
     }
+
+    /// Enqueues an outgoing message in the `Outbox` for `send_at_ms` (after undo window or `Send Later`).
+    pub fn enqueue_outbox(
+        &self,
+        message: &OutgoingMessage,
+        message_id: &str,
+        send_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let account_id = message.account_id.clone();
+        let message_id = message_id.to_string();
+        let message_json = serde_json::to_string(message)
+            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        self.with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO outbox(account_id, message_id, message_json, send_at, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                params![account_id, message_id, message_json, send_at_ms, now_ms],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Lists all `Outbox` items ordered by earliest `send_at`, then `id`.
+    pub fn list_outbox(&self) -> Result<Vec<OutboxItem>, StoreError> {
+        self.with_reader(|conn| query_outbox(conn, None))
+    }
+
+    /// Lists due `'queued'` `Outbox` items (`send_at <= now_ms`), ordered earliest first.
+    pub fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
+        self.with_reader(move |conn| query_outbox(conn, Some(now_ms)))
+    }
+
+    /// Returns the earliest `send_at` timestamp (ms) among `'queued'` `Outbox` items.
+    pub fn next_outbox_send_at(&self) -> Result<Option<i64>, StoreError> {
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT min(send_at) FROM outbox WHERE state = 'queued'",
+                [],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Cancels an `Outbox` item (`'queued'` or `'failed'`) and returns its [`OutgoingMessage`]
+    /// so it can be reopened in the Composer. Returns `None` if already `'sending'` or missing.
+    pub fn cancel_outbox_item(&self, id: i64) -> Result<Option<OutgoingMessage>, StoreError> {
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            let message_json: Option<String> = tx
+                .query_row(
+                    "SELECT message_json FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(json) = message_json else {
+                return Ok(None);
+            };
+            let msg: OutgoingMessage = serde_json::from_str(&json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            tx.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            Ok(Some(msg))
+        })
+    }
+
+    /// Atomically marks a `'queued'` `Outbox` item as `'sending'`. Returns `false` if already
+    /// `'sending'`, `'failed'`, or cancelled.
+    pub fn mark_outbox_sending(&self, id: i64) -> Result<bool, StoreError> {
+        self.with_writer(move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox SET state = 'sending' WHERE id = ?1 AND state = 'queued'",
+                params![id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Deletes a successfully delivered `Outbox` item.
+    pub fn mark_outbox_sent(&self, id: i64) -> Result<(), StoreError> {
+        self.with_writer(move |conn| {
+            conn.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// Records a failed SMTP send attempt.
+    ///
+    /// Permanent rejections (`permanent == true`) or reaching `max_attempts` transition the row to
+    /// `'failed'` (returning `true`); transient failures increment `attempts` and return to
+    /// `'queued'` for retry (returning `false`).
+    pub fn mark_outbox_failed(
+        &self,
+        id: i64,
+        error: &str,
+        permanent: bool,
+        max_attempts: i64,
+    ) -> Result<bool, StoreError> {
+        let error = error.to_string();
+        let max_attempts = max_attempts.max(1);
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            let current_attempts: Option<i64> = tx
+                .query_row(
+                    "SELECT attempts FROM outbox WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(prev_attempts) = current_attempts else {
+                return Ok(false);
+            };
+            let next_attempts = prev_attempts + 1;
+            let gave_up = permanent || next_attempts >= max_attempts;
+            let next_state = if gave_up {
+                OutboxState::Failed.as_str()
+            } else {
+                OutboxState::Queued.as_str()
+            };
+            tx.execute(
+                "UPDATE outbox SET attempts = ?1, last_error = ?2, state = ?3 WHERE id = ?4",
+                params![next_attempts, error, next_state, id],
+            )?;
+            tx.commit()?;
+            Ok(gave_up)
+        })
+    }
+}
+
+fn query_outbox(
+    conn: &Connection,
+    due_before_ms: Option<i64>,
+) -> rusqlite::Result<Vec<OutboxItem>> {
+    let sql = if due_before_ms.is_some() {
+        "SELECT id, account_id, message_id, message_json, send_at, state, attempts, last_error, created_at
+         FROM outbox WHERE state = 'queued' AND send_at <= ?1 ORDER BY send_at ASC, id ASC"
+    } else {
+        "SELECT id, account_id, message_id, message_json, send_at, state, attempts, last_error, created_at
+         FROM outbox ORDER BY send_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<OutboxItem> {
+        let id: i64 = r.get(0)?;
+        let account_id: String = r.get(1)?;
+        let message_id: String = r.get(2)?;
+        let message_json: String = r.get(3)?;
+        let send_at: i64 = r.get(4)?;
+        let state_str: String = r.get(5)?;
+        let attempts: i64 = r.get(6)?;
+        let last_error: Option<String> = r.get(7)?;
+        let created_at: i64 = r.get(8)?;
+        let message: OutgoingMessage = serde_json::from_str(&message_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let state = OutboxState::parse(&state_str).unwrap_or(OutboxState::Queued);
+        Ok(OutboxItem {
+            id,
+            account_id,
+            message_id,
+            message,
+            send_at,
+            state,
+            attempts,
+            last_error,
+            created_at,
+        })
+    };
+    let rows = if let Some(cutoff) = due_before_ms {
+        stmt.query_map(params![cutoff], map_row)?
+    } else {
+        stmt.query_map([], map_row)?
+    };
+    rows.collect()
 }
 
 fn open_writer_connection(path: &Path) -> Result<Connection, StoreError> {
@@ -1862,7 +2136,13 @@ fn query_thread_messages(
                 EXISTS (
                     SELECT 1 FROM image_senders s
                     WHERE s.address = lower(json_extract(m.from_json, '$.address'))
-                ) AS images_allowed
+                ) AS images_allowed,
+                CASE
+                    WHEN b.raw IS NOT NULL AND length(b.raw) > 0
+                         AND (b.html IS NULL OR b.attachments_json IS NULL OR instr(lower(b.html), 'cid:') > 0)
+                    THEN b.raw
+                    ELSE NULL
+                END AS raw_needed
          FROM messages m
          LEFT JOIN bodies b ON b.message_id = m.id
          WHERE m.account_id = ?1 AND m.thread_key = ?2
@@ -1874,20 +2154,44 @@ fn query_thread_messages(
         let to_json: String = r.get(2)?;
         let date: i64 = r.get(3)?;
         let subject: String = r.get(4)?;
-        let text: Option<String> = r.get(5)?;
+        let mut text: Option<String> = r.get(5)?;
         let html_raw: Option<String> = r.get(6)?;
         let attachments_json: Option<String> = r.get(7)?;
         let images_allowed: i64 = r.get(8)?;
+        let raw_needed: Option<Vec<u8>> = r.get(9)?;
 
         let from: Option<Address> = from_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
         let to: Vec<Address> = serde_json::from_str(&to_json).unwrap_or_default();
-        let html = html_raw.filter(|h| !h.is_empty());
-        let attachments: Vec<AttachmentInfo> = attachments_json
+
+        let mut html = html_raw
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+        let mut attachments: Vec<AttachmentInfo> = attachments_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+
+        if let Some(raw) = raw_needed.as_deref().filter(|b| !b.is_empty()) {
+            if html_raw.is_none() || attachments_json.is_none() {
+                let parsed = parse_message_body(raw);
+                if html_raw.is_none() {
+                    html = parsed.html;
+                } else if let Some(existing) = html {
+                    html = Some(resolve_cid_images(&existing, raw));
+                }
+                if text.as_deref().is_none_or(|t| t.is_empty()) && parsed.text.is_some() {
+                    text = parsed.text;
+                }
+                if attachments_json.is_none() {
+                    attachments = parsed.attachments;
+                }
+            } else if let Some(existing) = html {
+                html = Some(resolve_cid_images(&existing, raw));
+            }
+        }
 
         Ok(ThreadMessage {
             id,

@@ -287,6 +287,134 @@ impl OutboxState {
             Self::Failed => "failed",
         }
     }
+
+    /// Parses `outbox.state` from SQLite.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "sending" => Some(Self::Sending),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Result of parsing a comma/semicolon-separated address field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedAddresses {
+    pub addresses: Vec<Address>,
+    pub invalid: Vec<String>,
+}
+
+fn is_valid_email_addr(addr: &str) -> bool {
+    let Some((local, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let bad = |c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | ':' | '"')
+    };
+    if local.chars().any(bad) || domain.chars().any(bad) {
+        return false;
+    }
+    match domain.split_once('.') {
+        Some((head, tail)) => !head.is_empty() && !tail.is_empty() && !domain.ends_with('.'),
+        None => false,
+    }
+}
+
+fn split_address_list(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut angle = 0usize;
+    for ch in input.chars() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '<' && !quoted {
+            angle += 1;
+        } else if ch == '>' && !quoted {
+            angle = angle.saturating_sub(1);
+        }
+        if (ch == ',' || ch == ';') && !quoted && angle == 0 {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Parses a user-typed address list (`"Ada <ada@example.com>, grace@example.com"`).
+pub fn parse_addresses(input: &str) -> ParsedAddresses {
+    let mut addresses = Vec::new();
+    let mut invalid = Vec::new();
+    for part in split_address_list(input) {
+        if let Some(open) = part.rfind('<')
+            && part.ends_with('>')
+        {
+            let addr = part[open + 1..part.len() - 1].trim();
+            let raw_name = part[..open].trim();
+            let name = raw_name
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw_name)
+                .trim();
+            if is_valid_email_addr(addr) {
+                addresses.push(Address {
+                    name: (!name.is_empty()).then(|| name.to_string()),
+                    address: addr.to_string(),
+                });
+            } else {
+                invalid.push(part);
+            }
+        } else if is_valid_email_addr(part.trim()) {
+            addresses.push(Address {
+                name: None,
+                address: part.trim().to_string(),
+            });
+        } else {
+            invalid.push(part);
+        }
+    }
+    ParsedAddresses { addresses, invalid }
+}
+
+/// Formats an address slice for display inside a Composer address field.
+pub fn format_addresses(list: &[Address]) -> String {
+    list.iter()
+        .map(|a| match &a.name {
+            Some(name) if !name.is_empty() => {
+                if name.contains([',', ';', '"']) {
+                    format!("\"{}\" <{}>", name.replace('"', ""), a.address)
+                } else {
+                    format!("{name} <{}>", a.address)
+                }
+            }
+            _ => a.address.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Generates a unique RFC 5322 `Message-ID` using the sender address's domain.
+pub fn generate_message_id(from_address: &str, now_ms: i64, seq: u64) -> String {
+    let domain = from_address
+        .split_once('@')
+        .map(|(_, d)| d.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("localhost");
+    format!("<{now_ms}.{seq}.{}@{domain}>", std::process::id())
 }
 
 /// An attachment payload stored with a draft or outgoing message.
@@ -324,9 +452,15 @@ pub struct OutgoingMessage {
 #[serde(rename_all = "camelCase")]
 pub struct OutboxItem {
     pub id: i64,
+    pub account_id: AccountId,
     pub message_id: String,
     pub message: OutgoingMessage,
+    pub send_at: i64,
+    pub state: OutboxState,
     pub attempts: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: i64,
 }
 
 /// Facts about a `Thread` used by `Split` rule evaluation.
@@ -368,13 +502,17 @@ pub struct ThreadRow {
 }
 
 /// Attachment metadata for Reader display.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentInfo {
     pub index: usize,
     pub filename: String,
     pub content_type: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
 }
 
 /// A message within a `Thread` for Reader display.

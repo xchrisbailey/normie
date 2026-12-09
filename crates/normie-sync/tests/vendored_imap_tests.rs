@@ -6,13 +6,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn vendored_fetch_exposes_gmail_thr_id() {
     let (client_io, mut server_io) = tokio::io::duplex(4096);
     tokio::spawn(async move {
-        server_io
-            .write_all(b"* OK Ready\r\n")
-            .await
-            .unwrap();
+        server_io.write_all(b"* OK Ready\r\n").await.unwrap();
         let mut buf = [0u8; 512];
         let _ = server_io.read(&mut buf).await.unwrap();
-        server_io.write_all(b"A0001 OK Logged in\r\n").await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
         let _ = server_io.read(&mut buf).await.unwrap();
         server_io
             .write_all(
@@ -43,7 +43,10 @@ async fn vendored_append_exposes_appenduid() {
         server_io.write_all(b"* OK Ready\r\n").await.unwrap();
         let mut buf = [0u8; 512];
         let _ = server_io.read(&mut buf).await.unwrap();
-        server_io.write_all(b"A0001 OK Logged in\r\n").await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
         let _ = server_io.read(&mut buf).await.unwrap();
         server_io
             .write_all(b"+ Ready for literal data\r\n")
@@ -60,7 +63,12 @@ async fn vendored_append_exposes_appenduid() {
     let _ = client.read_response().await.unwrap();
     let mut session = client.login("u", "p").await.unwrap();
     let append_uid = session
-        .append("Drafts", Some("(\\Draft)"), None, b"Subject: hi\r\n\r\nbody")
+        .append(
+            "Drafts",
+            Some("(\\Draft)"),
+            None,
+            b"Subject: hi\r\n\r\nbody",
+        )
         .await
         .unwrap()
         .expect("expected APPENDUID response code");
@@ -75,7 +83,10 @@ async fn vendored_uid_mv_and_uid_copy_expose_copyuid() {
         server_io.write_all(b"* OK Ready\r\n").await.unwrap();
         let mut buf = [0u8; 512];
         let _ = server_io.read(&mut buf).await.unwrap();
-        server_io.write_all(b"A0001 OK Logged in\r\n").await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
         let _ = server_io.read(&mut buf).await.unwrap();
         server_io
             .write_all(
@@ -119,7 +130,10 @@ async fn vendored_session_enable_qresync() {
         server_io.write_all(b"* OK Ready\r\n").await.unwrap();
         let mut buf = [0u8; 512];
         let _ = server_io.read(&mut buf).await.unwrap();
-        server_io.write_all(b"A0001 OK Logged in\r\n").await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
         let n = server_io.read(&mut buf).await.unwrap();
         let cmd = std::str::from_utf8(&buf[..n]).unwrap();
         assert!(cmd.contains("ENABLE QRESYNC"), "unexpected cmd: {cmd}");

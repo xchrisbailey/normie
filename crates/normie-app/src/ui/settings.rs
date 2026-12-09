@@ -2,6 +2,7 @@
 
 use crate::app::{NormieApp, TriRule};
 use crate::ui::theme::ThemePalette;
+use crate::updater::{UpdateState, update_note};
 use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
 use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
@@ -163,11 +164,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
             heading_style,
             note_style,
         ),
-        SettingsTab::General => placeholder_tab(
-            "General",
-            "Start at Login and update settings land in M3/M6.",
+        SettingsTab::General => general_tab(
+            state,
             palette,
             heading_style,
+            body_style,
+            label_style,
             note_style,
         ),
     };
@@ -214,6 +216,76 @@ fn placeholder_tab(
         .gap(8.0)
         .child(text(title).font(heading_style).color(palette.fg))
         .child(text(note).font(note_style).color(palette.fg3))
+}
+
+fn general_tab(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let running_version = &state.updater.config().current_version;
+    let status_text = state
+        .update_note
+        .clone()
+        .unwrap_or_else(|| update_note(&state.update_state, running_version));
+
+    let (btn_key, btn_label, is_install) = match &state.update_state {
+        UpdateState::ReadyToRestart { .. } => {
+            ("settings-update-install", "Restart to Update", true)
+        }
+        UpdateState::ManualDownload { .. } => ("settings-update-download", "Download update", true),
+        _ => ("settings-update-check", "Check for Updates", false),
+    };
+
+    let action_btn = el()
+        .key(btn_key)
+        .role("button")
+        .label(btn_label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(12.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(if is_install {
+            palette.sel
+        } else {
+            palette.well
+        })
+        .border(
+            1.0,
+            if is_install {
+                palette.accent
+            } else {
+                palette.line
+            },
+        )
+        .on_press_tx(move |app: &mut NormieApp, tx| {
+            if is_install {
+                app.install_or_download_update(Some(tx));
+            } else {
+                app.check_for_updates(Some(tx));
+            }
+        })
+        .child(text(btn_label).font(label_style).color(if is_install {
+            palette.accent
+        } else {
+            palette.fg
+        }));
+
+    col()
+        .gap(16.0)
+        .child(text("Updates").font(heading_style).color(palette.fg))
+        .child(setting_row(
+            &format!("Normie {running_version}"),
+            Some(&status_text),
+            action_btn,
+            palette,
+            body_style,
+            note_style,
+        ))
 }
 
 fn describe_split_entry(entry: &SplitEntry) -> String {

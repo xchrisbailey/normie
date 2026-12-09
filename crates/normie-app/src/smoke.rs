@@ -2,9 +2,14 @@
 //! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
+use crate::attachments::{AttachmentOpener, AttachmentSaveChooser, AttachmentService};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
+use crate::updater::{
+    CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
+    sha256_file_hex,
+};
 use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
@@ -17,11 +22,44 @@ use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Default)]
+struct SmokeAttachmentOpener {
+    opened: Mutex<Vec<(PathBuf, Vec<u8>)>>,
+}
+
+impl AttachmentOpener for SmokeAttachmentOpener {
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read opened smoke file: {e}"))?;
+        if let Ok(mut g) = self.opened.lock() {
+            g.push((path.to_path_buf(), bytes));
+        }
+        Ok(())
+    }
+}
+
+struct SmokeSaveChooser {
+    dest: PathBuf,
+}
+
+impl AttachmentSaveChooser for SmokeSaveChooser {
+    fn choose_save_path(
+        &self,
+        _suggested_filename: &str,
+        _default_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.dest.clone()))
+    }
+}
 
 struct TempSmokeDir {
     dir: PathBuf,
@@ -85,6 +123,168 @@ fn send_shift_text(rt: &mut rune::Runtime<NormieApp>, ch: &str) {
 
 fn placeholder_init() -> NormieApp {
     unreachable!("App::init overrides AppSpec::init")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StubFeedMode {
+    Current,
+    Broken,
+    Valid,
+}
+
+struct StubUpdateFeed {
+    url: String,
+    mode: Arc<Mutex<StubFeedMode>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StubUpdateFeed {
+    fn start(zip_bytes: Vec<u8>, zip_sha256: String) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind stub update feed: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set nonblocking on stub feed: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("stub feed local_addr: {e}"))?
+            .port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let feed_url = format!("{base_url}/latest-mac.json");
+        let mode = Arc::new(Mutex::new(StubFeedMode::Current));
+        let mode_srv = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let zip_size = zip_bytes.len() as u64;
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let cur = *mode_srv.lock().unwrap();
+                        let (status, ct, body) = if path == "/latest-mac.json" {
+                            match cur {
+                                StubFeedMode::Current => (204, "text/plain", Vec::new()),
+                                StubFeedMode::Broken => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/missing.zip","sha256":"{}","size":128,"notes":"Broken smoke release"}}"#,
+                                        "f".repeat(64)
+                                    )
+                                    .into_bytes(),
+                                ),
+                                StubFeedMode::Valid => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/Normie-99.0.0-arm64-mac.zip","sha256":"{zip_sha256}","size":{zip_size},"notes":"Valid smoke release"}}"#
+                                    )
+                                    .into_bytes(),
+                                ),
+                            }
+                        } else if path == "/Normie-99.0.0-arm64-mac.zip" {
+                            (200, "application/zip", zip_bytes.clone())
+                        } else {
+                            (404, "text/plain", b"not found".to_vec())
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            url: feed_url,
+            mode,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn serve(&self, mode: StubFeedMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+impl Drop for StubUpdateFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn build_smoke_app_bundle(parent: &Path, version: &str) -> Result<PathBuf, String> {
+    let app = parent.join("Normie.app");
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    std::fs::create_dir_all(&macos).map_err(|e| format!("create smoke app MacOS: {e}"))?;
+    std::fs::create_dir_all(&resources).map_err(|e| format!("create smoke app Resources: {e}"))?;
+    std::fs::copy("/usr/bin/true", macos.join("Normie"))
+        .map_err(|e| format!("copy smoke bundle binary: {e}"))?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>Normie</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.normie.app</string>
+  <key>CFBundleName</key>
+  <string>Normie</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(contents.join("Info.plist"), plist)
+        .map_err(|e| format!("write smoke Info.plist: {e}"))?;
+    std::fs::write(contents.join("PkgInfo"), b"APPL????")
+        .map_err(|e| format!("write smoke PkgInfo: {e}"))?;
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app)
+        .status()
+        .map_err(|e| format!("codesign smoke bundle: {e}"))?;
+    if !status.success() {
+        return Err(format!("codesign smoke bundle failed ({status})"));
+    }
+    Ok(app)
 }
 
 /// Runs the `rune-headless` smoke suite against a seeded fake SQLite store.
@@ -152,6 +352,51 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let cred_store = Arc::new(RuneCredentialStore::memory());
     let cred_store_check = Arc::clone(&cred_store);
 
+    let smoke_opener = Arc::new(SmokeAttachmentOpener::default());
+    let smoke_opener_check = Arc::clone(&smoke_opener);
+    let smoke_saved_path = tmp.dir.join("saved-agenda.txt");
+    let smoke_save_chooser = Arc::new(SmokeSaveChooser {
+        dest: smoke_saved_path.clone(),
+    });
+    let smoke_att_service = AttachmentService::new(smoke_opener, smoke_save_chooser)
+        .with_temp_root(tmp.dir.join("open-tmp"));
+
+    // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
+    let apps_dir = tmp.dir.join("Applications");
+    let build_dir = tmp.dir.join("build-update");
+    std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
+    std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
+    let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
+    let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
+    let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
+    let zip_status = Command::new("/usr/bin/ditto")
+        .args(["-ck", "--keepParent"])
+        .arg(&smoke_new_app)
+        .arg(&smoke_zip)
+        .status()
+        .map_err(|e| format!("ditto smoke zip: {e}"))?;
+    if !zip_status.success() {
+        return Err(format!("ditto smoke zip failed ({zip_status})"));
+    }
+    let zip_bytes = std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
+    let zip_sha =
+        sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
+    let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
+    let env_feed = std::env::var(UPDATE_FEED_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
+    if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
+        return Err("default updater feed URL mismatch".to_string());
+    }
+    let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
+    updater_cfg.target_app = smoke_target_app;
+    updater_cfg.code_sign_policy =
+        CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
+    updater_cfg.background_enabled = false;
+    let smoke_updater = Updater::new(updater_cfg);
+
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
             let mut errors = BTreeMap::new();
@@ -188,6 +433,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
             .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
+            .with_attachment_service(smoke_att_service)
+            .with_updater(smoke_updater)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -327,11 +574,49 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .ok_or_else(|| "missing Reader HTML snapshot on open".to_string())?;
     if !snapshot_blocked.contains("img-src data:; font-src data:")
         || !snapshot_blocked.contains(r#"<template class="msg-html-template">"#)
+        || !snapshot_blocked.contains("data:image/png;base64,")
+        || !snapshot_blocked.contains("agenda.txt")
+        || !snapshot_blocked.contains(r#"data-mime-type="text/plain""#)
+        || snapshot_blocked.contains("cid:weekly-logo@normie.test")
         || snapshot_blocked.contains("<script")
         || snapshot_blocked.contains("tracker.example")
         || snapshot_blocked.contains("javascript:")
     {
-        return Err("Reader HTML snapshot failed default CSP / sanitization check".to_string());
+        return Err(
+            "Reader HTML snapshot failed default CSP / inline cid: / attachment / sanitization check"
+                .to_string(),
+        );
+    }
+
+    // Verify Open & Save attachment actions decode real MIME bytes from seeded Thread.
+    let (weekly_msg_id, weekly_att_idx) = rt
+        .state
+        .reader
+        .as_ref()
+        .and_then(|r| r.doc.as_ref())
+        .and_then(|d| d.messages.first())
+        .and_then(|m| m.attachments.first().map(|a| (m.id, a.index)))
+        .ok_or_else(|| "missing seeded attachment metadata on The Normie Weekly".to_string())?;
+    rt.state
+        .handle_reader_attachment("open", weekly_msg_id, weekly_att_idx);
+    let opened_ok = smoke_opener_check
+        .opened
+        .lock()
+        .map(|g| {
+            g.len() == 1
+                && g[0].0.file_name().and_then(|s| s.to_str()) == Some("agenda.txt")
+                && g[0].1 == b"1. Review M4\n2. Ship #159\n"
+        })
+        .unwrap_or(false);
+    if !opened_ok {
+        return Err("Reader attachment open did not write and open decoded agenda.txt".to_string());
+    }
+    rt.state
+        .handle_reader_attachment("save", weekly_msg_id, weekly_att_idx);
+    let saved_bytes = std::fs::read(&smoke_saved_path)
+        .map_err(|e| format!("read saved smoke attachment: {e}"))?;
+    if saved_bytes != b"1. Review M4\n2. Ship #159\n" {
+        return Err("Reader attachment save wrote unexpected bytes".to_string());
     }
 
     // `i` unlocks remote images for active Thread and reloads CSP.
@@ -734,6 +1019,108 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     send_key(&mut rt, Key::Escape);
 
+    // Verify self-updater via local NORMIE_UPDATE_FEED stub server in rune-headless:
+    // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
+    stub_feed.serve(StubFeedMode::Current);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-update.check").is_none() {
+        return Err("Command Palette missing 'update.check'".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.update_state != UpdateState::Idle
+        || !rt
+            .state
+            .update_note
+            .as_deref()
+            .is_some_and(|n| n.contains("is the latest version"))
+        || rt.find("update-note").is_none()
+    {
+        return Err("Check for Updates (204) did not report latest version".to_string());
+    }
+
+    // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
+    stub_feed.serve(StubFeedMode::Broken);
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for update check: {e}"))?;
+    rt.try_click("settings-tab-general")
+        .map_err(|e| format!("open settings general tab: {e}"))?;
+    rt.try_click("settings-update-check")
+        .map_err(|e| format!("click settings-update-check: {e}"))?;
+    send_key(&mut rt, Key::Escape);
+    if !matches!(rt.state.update_state, UpdateState::Error { .. })
+        || rt.find("update-badge-error").is_none()
+        || rt.find("update-badge-ready").is_some()
+    {
+        return Err("broken update feed did not surface Error state and badge".to_string());
+    }
+
+    // 3) Restart to Update when nothing is ready shows "No update is ready" note.
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt
+        .state
+        .update_note
+        .as_deref()
+        .is_some_and(|n| n.contains("No update is ready"))
+    {
+        return Err(
+            "Restart to Update with no update ready did not report status note".to_string(),
+        );
+    }
+
+    // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
+    rt.state.update_history.clear();
+    stub_feed.serve(StubFeedMode::Valid);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    let saw_checking = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Checking));
+    let saw_available = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"));
+    let saw_downloading = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"));
+    if !saw_checking
+        || !saw_available
+        || !saw_downloading
+        || !matches!(
+            rt.state.update_state,
+            UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
+        )
+        || rt.find("update-badge-ready").is_none()
+    {
+        return Err(format!(
+            "valid stub update did not exercise expected UpdateState transitions: {:?}",
+            rt.state.update_history
+        ));
+    }
+    rt.state.apply_update_state(UpdateState::Idle, false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
     // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
     if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
         return Err("missing split-tab-inbox or account-filter-bar".to_string());
@@ -825,6 +1212,90 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
     if rt.find("split-tab-receipts").is_none() {
         return Err("newly created Split tab must appear live in header tab bar".to_string());
+    }
+
+    // Verify 'c' opens pure Rune TextEdit Composer, Cmd+Enter queues in Outbox with undo toast,
+    // and clicking Undo within the hold window cancels send and restores the draft in Composer.
+    send_text(&mut rt, "c");
+    if rt.state.composer.is_none()
+        || rt.find("composer-modal").is_none()
+        || rt.find("composer-to").is_none()
+        || rt.find("composer-subject").is_none()
+        || rt.find("composer-body").is_none()
+    {
+        return Err("pressing 'c' must open the pure Rune TextEdit Composer".to_string());
+    }
+    rt.try_click("composer-copies-btn")
+        .map_err(|e| format!("click composer-copies-btn: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-bcc")
+        .map_err(|e| format!("focus composer-bcc: {e}"))?;
+    for ch in "secret@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Hello **smoke**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || rt.find("outbox-undo-btn").is_none()
+    {
+        return Err("Cmd+Enter in Composer must queue Outbox item and show undo toast".to_string());
+    }
+    let queued = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox in smoke: {e}"))?;
+    if queued.len() != 1 || queued[0].message.bcc.len() != 1 {
+        return Err("Outbox did not persist queued message with Bcc".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("click outbox-undo-btn: {e}"))?;
+    if rt.find("outbox-toast").is_some()
+        || !rt
+            .state
+            .store
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("clicking Undo must cancel the queued Outbox item".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
+    if restored.to.text != "alice@example.com"
+        || restored.bcc.text != "secret@example.com"
+        || restored.subject.text != "Smoke Subject"
+        || restored.body.text != "Hello **smoke**"
+    {
+        return Err("Undo did not restore To/Bcc/Subject/Body in Composer".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.composer.is_some() {
+        return Err("Escape must close Composer".to_string());
     }
 
     let persisted_split_accounts = rt.state.split_accounts();
