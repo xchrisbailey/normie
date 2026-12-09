@@ -4,6 +4,9 @@ use normie_app::app::{NormieApp, app_spec};
 use normie_app::commands::{color_scheme_of, configure_app_menus};
 use normie_app::credentials::{RuneCredentialStore, StartupAccounts, load_startup_accounts};
 use normie_app::reader::webview;
+use normie_app::shell::{
+    NOTIFICATION_THREAD_KEY_INFO, RuneTraySink, build_tray_icon, build_tray_menu,
+};
 use normie_app::smoke;
 use normie_app::updater::{Updater, UpdaterConfig, infer_current_app_bundle};
 use normie_core::config::load_settings_or_default;
@@ -22,7 +25,7 @@ use normie_sync::scheduler::{
     MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
 };
 use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
-use rune::{App, AppHandle};
+use rune::{App, AppHandle, Tray, TraySpec};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -125,7 +128,53 @@ fn main() -> ExitCode {
     let font_handle = handle.clone();
     let watch_handle = handle.clone();
     let update_handle = handle.clone();
+    let notify_handle = handle.clone();
+    let tray_handle = handle.clone();
     let initial_families = settings.appearance.font_families();
+
+    rune_notify::on_click(move |click| {
+        let Some(thread_key) = click.get(NOTIFICATION_THREAD_KEY_INFO) else {
+            return;
+        };
+        let key = thread_key.to_string();
+        notify_handle.set_dock_icon(true);
+        notify_handle.open();
+        notify_handle.update(move |app, tx| {
+            app.on_notification_clicked(&key, Some(tx));
+        });
+    });
+
+    let app = app
+        .keep_running()
+        .on_close(|app, _tx| {
+            app.on_window_closed();
+        })
+        .on_reopen(|app, _has_visible, tx| {
+            app.reopen_main_window(Some(tx));
+            true
+        })
+        .on_ready(move |_win| {
+            if rune_notify::available() {
+                rune_notify::request_permission(|_| {});
+            }
+            if let Ok(icon) = build_tray_icon() {
+                let spec = TraySpec::new("dev.normie.app", "Normie", icon)
+                    .tooltip("Normie")
+                    .menu_on_primary_click(true)
+                    .menu(build_tray_menu(0, false));
+                let event_handle = tray_handle.clone();
+                if let Ok(tray) = Tray::new(spec, move |ev| {
+                    event_handle.update(move |app, tx| {
+                        app.handle_tray_event(ev, Some(tx));
+                    });
+                }) {
+                    let sink = Arc::new(RuneTraySink::new(Arc::new(tray)));
+                    tray_handle.update(move |app, _| {
+                        app.set_tray_sink(sink);
+                    });
+                }
+            }
+        });
 
     let _watcher = ConfigWatcher::start_default(&user_data_dir, move |events| {
         let batch = events;
@@ -307,6 +356,7 @@ fn spawn_background_sync(
             }
             let status_handle = app_handle.clone();
             let inbox_handle = app_handle.clone();
+            let arrived_handle = app_handle.clone();
             let pending_handle = app_handle.clone();
             let failed_handle = app_handle.clone();
             let observer = SyncObserver {
@@ -319,6 +369,12 @@ fn spawn_background_sync(
                 on_inbox_changed: Arc::new(move |_| {
                     inbox_handle.update(|app, _| {
                         let _ = app.refresh_inbox();
+                    });
+                }),
+                on_arrived_threads: Arc::new(move |keys| {
+                    arrived_handle.update(move |app, _| {
+                        let _ = app.refresh_inbox();
+                        app.on_arrived_threads(&keys);
                     });
                 }),
                 on_pending_changed: Arc::new(move |pending| {

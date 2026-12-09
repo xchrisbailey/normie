@@ -36,6 +36,7 @@ pbkdf2 = "0.13"
 pulldown-cmark = "0.13.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
 rusqlite = { version = "0.35", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-platform-verifier = "0.7"

@@ -6,6 +6,11 @@ use crate::commands::{
     token_of_key_event,
 };
 use crate::reader::{OpenReader, ReaderHost};
+use crate::shell::{
+    LoginItemBackend, NOTIFY_QUIET_MS, NotificationSink, RuneLoginItemBackend,
+    RuneNotificationSink, TraySink, build_notification_payload, build_tray_menu, format_tray_title,
+    tray_unread_count,
+};
 use crate::ui::add_account::{AddAccountMode, AddAccountState};
 use crate::ui::label_picker::{self, LabelPickerState};
 use crate::ui::palette::{self, PaletteState};
@@ -25,7 +30,7 @@ use normie_core::config::{
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
     Account, AccountId, AccountKind, AccountStatus, Address, Identity, OutboxItem, OutboxState,
-    PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
+    PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses, parse_thread_key,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
@@ -61,9 +66,10 @@ use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
     AccountSyncStatus, ChangeRollbackNotice, SyncEngineConfig, SyncObserver,
 };
+use rune::login_item::LoginItemStatus;
 use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -540,6 +546,14 @@ pub struct NormieApp {
     pub outbox_notifier: Option<Arc<Notify>>,
     pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    pub tray_sink: Option<Arc<dyn TraySink>>,
+    last_tray_snapshot: Option<(usize, bool)>,
+    pub notification_sink: Arc<dyn NotificationSink>,
+    recent_notifications: HashMap<String, i64>,
+    pub login_item_backend: Arc<dyn LoginItemBackend>,
+    pub login_item_status: LoginItemStatus,
+    pub login_item_note: Option<String>,
+    pub window_hidden: bool,
     pub updater: Updater,
     pub update_state: UpdateState,
     pub update_note: Option<String>,
@@ -605,6 +619,8 @@ impl NormieApp {
         let merged = merge_keymap(DEFAULT_ACTIONS, None);
         let resolver = KeyResolver::new(&merged.actions, 1000);
         let parsed_splits = parse_splits_value(None, &[]);
+        let login_item_backend: Arc<dyn LoginItemBackend> = Arc::new(RuneLoginItemBackend);
+        let login_item_status = login_item_backend.status();
         let mut app = Self {
             store,
             providers,
@@ -678,6 +694,14 @@ impl NormieApp {
             outbox_notifier: None,
             attachments: AttachmentService::default(),
             app_handle: None,
+            tray_sink: None,
+            last_tray_snapshot: None,
+            notification_sink: Arc::new(RuneNotificationSink),
+            recent_notifications: HashMap::new(),
+            login_item_backend,
+            login_item_status,
+            login_item_note: None,
+            window_hidden: false,
             updater: Updater::new(UpdaterConfig::from_env()),
             update_state: UpdateState::Idle,
             update_note: None,
@@ -929,6 +953,254 @@ impl NormieApp {
         self.sync_native_color_scheme();
     }
 
+    /// Attaches a [`TraySink`] and pushes the current unread badge and menu snapshot.
+    pub fn with_tray_sink(mut self, sink: Arc<dyn TraySink>) -> Self {
+        self.set_tray_sink(sink);
+        self
+    }
+
+    /// Attaches or replaces the [`TraySink`] and synchronizes the live tray badge and menu.
+    pub fn set_tray_sink(&mut self, sink: Arc<dyn TraySink>) {
+        self.tray_sink = Some(sink);
+        self.last_tray_snapshot = None;
+        self.sync_tray();
+    }
+
+    /// Returns the unread `Thread` count across the `Unified Inbox` shown on the menu-bar badge.
+    pub fn tray_unread_count(&self) -> usize {
+        tray_unread_count(&self.all_rows)
+    }
+
+    /// Synchronizes the menu-bar tray title and menu items whenever unread count or update readiness changes.
+    pub fn sync_tray(&mut self) {
+        let Some(ref sink) = self.tray_sink else {
+            return;
+        };
+        let unread = self.tray_unread_count();
+        let update_ready = matches!(self.update_state, UpdateState::ReadyToRestart { .. });
+        if self.last_tray_snapshot == Some((unread, update_ready)) {
+            return;
+        }
+        self.last_tray_snapshot = Some((unread, update_ready));
+        sink.set_title(&format_tray_title(unread));
+        sink.set_menu(build_tray_menu(unread, update_ready));
+    }
+
+    /// Forces a refresh of the menu-bar tray context menu (for example on `TrayEvent::MenuOpened`).
+    pub fn refresh_tray_menu(&self) {
+        let Some(ref sink) = self.tray_sink else {
+            return;
+        };
+        let unread = self.tray_unread_count();
+        let update_ready = matches!(self.update_state, UpdateState::ReadyToRestart { .. });
+        sink.set_menu(build_tray_menu(unread, update_ready));
+    }
+
+    /// Handles the main window closing while `App::keep_running` keeps Normie alive in the menu bar.
+    pub fn on_window_closed(&mut self) {
+        self.window_hidden = true;
+        self.reader_host.resign_focus();
+        if !rune::quitting()
+            && let Some(ref handle) = self.app_handle
+        {
+            handle.set_dock_icon(false);
+        }
+    }
+
+    /// Brings Normie's main window back to the foreground and restores the Dock icon.
+    pub fn reopen_main_window(&mut self, _tx: Option<&mut Tx>) {
+        self.window_hidden = false;
+        if let Some(ref handle) = self.app_handle {
+            handle.set_dock_icon(true);
+            handle.open();
+        }
+    }
+
+    /// Attaches a [`NotificationSink`] (for headless/unit testing without a signed `.app`).
+    pub fn with_notification_sink(mut self, sink: Arc<dyn NotificationSink>) -> Self {
+        self.notification_sink = sink;
+        self
+    }
+
+    /// Overrides the [`LoginItemBackend`] and refreshes [`Self::login_item_status`].
+    pub fn with_login_item_backend(mut self, backend: Arc<dyn LoginItemBackend>) -> Self {
+        self.login_item_status = backend.status();
+        self.login_item_backend = backend;
+        self.login_item_note = None;
+        self
+    }
+
+    /// Toggles launch-at-login registration through the configured [`LoginItemBackend`].
+    pub fn toggle_launch_at_login(&mut self) -> bool {
+        let target = !self.login_item_status.is_enabled();
+        self.set_launch_at_login(target)
+    }
+
+    /// Sets launch-at-login registration to `enabled` (off the UI thread when `app_handle` is live).
+    pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
+        self.login_item_note = None;
+        if let Some(handle) = self.app_handle.clone() {
+            let backend = Arc::clone(&self.login_item_backend);
+            std::thread::spawn(move || {
+                let res = backend.set_enabled(enabled);
+                handle.update(move |app, _| {
+                    app.apply_login_item_result(res);
+                });
+            });
+            true
+        } else {
+            let res = self.login_item_backend.set_enabled(enabled);
+            self.apply_login_item_result(res)
+        }
+    }
+
+    fn apply_login_item_result(
+        &mut self,
+        res: Result<LoginItemStatus, rune::login_item::LoginItemError>,
+    ) -> bool {
+        match res {
+            Ok(status) => {
+                self.login_item_status = status;
+                self.login_item_note = None;
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            Err(err) => {
+                self.login_item_status = self.login_item_backend.status();
+                self.login_item_note = Some(err.to_string());
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
+    }
+
+    /// Opens macOS System Settings -> Login Items when approval is required.
+    pub fn open_login_item_settings(&mut self) -> bool {
+        if let Some(handle) = self.app_handle.clone() {
+            let backend = Arc::clone(&self.login_item_backend);
+            std::thread::spawn(move || {
+                if let Err(err) = backend.open_settings() {
+                    let msg = err.to_string();
+                    handle.update(move |app, _| {
+                        app.login_item_note = Some(msg);
+                        app.version = app.version.wrapping_add(1);
+                    });
+                }
+            });
+            true
+        } else {
+            match self.login_item_backend.open_settings() {
+                Ok(()) => true,
+                Err(err) => {
+                    self.login_item_note = Some(err.to_string());
+                    self.version = self.version.wrapping_add(1);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Evaluates newly arrived `Thread` keys from sync against `Split`s with `notify = true`
+    /// and emits native notifications while suppressing duplicates within [`NOTIFY_QUIET_MS`].
+    pub fn on_arrived_threads(&mut self, arrived_keys: &[String]) -> usize {
+        self.on_arrived_threads_at(arrived_keys, current_epoch_ms())
+    }
+
+    /// Clock-injected variant of [`NormieApp::on_arrived_threads`] for deterministic tests.
+    pub fn on_arrived_threads_at(&mut self, arrived_keys: &[String], now_ms: i64) -> usize {
+        let mut seen = HashSet::new();
+        let mut emitted = 0usize;
+        for key in arrived_keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            if let Some(&last_ms) = self.recent_notifications.get(key)
+                && now_ms.saturating_sub(last_ms) < NOTIFY_QUIET_MS
+            {
+                continue;
+            }
+            let row = self
+                .all_rows
+                .iter()
+                .find(|r| r.key == *key)
+                .cloned()
+                .or_else(|| {
+                    parse_thread_key(key)
+                        .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
+                });
+            let Some(row) = row else {
+                continue;
+            };
+            if !self.splits.iter().any(|s| s.notify && s.matches(&row)) {
+                continue;
+            }
+            let payload = build_notification_payload(&row);
+            if self.notification_sink.post(&payload) {
+                self.recent_notifications.insert(key.clone(), now_ms);
+                emitted += 1;
+            }
+        }
+        emitted
+    }
+
+    /// Brings Normie to focus / reopens the window and opens the clicked notification's `Thread`.
+    pub fn on_notification_clicked(&mut self, thread_key: &str, mut tx: Option<&mut Tx>) -> bool {
+        self.reopen_main_window(tx.as_deref_mut());
+        self.settings_open = false;
+        self.composer = None;
+        self.close_overlays(tx.as_deref_mut());
+
+        let row = self
+            .all_rows
+            .iter()
+            .find(|r| r.key == thread_key)
+            .cloned()
+            .or_else(|| {
+                parse_thread_key(thread_key)
+                    .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
+            });
+        let Some(row) = row else {
+            return false;
+        };
+
+        self.active_split_id = "inbox".to_string();
+        self.account_filter = None;
+        self.recompute_visible_rows();
+        self.open_thread_row(row, tx)
+    }
+
+    /// Handles a [`rune::TrayEvent`] delivered from the menu-bar icon.
+    pub fn handle_tray_event(&mut self, event: rune::TrayEvent, tx: Option<&mut Tx>) {
+        match event {
+            rune::TrayEvent::Activate { .. } => {
+                self.reopen_main_window(tx);
+            }
+            rune::TrayEvent::MenuOpened => {
+                self.refresh_tray_menu();
+            }
+            rune::TrayEvent::Menu(id) => match id.as_str() {
+                "tray.show" => self.reopen_main_window(tx),
+                "tray.update.check" => {
+                    self.reopen_main_window(None);
+                    self.check_for_updates(tx);
+                }
+                "tray.update.install" => {
+                    self.install_or_download_update(tx);
+                }
+                "tray.quit" => {
+                    if let Some(tx_ref) = tx {
+                        tx_ref.quit();
+                    }
+                    if let Some(ref handle) = self.app_handle {
+                        handle.quit();
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     /// Overrides the self-updater engine (used in tests and smoke harnesses).
     pub fn with_updater(mut self, updater: Updater) -> Self {
         self.update_state = updater.state();
@@ -951,6 +1223,7 @@ impl NormieApp {
         };
         self.update_state = next.clone();
         self.update_history.push(next);
+        self.sync_tray();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -1130,6 +1403,7 @@ impl NormieApp {
     fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
         let status_handle = handle.clone();
         let inbox_handle = handle.clone();
+        let arrived_handle = handle.clone();
         let pending_handle = handle.clone();
         let failed_handle = handle;
         SyncObserver {
@@ -1142,6 +1416,12 @@ impl NormieApp {
             on_inbox_changed: Arc::new(move |_| {
                 inbox_handle.update(|app, _| {
                     let _ = app.refresh_inbox();
+                });
+            }),
+            on_arrived_threads: Arc::new(move |keys| {
+                arrived_handle.update(move |app, _| {
+                    let _ = app.refresh_inbox();
+                    app.on_arrived_threads(&keys);
                 });
             }),
             on_pending_changed: Arc::new(move |pending| {
@@ -2833,6 +3113,7 @@ impl NormieApp {
         } else if self.selected >= self.rows.len() {
             self.selected = self.rows.len() - 1;
         }
+        self.sync_tray();
     }
 
     /// Opens `Split` `id`, resetting selection to the top of the list.

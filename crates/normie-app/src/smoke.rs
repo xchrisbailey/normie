@@ -5,6 +5,9 @@ use crate::app::{NormieApp, app_spec};
 use crate::attachments::{AttachmentOpener, AttachmentSaveChooser, AttachmentService};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
+use crate::shell::{
+    MemoryLoginItemBackend, RecordingNotificationSink, RecordingTraySink, build_tray_icon,
+};
 use crate::ui::palette;
 use crate::updater::{
     CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
@@ -24,6 +27,7 @@ use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use normie_sync::accounts::AccountManager;
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
+use rune::login_item::LoginItemStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1805,18 +1809,20 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     send_text(&mut rt, "f");
     {
-        let c = rt
-            .state
-            .composer
-            .as_ref()
-            .ok_or_else(|| "pressing 'f' inside Reader must open Forward Composer".to_string())?;
+        let c =
+            rt.state.composer.as_ref().ok_or_else(|| {
+                "pressing 'f' inside Reader must open Forward Composer".to_string()
+            })?;
         if c.title != "Forward"
             || !c.to.formatted().is_empty()
             || !c.cc.formatted().is_empty()
             || c.subject.text != "Fwd: Board update"
             || c.in_reply_to.is_some()
             || c.references.is_some()
-            || !c.body.text.contains("---------- Forwarded message ---------")
+            || !c
+                .body
+                .text
+                .contains("---------- Forwarded message ---------")
             || !c.body.text.contains("Please review the Q4 board deck.")
         {
             return Err(format!("Forward context mismatch in smoke: {c:?}"));
@@ -1920,6 +1926,146 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
 
     verify_account_onboarding_and_removal_smoke()?;
+    verify_desktop_shell_smoke()?;
+
+    Ok(())
+}
+
+fn verify_desktop_shell_smoke() -> Result<(), String> {
+    build_tray_icon().map_err(|e| format!("decode bundled trayTemplate PNGs: {e}"))?;
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open shell smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed shell smoke store: {e}"))?;
+    store
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO vip(address)
+                 SELECT sender FROM threads WHERE sender IS NOT NULL LIMIT 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed vip sender in shell smoke: {e}"))?;
+
+    let tray_sink = Arc::new(RecordingTraySink::default());
+    let tray_sink_check = Arc::clone(&tray_sink);
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+    let notify_sink_check = Arc::clone(&notify_sink);
+    let login_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let login_backend_check = Arc::clone(&login_backend);
+
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create shell smoke themes: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init shell smoke NormieApp")
+            .with_tray_sink(tray_sink)
+            .with_notification_sink(notify_sink)
+            .with_login_item_backend(login_backend)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    // 1. Live tray unread badge matches initial unread Inbox rows and updates on triage.
+    let initial_unread = rt.state.tray_unread_count();
+    if initial_unread == 0 {
+        return Err("expected non-zero unread count in shell smoke".to_string());
+    }
+    if tray_sink_check.latest_title() != initial_unread.to_string() {
+        return Err(format!(
+            "tray badge mismatch: expected {}, got {:?}",
+            initial_unread,
+            tray_sink_check.latest_title()
+        ));
+    }
+    let first_unread_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.unread)
+        .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
+    rt.state.select_index(first_unread_idx, None);
+    rt.state.mark_selected_done(None);
+    rt.frame(1.0 / 60.0);
+    if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
+        return Err(format!(
+            "tray badge did not decrement after marking unread thread Done: got {:?}",
+            tray_sink_check.latest_title()
+        ));
+    }
+
+    // 2. Notification routing for notifying Split + click opening the target Thread.
+    let important_row = rt
+        .state
+        .all_rows
+        .iter()
+        .find(|r| rt.state.splits.iter().any(|s| s.notify && s.matches(r)))
+        .cloned()
+        .ok_or_else(|| "expected a row matching a notifying Split in shell smoke".to_string())?;
+    let emitted = rt
+        .state
+        .on_arrived_threads(std::slice::from_ref(&important_row.key));
+    if emitted != 1 || notify_sink_check.posted().len() != 1 {
+        return Err(format!(
+            "expected 1 notification for notifying Split row, got emitted={emitted}, posted={}",
+            notify_sink_check.posted().len()
+        ));
+    }
+    rt.state.on_window_closed();
+    if !rt.state.window_hidden {
+        return Err("on_window_closed must mark window_hidden".to_string());
+    }
+    if !rt.state.on_notification_clicked(&important_row.key, None) {
+        return Err("on_notification_clicked failed to open target Thread".to_string());
+    }
+    if rt.state.window_hidden {
+        return Err("on_notification_clicked must restore window_hidden = false".to_string());
+    }
+    if rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(important_row.key.as_str()) {
+        return Err("on_notification_clicked did not open target Thread in Reader".to_string());
+    }
+    rt.state.close_reader(None);
+    rt.frame(1.0 / 60.0);
+
+    // 3. Settings General Launch at Login toggle.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings in shell smoke: {e}"))?;
+    rt.try_click("settings-tab-general")
+        .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
+    rt.try_click("settings-launch-at-login")
+        .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
+    if rt.state.login_item_status != LoginItemStatus::Enabled
+        || login_backend_check.current_status() != LoginItemStatus::Enabled
+    {
+        return Err("Launch at login toggle did not enable SMAppService backend".to_string());
+    }
+    rt.try_click("settings-launch-at-login")
+        .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
+    if rt.state.login_item_status != LoginItemStatus::Disabled
+        || login_backend_check.current_status() != LoginItemStatus::Disabled
+    {
+        return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+    }
 
     Ok(())
 }

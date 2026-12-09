@@ -1,6 +1,7 @@
 //! Settings panel shell, Appearance controls, and diagonal split `Theme` preview tiles.
 
 use crate::app::{NormieApp, TriRule};
+use crate::shell::login_item_note;
 use crate::ui::add_account::{self, AddAccountMode};
 use crate::ui::theme::ThemePalette;
 use crate::updater::{UpdateState, update_note};
@@ -9,6 +10,7 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
 use normie_sync::accounts::{PasswordAccountSettings, PasswordProvider};
+use rune::login_item::LoginItemStatus;
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el,
     row, text, text_input,
@@ -268,7 +270,9 @@ fn accounts_tab(
 
             let default_addr = acct.default_identity_address();
             let default_display = match &default_addr.name {
-                Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), default_addr.address),
+                Some(n) if !n.trim().is_empty() => {
+                    format!("{} <{}>", n.trim(), default_addr.address)
+                }
                 _ => default_addr.address.clone(),
             };
             let idents_count = acct.effective_identities().len();
@@ -910,21 +914,19 @@ fn identity_editor_panel(
         );
     }
 
-    editor = editor.child(
-        row().w_full().child(action_pill(
-            "identity-add-btn".to_string(),
-            "+ Add Identity",
-            "Add Identity".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                if let Some(ed) = app.identity_editor.as_mut() {
-                    ed.add_row();
-                }
-            },
-        )),
-    );
+    editor = editor.child(row().w_full().child(action_pill(
+        "identity-add-btn".to_string(),
+        "+ Add Identity",
+        "Add Identity".to_string(),
+        true,
+        palette,
+        label_style,
+        |app| {
+            if let Some(ed) = app.identity_editor.as_mut() {
+                ed.add_row();
+            }
+        },
+    )));
 
     if let Some(ref err) = ed.error {
         editor = editor.child(
@@ -1026,17 +1028,59 @@ fn general_tab(
             palette.fg
         }));
 
-    col()
-        .gap(16.0)
-        .child(text("Updates").font(heading_style).color(palette.fg))
-        .child(setting_row(
-            &format!("Normie {running_version}"),
-            Some(&status_text),
-            action_btn,
+    let login_note = login_item_note(state.login_item_status, state.login_item_note.as_deref());
+    let mut login_controls = row().gap(10.0).center_y();
+    if state.login_item_status == LoginItemStatus::RequiresApproval {
+        login_controls = login_controls.child(action_pill(
+            "settings-login-open-system".to_string(),
+            "Open System Settings…",
+            "Open Login Items in System Settings".to_string(),
+            true,
             palette,
-            body_style,
-            note_style,
-        ))
+            label_style,
+            |app| {
+                app.open_login_item_settings();
+            },
+        ));
+    }
+    login_controls = login_controls.child(switch_control(
+        "settings-launch-at-login",
+        "Launch at login",
+        state.login_item_status.is_enabled(),
+        palette,
+        |app, _tx| {
+            app.toggle_launch_at_login();
+        },
+    ));
+
+    col()
+        .gap(24.0)
+        .child(
+            col()
+                .gap(12.0)
+                .child(text("Startup").font(heading_style).color(palette.fg))
+                .child(setting_row(
+                    "Launch at login",
+                    Some(&login_note),
+                    login_controls,
+                    palette,
+                    body_style,
+                    note_style,
+                )),
+        )
+        .child(
+            col()
+                .gap(12.0)
+                .child(text("Updates").font(heading_style).color(palette.fg))
+                .child(setting_row(
+                    &format!("Normie {running_version}"),
+                    Some(&status_text),
+                    action_btn,
+                    palette,
+                    body_style,
+                    note_style,
+                )),
+        )
 }
 
 fn describe_split_entry(entry: &SplitEntry) -> String {
