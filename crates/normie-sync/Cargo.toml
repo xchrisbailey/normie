@@ -1,0 +1,8 @@
+[package]
+name = "normie-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+normie-core.workspace = true
+thiserror.workspace = true

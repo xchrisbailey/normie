@@ -1,0 +1,412 @@
+//! Domain types matching `GLOSSARY.md` and `src/core/types.ts`.
+
+use serde::{Deserialize, Serialize};
+
+/// Unique identifier for an [`Account`] (for example `"gmail:me@example.com"` or `"fake:me@example.com"`).
+pub type AccountId = String;
+
+/// The mailbox Label or folder where snoozed mail waits.
+pub const SNOOZED_LABEL: &str = "Snoozed";
+/// Gmail's Inbox system label.
+pub const INBOX_LABEL: &str = "\\Inbox";
+
+/// Provider kind for an [`Account`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountKind {
+    Gmail,
+    Imap,
+    Fake,
+}
+
+/// Authentication status of an [`Account`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountStatus {
+    Connected,
+    NeedsSignIn,
+}
+
+/// An email address with an optional display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+}
+
+impl Address {
+    /// Returns the display name if non-empty, otherwise the email address.
+    pub fn label(&self) -> &str {
+        match &self.name {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.address,
+        }
+    }
+}
+
+/// A From name and address an [`Account`] can send as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Identity {
+    pub account_id: AccountId,
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// One mailbox the user signs into on one mail server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: AccountId,
+    pub kind: AccountKind,
+    pub email: String,
+    pub status: AccountStatus,
+    #[serde(default)]
+    pub identities: Vec<Identity>,
+}
+
+/// A saved filter over the `Unified Inbox`, shown as a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitId {
+    Inbox,
+}
+
+/// Special-use role of a mailbox, found by flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailboxRole {
+    Inbox,
+    Sent,
+    Drafts,
+    All,
+    Trash,
+    Junk,
+    Flagged,
+    Archive,
+}
+
+/// A server mailbox/folder with an optional special-use role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mailbox {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<MailboxRole>,
+}
+
+/// Server capability flags driving [`MailProvider`](normie_sync) behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Caps {
+    pub condstore: bool,
+    pub qresync: bool,
+    #[serde(rename = "move")]
+    pub move_cap: bool,
+    /// Messages can carry several [`Label`]s (Gmail).
+    pub labels: bool,
+    /// The server supplies thread ids (Gmail `X-GM-THRID`).
+    pub server_threads: bool,
+    /// The server files SMTP mail in Sent by itself.
+    pub saves_sent: bool,
+}
+
+/// Where sync left off in one mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+    pub uid_validity: String,
+    pub uid_next: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highest_modseq: Option<String>,
+}
+
+/// A message's headers and state as reported by a mail provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHeader {
+    pub uid: u32,
+    pub remote_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<Vec<String>>,
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    /// Milliseconds since epoch.
+    pub date: i64,
+    pub flags: Vec<String>,
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_list: Option<bool>,
+}
+
+/// Flag/label delta for a single UID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlagChange {
+    pub uid: u32,
+    pub flags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+}
+
+/// Incremental or reset batch returned by a provider sync call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSet {
+    pub state: SyncState,
+    pub reset: bool,
+    pub headers: Vec<RemoteHeader>,
+    pub flag_changes: Vec<FlagChange>,
+    pub vanished: Vec<u32>,
+}
+
+/// Raw RFC 5322 bytes for a fetched message UID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMessage {
+    pub uid: u32,
+    pub raw: Vec<u8>,
+}
+
+/// Live mailbox event emitted by IMAP `IDLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailEvent {
+    Exists {
+        mailbox: String,
+    },
+    Flags {
+        mailbox: String,
+        uid: u32,
+        flags: Vec<String>,
+    },
+    Expunge {
+        mailbox: String,
+        uid: Option<u32>,
+    },
+}
+
+/// Changes applied to messages (flags, Labels, or a folder move).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_flags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_flags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_labels: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<String>,
+}
+
+/// Server-assigned UIDs resulting from a replayed move.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_uids: Option<Vec<u32>>,
+}
+
+/// Triage action taken by the user on a [`ThreadRow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ThreadAction {
+    Done,
+    Delete,
+    Star { on: bool },
+    Read { on: bool },
+    Mute { on: bool },
+    Label { label: String, on: bool },
+    Snooze { until: i64 },
+    Unsnooze,
+}
+
+/// State of an item in the [`Outbox`](OutboxItem).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutboxState {
+    Queued,
+    Sending,
+    Failed,
+}
+
+impl OutboxState {
+    /// Returns the SQLite string representation for `outbox.state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Sending => "sending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// An attachment payload stored with a draft or outgoing message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPayload {
+    pub filename: String,
+    pub content_type: String,
+    pub content_base64: String,
+}
+
+/// A message composed by the user waiting in the `Outbox` or ready to send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingMessage {
+    pub account_id: AccountId,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<Vec<String>>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
+}
+
+/// A message in the `Outbox` (undo window or `Send Later`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxItem {
+    pub id: i64,
+    pub message_id: String,
+    pub message: OutgoingMessage,
+    pub attempts: i64,
+}
+
+/// Facts about a `Thread` used by `Split` rule evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowTags {
+    pub newsletter: bool,
+    pub vip: bool,
+    pub known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default)]
+    pub reminder: bool,
+}
+
+/// One row of a `Split` / `Unified Inbox`: a `Thread` inside a single [`Account`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRow {
+    /// Cross-account unique key formatted via [`thread_row_key`].
+    pub key: String,
+    pub account_id: AccountId,
+    pub thread_key: String,
+    pub subject: String,
+    pub from: String,
+    /// Latest message or wake timestamp in ms.
+    pub date: i64,
+    pub snippet: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub count: i64,
+    pub tags: RowTags,
+}
+
+/// Attachment metadata for Reader display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    pub index: usize,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+}
+
+/// A message within a `Thread` for Reader display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMessage {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    pub date: i64,
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    pub images_allowed: bool,
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+/// Encodes `"accountId:threadKey"` matching `src/core/keys.ts` (`encodeURIComponent(accountId)`).
+pub fn thread_row_key(account_id: &str, thread_key: &str) -> String {
+    format!("{}:{thread_key}", encode_uri_component(account_id))
+}
+
+/// Splits a key created by [`thread_row_key`] into `(account_id, thread_key)`.
+pub fn parse_thread_key(key: &str) -> Option<(String, String)> {
+    let idx = key.find(':')?;
+    let account_id = decode_uri_component(&key[..idx])?;
+    let thread_key = key[idx + 1..].to_string();
+    Some((account_id, thread_key))
+}
+
+fn is_uri_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+}
+
+fn encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if is_uri_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_uri_component(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}

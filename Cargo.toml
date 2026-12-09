@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/normie-core",
+    "crates/normie-sync",
+    "crates/normie-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[workspace.dependencies]
+normie-core = { path = "crates/normie-core" }
+normie-sync = { path = "crates/normie-sync" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = false

@@ -1,0 +1,141 @@
+//! Virtualized `Unified Inbox` view.
+
+use crate::app::NormieApp;
+use crate::ui::theme::ThemePalette;
+use rune::{Color, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
+
+/// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
+pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
+    let base_size = f32::from(state.appearance.size);
+    let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
+    let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
+    let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
+    let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
+    let row_height = state.appearance.row_height_px();
+
+    let count = state.rows.len();
+    let header = row()
+        .key("top-bar")
+        .w_full()
+        .h(44.0)
+        .px(16.0)
+        .center_y()
+        .justify_between()
+        .fill(palette.ground)
+        .border(1.0, palette.line)
+        .child(
+            row().gap(8.0).center_y().child(
+                el().key("split-inbox")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(palette.sel)
+                    .child(
+                        text(format!("Unified Inbox ({count})"))
+                            .font(bold_style)
+                            .color(palette.fg),
+                    ),
+            ),
+        )
+        .child(
+            text("j/k move · e done")
+                .key("key-hints")
+                .font(mono_style)
+                .color(palette.fg3),
+        );
+
+    let content = if count == 0 {
+        el().key("inbox-empty").w_full().grow(1.0).center().child(
+            text("No Threads in Unified Inbox")
+                .font(body_style)
+                .color(palette.fg3),
+        )
+    } else {
+        let ver = (state.version, state.selected, count);
+        let p = *palette;
+        let list = col()
+            .key("inbox-rows")
+            .role("listbox")
+            .label("Unified Inbox")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                row_height,
+                |st: &NormieApp, i| {
+                    let r = &st.rows[i];
+                    format!("row-{}-{}", r.account_id, r.thread_key).into()
+                },
+                move |st: &NormieApp, i| {
+                    let r = &st.rows[i];
+                    let is_sel = i == st.selected;
+                    let dot_color = if r.unread {
+                        p.accent
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let count_badge = if r.count > 1 {
+                        format!("{}", r.count)
+                    } else {
+                        String::new()
+                    };
+                    let from_font = if r.unread { bold_style } else { body_style };
+                    let subj_font = if is_sel || r.unread {
+                        bold_style
+                    } else {
+                        body_style
+                    };
+                    row()
+                        .key(format!("inner-{}-{}", r.account_id, r.thread_key))
+                        .w_full()
+                        .h(row_height)
+                        .px(16.0)
+                        .gap(10.0)
+                        .center_y()
+                        .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
+                        .on_press(move |app: &mut NormieApp| {
+                            app.selected = i;
+                        })
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                        .child(
+                            text(&r.from)
+                                .font(from_font)
+                                .color(if r.unread { p.fg } else { p.fg2 })
+                                .w(180.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(&r.subject)
+                                .font(subj_font)
+                                .color(if is_sel || r.unread { p.fg } else { p.fg2 })
+                                .w(300.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(&r.snippet)
+                                .font(label_style)
+                                .color(p.fg3)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(text(count_badge).font(mono_style).color(p.fg3))
+                },
+            )
+            .virtual_rows_version(ver);
+
+        el().key("inbox-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list)
+    };
+
+    col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(palette.ground)
+        .child(header)
+        .child(content)
+}
