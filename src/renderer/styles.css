@@ -1844,14 +1844,12 @@ button.primary:disabled {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.theme-item[data-selected] .theme-preview,
-.theme-item[data-paired] .theme-preview {
+.theme-item[data-selected] .theme-preview {
   box-shadow:
     0 0 0 2px var(--ground),
     0 0 0 4px var(--accent);
 }
-.theme-item[data-selected],
-.theme-item[data-paired] {
+.theme-item[data-selected] {
   color: var(--fg);
 }
 .theme-caption {
@@ -1872,23 +1870,28 @@ button.primary:disabled {
   font-size: calc(12px * var(--fs));
   color: var(--fg3);
 }
-.theme-item[data-paired] .theme-meta::before {
-  content: '✓ ';
-  color: var(--accent);
-}
-/* The tile: the app's header and three rows, drawn in the theme's own variables (set on it from its colors). */
+/* The tile: the app's header and three rows, drawn in the theme's own variables (and clipped diagonally when split). */
 .theme-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  position: relative;
+  display: block;
   aspect-ratio: 16 / 10;
   max-width: 100%;
-  padding: 10px 10px 0;
   overflow: hidden;
-  background: var(--ground);
   border: 1px solid var(--line);
   border-radius: 8px;
   transition: box-shadow 0.15s;
+}
+.tp-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 10px 0;
+  background: var(--ground);
+}
+.theme-preview-split .tp-dark {
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
 }
 .tp-head {
   display: flex;

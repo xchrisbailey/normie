@@ -29,13 +29,26 @@ beforeAll(() => {
 });
 
 const themes: Array<ThemeSummary> = [
-  { id: 'normie-light', name: 'Normie Light', type: 'light', source: 'bundled', colors: {} },
-  { id: 'normie-dark', name: 'Normie Dark', type: 'dark', source: 'bundled', colors: {} },
-  { id: 'solarized-light', name: 'Solarized Light', type: 'light', source: 'bundled', colors: {} },
+  {
+    id: 'normie',
+    name: 'Normie',
+    source: 'bundled',
+    light: { id: 'normie-light', type: 'light', source: 'bundled', colors: {} },
+    dark: { id: 'normie-dark', type: 'dark', source: 'bundled', colors: {} },
+  },
+  {
+    id: 'kanagawa',
+    name: 'Kanagawa',
+    source: 'bundled',
+    light: { id: 'kanagawa-lotus', type: 'light', source: 'bundled', colors: {} },
+    dark: { id: 'kanagawa-wave', type: 'dark', source: 'bundled', colors: {} },
+  },
 ];
 const active: ActiveTheme = {
   theme: { id: 'normie-light', name: 'Normie Light', type: 'light', colors: {} },
-  choice: { mode: 'fixed', id: 'normie-light' },
+  themeId: 'normie',
+  themeName: 'Normie',
+  choice: { theme: 'normie', mode: 'system' },
 };
 const accounts: Array<AccountRecord> = [
   { id: 'a1', kind: 'gmail', email: 'ada@example.com', status: 'ok' },
@@ -95,12 +108,15 @@ test('an agent can find and change every setting', async () => {
 
   result = await act(async () => agent.act({ steps: [{ ref: 'Settings', action: 'setValue', args: ['appearance'] }] }));
   expect(result.ok, result.error?.message).toBe(true);
-  result = await act(async () => agent.act({ steps: [{ ref: 'Theme', action: 'setValue', args: ['solarized-light'] }] }));
+  result = await act(async () => agent.act({ steps: [{ ref: 'Theme', action: 'setValue', args: ['kanagawa'] }] }));
   expect(result.ok, result.error?.message).toBe(true);
-  expect(chosen).toContainEqual({ mode: 'fixed', id: 'solarized-light' });
-  result = await act(async () => agent.act({ steps: [{ ref: 'Match the system’s light and dark', action: 'setChecked', args: [true] }] }));
+  expect(chosen).toContainEqual({ theme: 'kanagawa', mode: 'system' });
+  result = await act(async () => agent.act({ steps: [{ ref: 'Color mode', action: 'setValue', args: ['dark'] }] }));
   expect(result.ok, result.error?.message).toBe(true);
-  expect(chosen).toContainEqual({ mode: 'system', light: 'normie-light', dark: 'normie-dark' });
+  expect(chosen).toContainEqual({ theme: 'kanagawa', mode: 'dark' });
+  result = await act(async () => agent.act({ steps: [{ ref: 'Color mode', action: 'setValue', args: ['light'] }] }));
+  expect(result.ok, result.error?.message).toBe(true);
+  expect(chosen).toContainEqual({ theme: 'kanagawa', mode: 'light' });
 
   // Text and layout take at once, on the page, and are saved.
   for (const [ref, value] of [

@@ -3,7 +3,7 @@
 // drive.ts: real key presses, clicks checked with elementFromPoint, menu commands. A step for a bug fix should fail on
 // the old code first.
 import type { BrowserWindow } from 'electron';
-import { app, nativeTheme } from 'electron';
+import { app } from 'electron';
 import { writeFileSync } from 'node:fs';
 import { sleep } from '../core/sleep';
 import { drive } from './drive';
@@ -358,38 +358,68 @@ async function smokeSettings(w: BrowserWindow) {
     await sleep(300);
     return r.hit;
   };
-  const hit = await pickTheme('solarized-light');
-  const clicked = await themeNow();
-  // An arrow key moves through the list and picks as it goes. Following the system, a dark pick is the dark half of
-  // the pair (marked in the list) while the light one stays on screen.
-  const chosen = () =>
-    d.js<string>(
-      `[document.documentElement.dataset.theme, ...[...document.querySelectorAll('.theme-item[data-paired]')].map((i) => i.dataset.themeId)].join('|')`,
-    );
-  // Each tile is drawn in its own theme's colors.
-  const tiles = await d.js<{ count: number; looks: number }>(
-    `(() => { const p = [...document.querySelectorAll('.theme-preview')]; return { count: p.length, looks: new Set(p.map((e) => getComputedStyle(e).backgroundColor)).size }; })()`,
+  const pickMode = pickChoice(d);
+  // Dual-mode tiles show a diagonal split with two distinct face backgrounds.
+  const tiles = await d.js<{ count: number; splitCount: number; splitOk: boolean; looks: number }>(
+    `(() => {
+      const p = [...document.querySelectorAll('.theme-preview')];
+      const splits = [...document.querySelectorAll('.theme-preview-split')];
+      const splitOk = splits.length > 0 && splits.every((s) => {
+        const faces = [...s.querySelectorAll('.tp-face')];
+        return faces.length === 2 && getComputedStyle(faces[0]).backgroundColor !== getComputedStyle(faces[1]).backgroundColor;
+      });
+      const looks = new Set([...document.querySelectorAll('.tp-face')].map((e) => getComputedStyle(e).backgroundColor)).size;
+      return { count: p.length, splitCount: splits.length, splitOk, looks };
+    })()`,
   );
+  // Picking Kanagawa and switching Color Mode between Light and Dark swaps between Lotus and Wave.
+  const hitKanagawa = await pickTheme('kanagawa');
+  const hitLight = await pickMode('light');
+  await sleep(200);
+  const kanagawaLight = await themeNow();
+  const hitDark = await pickMode('dark');
+  await sleep(200);
+  const kanagawaDark = await themeNow();
+  // A single-mode Theme (Dracula) renders dark even while Color Mode is Light, and switching back to Kanagawa resumes Light.
+  await pickMode('light');
+  await sleep(200);
+  const hitDracula = await pickTheme('dracula');
+  const draculaUnderLight = await themeNow();
+  await pickTheme('kanagawa');
+  const resumedLight = await themeNow();
+  // An arrow key moves through the grouped grid and picks as it goes; Up goes a row up in the same column.
+  await pickTheme('tokyo-night');
   const spot = () =>
     d.js<string>(
       `(() => { const t = document.activeElement?.closest('.theme-item'); return t ? t.offsetLeft + ',' + t.offsetTop + ',' + t.dataset.themeId : ''; })()`,
     );
-  const chosenBefore = await chosen();
+  const chosenBefore = await themeNow();
   const spotBefore = await spot();
   await d.press('Up');
   await sleep(300);
-  const arrowed = await chosen();
-  // Up goes a row up the grid, in the same column.
+  const arrowed = await themeNow();
   const [x0, y0] = spotBefore.split(',').map(Number);
   const spotAfter = await spot();
   const [x1, y1] = spotAfter.split(',').map(Number);
   const rowUp = x0 === x1 && (y1 ?? 0) < (y0 ?? 0);
-  // Following a dark system, the light pick is the light half of the pair and the dark one stays on screen.
-  const lightPicked = nativeTheme.shouldUseDarkColors ? clicked === before && chosenBefore.includes('solarized-light') : clicked === 'solarized-light';
-  const picked = hit && lightPicked && arrowed !== chosenBefore && rowUp && tiles.count > 1 && tiles.looks > 1;
-  // Back to the pair it started with.
-  await pickTheme('normie-dark');
-  await pickTheme(before);
+  const picked =
+    hitKanagawa &&
+    hitLight &&
+    hitDark &&
+    hitDracula &&
+    kanagawaLight === 'kanagawa-lotus' &&
+    kanagawaDark === 'kanagawa-wave' &&
+    draculaUnderLight === 'dracula' &&
+    resumedLight === 'kanagawa-lotus' &&
+    arrowed !== chosenBefore &&
+    rowUp &&
+    tiles.count > 1 &&
+    tiles.splitOk &&
+    tiles.looks > 1;
+  // Back to Normie + System mode.
+  await pickMode('system');
+  await pickTheme('normie');
+  await sleep(200);
   const restored = (await themeNow()) === before;
   await d.shot('settings-appearance');
   const look = await smokeLook(d);
@@ -421,7 +451,19 @@ async function smokeSettings(w: BrowserWindow) {
     opened,
     full,
     accounts: accounts.length,
-    themes: { before, clicked, chosenBefore, arrowed, spots: [spotBefore, spotAfter], rowUp, tiles, restored },
+    themes: {
+      before,
+      kanagawaLight,
+      kanagawaDark,
+      draculaUnderLight,
+      resumedLight,
+      chosenBefore,
+      arrowed,
+      spots: [spotBefore, spotAfter],
+      rowUp,
+      tiles,
+      restored,
+    },
     look,
     mail,
     login,
@@ -928,7 +970,7 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     searchClosed &&
     serverStatus === 'Server searched';
 
-  // Themes: Cmd-K "Theme: Normie Light" turns the page and the reader frame light; "Catppuccin Mocha" turns them dark.
+  // Themes: Cmd-K Color Mode Light + "Theme: Normie" turns the page and reader frame light; Color Mode Dark + "Theme: Catppuccin" turns them dark.
   const paletteRun = async (text: string) => {
     await press('K', 1, ['meta']);
     await sleep(200);
@@ -939,7 +981,8 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   const bg = () => d.js<string>(`getComputedStyle(document.body).backgroundColor`);
   /** With NORMIE_SMOKE_SHOTS=<folder>, smoke saves screenshots to look at (a hidden window still renders). */
   const shot = d.shot;
-  await paletteRun('theme normie light');
+  await paletteRun('color mode light');
+  await paletteRun('theme normie');
   const lightBody = await bg();
   await shot('light-list');
   await press('Enter');
@@ -949,9 +992,10 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
     `(() => { const d = document.querySelector('.mail-frame')?.contentDocument; return d ? getComputedStyle(d.body).backgroundColor : ''; })()`,
   );
   await press('Escape');
-  await paletteRun('theme catppuccin mocha');
+  await paletteRun('color mode dark');
+  await paletteRun('theme catppuccin');
   const mochaBody = await bg();
-  // A VS Code theme dropped in the themes folder is in Cmd-K without a restart, and picking it applies it.
+  // A VS Code theme dropped in the themes folder is in Cmd-K without a restart, and picking it applies its sole mode even when Color Mode is Dark.
   writeFileSync(
     ctx.userFile('themes/smoke-paper.json'),
     '{ "name": "Smoke Paper", // a comment, as VS Code allows\n "colors": { "editor.background": "#f4ecd8", "editor.foreground": "#3b2f1e", }, }',
@@ -959,7 +1003,8 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   await sleep(600);
   await paletteRun('theme smoke paper');
   const ownBody = await bg();
-  await paletteRun('theme catppuccin mocha');
+  await paletteRun('color mode system');
+  await paletteRun('theme catppuccin');
   const themes =
     lightBody === 'rgb(251, 250, 255)' && lightFrame === 'rgb(251, 250, 255)' && mochaBody === 'rgb(30, 30, 46)' && ownBody === 'rgb(244, 236, 216)';
 

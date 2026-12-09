@@ -12,8 +12,8 @@ import { DENSITIES, FAMILIES, FAMILY_FONTS, TEXT_SIZES, WIDTHS } from '../core/a
 import type { Appearance } from '../core/appearance';
 import { AFTER_TRIAGE, CLOCK, fromKey, MARK_READ, MENU_COUNT, NOTIFY, REMOTE_IMAGES, UNDO_SEND } from '../core/prefs';
 import type { Prefs } from '../core/prefs';
-import type { ActiveTheme, ThemeChoice, ThemeSummary } from '../core/vscode-theme';
-import { DEFAULT_DARK, DEFAULT_LIGHT } from '../core/vscode-theme';
+import { COLOR_MODES } from '../core/vscode-theme';
+import type { ActiveTheme, ColorMode, ThemeChoice, ThemeSummary, ThemeVariant } from '../core/vscode-theme';
 import { useAddGmail } from './AccountBar';
 import { setAppearance, useAppearance } from './appearance';
 import { setPrefs, usePrefs } from './prefs';
@@ -282,44 +282,24 @@ function Choice<T extends string>({
   );
 }
 
+const MODE_NAMES: Record<ColorMode, string> = { system: 'System', light: 'Light', dark: 'Dark' };
+
 /**
- * One grid of theme tiles, each a small picture of the app in that theme. Fixed: the pick is the theme. Following the
- * system: a light pick is the light half of the pair, a dark pick the dark half. Arrow keys pick as they move, so the
- * app itself is the preview too.
+ * Color mode (System, Light, or Dark) over one grid of grouped Theme tiles, each a small picture of the app in that
+ * Theme (split diagonally when it has both a light and a dark look). Arrow keys pick as they move, so the app itself
+ * is the preview too.
  */
 function ThemeSettings({ theme, themes, onChoose }: { theme: ActiveTheme; themes: Array<ThemeSummary>; onChoose: (choice: ThemeChoice) => void }) {
-  const { choice } = theme;
   // A pick shows at once (an agent's change must take right away); the theme comes back from main a moment later.
-  const [following, setFollowing] = useState(choice.mode === 'system');
-  const [picked, setPicked] = useState(theme.theme.id);
+  const [mode, setMode] = useState<ColorMode>(theme.choice.mode);
+  const [picked, setPicked] = useState(theme.themeId);
   const [seen, setSeen] = useState(theme);
   const [grid] = useState(() => createListboxController<string>());
   if (seen !== theme) {
     setSeen(theme);
-    setFollowing(choice.mode === 'system');
-    setPicked(theme.theme.id);
+    setMode(theme.choice.mode);
+    setPicked(theme.themeId);
   }
-  const pick = (id: string) => {
-    const t = themes.find((x) => x.id === id);
-    if (!t) {
-      return;
-    }
-    if (choice.mode === 'system') {
-      onChoose(t.type === 'light' ? { ...choice, light: id } : { ...choice, dark: id });
-    } else {
-      onChoose({ mode: 'fixed', id });
-    }
-  };
-  const follow = (on: boolean) => {
-    flushSync(() => setFollowing(on));
-    if (!on) {
-      onChoose({ mode: 'fixed', id: theme.theme.id });
-    } else if (theme.theme.type === 'light') {
-      onChoose({ mode: 'system', light: theme.theme.id, dark: DEFAULT_DARK });
-    } else {
-      onChoose({ mode: 'system', light: DEFAULT_LIGHT, dark: theme.theme.id });
-    }
-  };
   // The listbox moves left and right; up and down go a row, as many tiles as the grid fits across.
   const rowKey = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') {
@@ -337,24 +317,22 @@ function ThemeSettings({ theme, themes, onChoose }: { theme: ActiveTheme; themes
     }
   };
   const heading = useId();
-  const paired = (id: string) => choice.mode === 'system' && (id === choice.light || id === choice.dark);
-  const note = useId();
   return (
     <section className="settings-section" aria-labelledby={heading}>
       <h3 className="settings-heading" id={heading}>
         Theme
       </h3>
-      <label className="settings-switch">
-        <span>
-          Match the system’s light and dark
-          <span className="settings-note" id={note}>
-            Pick a light and a dark theme, and Normie switches with your system.
-          </span>
-        </span>
-        <Switch checked={following} onCheckedChange={follow} aria-label="Match the system’s light and dark" aria-describedby={note}>
-          <SwitchThumb />
-        </Switch>
-      </label>
+      <Choice
+        label="Color mode"
+        note="Light, dark, or match your system."
+        value={mode}
+        options={COLOR_MODES}
+        names={MODE_NAMES}
+        onChange={(nextMode) => {
+          setMode(nextMode);
+          onChoose({ theme: picked, mode: nextMode });
+        }}
+      />
       <Listbox
         aria-label="Theme"
         className="theme-grid"
@@ -364,19 +342,19 @@ function ThemeSettings({ theme, themes, onChoose }: { theme: ActiveTheme; themes
         value={picked}
         onKeyDown={rowKey}
         onValueChange={(id) => {
-          if (id !== null) {
+          if (id !== null && themes.some((t) => t.id === id)) {
             flushSync(() => setPicked(id));
-            pick(id);
+            onChoose({ theme: id, mode });
           }
         }}
       >
         {themes.map((t) => (
-          <ListboxItem key={t.id} value={t.id} label={t.name} className="theme-item" data-theme-id={t.id} data-paired={paired(t.id) || undefined}>
+          <ListboxItem key={t.id} value={t.id} label={t.name} className="theme-item" data-theme-id={t.id}>
             <ThemePreview theme={t} />
             <span className="theme-caption">
               <span className="theme-name">{t.name}</span>
               <span className="theme-meta">
-                {t.type === 'light' ? 'Light' : 'Dark'}
+                {t.light && t.dark ? 'Light & Dark' : t.light ? 'Light only' : 'Dark only'}
                 {t.source === 'user' && ' · yours'}
               </span>
             </span>
@@ -388,11 +366,32 @@ function ThemeSettings({ theme, themes, onChoose }: { theme: ActiveTheme; themes
   );
 }
 
-/** The app in miniature, painted in a theme's own colors: a header with tabs, then three rows, the first selected. */
+/** A Theme tile: split diagonally between light (top-left) and dark (bottom-right) when it has both, or one full face. */
 function ThemePreview({ theme }: { theme: ThemeSummary }) {
-  const vars = useMemo(() => themeTokens(theme.colors, theme.type), [theme.colors, theme.type]);
+  if (theme.light && theme.dark) {
+    return (
+      <span className="theme-preview theme-preview-split" aria-hidden="true">
+        <ThemeMini variant={theme.light} className="tp-light" />
+        <ThemeMini variant={theme.dark} className="tp-dark" />
+      </span>
+    );
+  }
+  const sole = theme.light ?? theme.dark;
+  if (!sole) {
+    return null;
+  }
   return (
-    <span className="theme-preview" style={vars} aria-hidden="true">
+    <span className="theme-preview" aria-hidden="true">
+      <ThemeMini variant={sole} />
+    </span>
+  );
+}
+
+/** The app in miniature, painted in a variant's own colors: a header with tabs, then three rows, the first selected. */
+function ThemeMini({ variant, className }: { variant: ThemeVariant; className?: string }) {
+  const vars = useMemo(() => themeTokens(variant.colors, variant.type), [variant.colors, variant.type]);
+  return (
+    <span className={className ? `tp-face ${className}` : 'tp-face'} style={vars}>
       <span className="tp-head">
         <span className="tp-tab tp-on" />
         <span className="tp-tab" />
