@@ -216,6 +216,28 @@ pub struct ChangeResult {
     pub moved_uids: Option<Vec<u32>>,
 }
 
+/// A queued local triage edit waiting to be replayed to the mail server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    pub id: i64,
+    pub account_id: AccountId,
+    pub thread_key: String,
+    pub mailbox: String,
+    pub uids: Vec<u32>,
+    pub edit: MessageEdit,
+    pub attempts: i64,
+}
+
+/// Available `Label`s for an [`Account`]: multi-label tags on Gmail, or folder destinations on folder-only servers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSet {
+    /// `true` on folder-only servers where applying a `Label` moves the `Thread` (at most one `Label`).
+    pub moves: bool,
+    pub names: Vec<String>,
+}
+
 /// Triage action taken by the user on a [`ThreadRow`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]

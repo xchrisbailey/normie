@@ -1,8 +1,10 @@
 //! SQLite WAL single-writer actor and read-only worker connection with idle memory shrink.
 
 use crate::domain::{
-    AccountKind, Address, AttachmentInfo, FlagChange, INBOX_LABEL, Mailbox, MailboxRole,
-    RemoteHeader, RowTags, SyncState, ThreadMessage, ThreadRow, thread_row_key,
+    AccountId, AccountKind, Address, AttachmentInfo, ChangeResult, FlagChange, INBOX_LABEL,
+    LabelSet, Mailbox, MailboxRole, MessageEdit, PendingChange, RemoteHeader, RowTags,
+    SNOOZED_LABEL, SyncState, ThreadAction, ThreadMessage, ThreadRow, parse_thread_key,
+    thread_row_key,
 };
 use crate::mime::{
     AttachmentContent, ParsedBody, extract_attachment_content, parse_message_body,
@@ -10,7 +12,7 @@ use crate::mime::{
 };
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,6 +91,27 @@ pub struct ApplyChangesResult {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PutBodiesResult {
     pub thread_keys: Vec<String>,
+    pub inbox_changed: bool,
+}
+
+/// Result returned by [`Store::record_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordActionResult {
+    pub changes: Vec<PendingChange>,
+    pub inbox_changed: bool,
+}
+
+/// Result returned by [`Store::undo`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UndoResult {
+    pub accounts: Vec<AccountId>,
+    pub inbox_changed: bool,
+}
+
+/// Result returned by [`Store::rollback_change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackResult {
+    pub subject: String,
     pub inbox_changed: bool,
 }
 
@@ -692,6 +715,86 @@ impl Store {
         let bodies = bodies.to_vec();
         self.with_writer(move |conn| put_bodies_tx(conn, &account_id, &mailbox, &bodies))
     }
+
+    /// Returns a single [`ThreadRow`] by `(account_id, thread_key)`, even if no longer in the Inbox.
+    pub fn thread_row(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+    ) -> Result<Option<ThreadRow>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        self.with_reader(move |conn| query_thread_row(conn, &account_id, &thread_key))
+    }
+
+    /// Lists available `Label`s for `account_id`.
+    pub fn labels(&self, account_id: &str) -> Result<LabelSet, StoreError> {
+        let account_id = account_id.to_string();
+        self.with_reader(move |conn| query_labels(conn, &account_id))
+    }
+
+    /// Records a [`ThreadAction`] locally and queues `pending_changes` for server replay.
+    pub fn record_action(
+        &self,
+        key: &str,
+        action: &ThreadAction,
+        now_ms: i64,
+        hold_ms: i64,
+    ) -> Result<RecordActionResult, StoreError> {
+        let key = key.to_string();
+        let action = action.clone();
+        self.with_writer(move |conn| record_action_tx(conn, &key, &action, now_ms, hold_ms))
+    }
+
+    /// Lists pending server edits due for replay (`send_after <= now_ms`), preserving per-thread order.
+    pub fn pending_changes(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<PendingChange>, StoreError> {
+        let account_id = account_id.to_string();
+        self.with_writer(move |conn| pending_changes_tx(conn, &account_id, now_ms))
+    }
+
+    /// Returns the earliest `send_after` timestamp among held `pending_changes`, if any.
+    pub fn next_send_at(&self, account_id: &str) -> Result<Option<i64>, StoreError> {
+        let account_id = account_id.to_string();
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT min(send_after) FROM pending_changes
+                 WHERE account_id = ?1 AND state = 'pending' AND send_after > 0",
+                params![account_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+        })
+    }
+
+    /// Marks `pending_changes` row `id` as applied on the server (or queues inverse if cancelled in-flight).
+    pub fn change_applied(
+        &self,
+        id: i64,
+        result: Option<&ChangeResult>,
+    ) -> Result<Option<AccountId>, StoreError> {
+        let result = result.cloned();
+        self.with_writer(move |conn| change_applied_tx(conn, id, result.as_ref()))
+    }
+
+    /// Records a server failure on `pending_changes` row `id`, incrementing `attempts` only if rejected.
+    pub fn change_failed(&self, id: i64, error: &str, rejected: bool) -> Result<i64, StoreError> {
+        let error = error.to_string();
+        self.with_writer(move |conn| change_failed_tx(conn, id, &error, rejected))
+    }
+
+    /// Rolls back a pending change locally and deletes it.
+    pub fn rollback_change(&self, id: i64) -> Result<Option<RollbackResult>, StoreError> {
+        self.with_writer(move |conn| rollback_change_tx(conn, id))
+    }
+
+    /// Undoes one or more triage changes locally and queues server inverses where already applied.
+    pub fn undo(&self, ids: &[i64]) -> Result<UndoResult, StoreError> {
+        let ids = ids.to_vec();
+        self.with_writer(move |conn| undo_tx(conn, &ids))
+    }
 }
 
 fn open_writer_connection(path: &Path) -> Result<Connection, StoreError> {
@@ -913,9 +1016,11 @@ fn query_unified_inbox(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<
 }
 
 const NEWS_SLACK_MS: i64 = 10 * 60_000;
+const KEEP_APPLIED: i64 = 500;
 const DRAFT_FLAG: &str = "\\Draft";
 const SEEN_FLAG: &str = "\\Seen";
 const FLAGGED_FLAG: &str = "\\Flagged";
+const TRASH_LABEL: &str = "\\Trash";
 
 fn mailbox_role_to_str(role: MailboxRole) -> &'static str {
     match role {
@@ -993,13 +1098,44 @@ fn note_contacts(
     Ok(())
 }
 
+fn extract_message_ids(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+            out.push(format!("<{inner}>"));
+        }
+        rest = &after[end + 1..];
+    }
+    if out.is_empty() {
+        let bare = trimmed.trim_matches(|c| c == '<' || c == '>').trim();
+        if !bare.is_empty() {
+            out.push(format!("<{bare}>"));
+        }
+    }
+    out
+}
+
 fn merge_threads(
     conn: &Connection,
     account_id: &str,
     from_key: &str,
     into_key: &str,
     touched: &mut BTreeSet<String>,
+    merges: &mut HashMap<String, String>,
 ) -> rusqlite::Result<()> {
+    if from_key == into_key {
+        return Ok(());
+    }
     for table in ["messages", "thread_refs", "pending_changes"] {
         let sql =
             format!("UPDATE {table} SET thread_key = ?1 WHERE account_id = ?2 AND thread_key = ?3");
@@ -1015,8 +1151,27 @@ fn merge_threads(
             params![account_id, into_key],
         )?;
     }
+    if let Some((wake_at, change_ids_json)) = conn
+        .query_row(
+            "SELECT wake_at, change_ids_json FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+            params![account_id, from_key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "DELETE FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+            params![account_id, from_key],
+        )?;
+        conn.execute(
+            "INSERT INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![account_id, into_key, wake_at, change_ids_json],
+        )?;
+    }
     touched.insert(from_key.to_string());
     touched.insert(into_key.to_string());
+    merges.insert(from_key.to_string(), into_key.to_string());
     Ok(())
 }
 
@@ -1025,25 +1180,27 @@ fn local_thread(
     account_id: &str,
     header: &RemoteHeader,
     touched: &mut BTreeSet<String>,
+    merges: &mut HashMap<String, String>,
 ) -> rusqlite::Result<String> {
     let mut ids: Vec<String> = Vec::new();
     let mut seen_id = HashSet::new();
-    if let Some(refs) = &header.references {
-        for r in refs {
-            if seen_id.insert(r.clone()) {
-                ids.push(r.clone());
+    let mut push_raw = |raw: &str| {
+        for id in extract_message_ids(raw) {
+            if seen_id.insert(id.clone()) {
+                ids.push(id);
             }
         }
+    };
+    if let Some(refs) = &header.references {
+        for r in refs {
+            push_raw(r);
+        }
     }
-    if let Some(irt) = &header.in_reply_to
-        && seen_id.insert(irt.clone())
-    {
-        ids.push(irt.clone());
+    if let Some(irt) = &header.in_reply_to {
+        push_raw(irt);
     }
-    if let Some(mid) = &header.message_id
-        && seen_id.insert(mid.clone())
-    {
-        ids.push(mid.clone());
+    if let Some(mid) = &header.message_id {
+        push_raw(mid);
     }
     let Some(first) = ids.first().cloned() else {
         return Ok(header.remote_id.clone());
@@ -1068,7 +1225,7 @@ fn local_thread(
 
     let key = known.first().cloned().unwrap_or(first);
     for other in known.iter().skip(1) {
-        merge_threads(conn, account_id, other, &key, touched)?;
+        merge_threads(conn, account_id, other, &key, touched, merges)?;
     }
 
     let mut put = conn.prepare_cached(
@@ -1191,7 +1348,9 @@ fn refresh_thread(
         let rows = stmt.query_map(params![account_id, thread_key], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<String>>>()?
     } else {
-        Vec::new()
+        folder_thread_label(conn, account_id, thread_key)?
+            .into_iter()
+            .collect()
     };
     let labels_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
     let in_inbox_i = in_inbox.unwrap_or(0);
@@ -1265,6 +1424,7 @@ fn apply_changes_tx(
     let mut touched = BTreeSet::new();
     let mut arrived = BTreeSet::new();
     let mut news = BTreeSet::new();
+    let mut merges: HashMap<String, String> = HashMap::new();
     let mut inbox_changed = false;
 
     let tx = conn.transaction()?;
@@ -1307,7 +1467,7 @@ fn apply_changes_tx(
         }
         let thread_key = match &h.thread_id {
             Some(tid) => tid.clone(),
-            None => local_thread(&tx, account_id, h, &mut touched)?,
+            None => local_thread(&tx, account_id, h, &mut touched, &mut merges)?,
         };
         if old.is_none() {
             arrived.insert(thread_key.clone());
@@ -1438,6 +1598,23 @@ fn apply_changes_tx(
         )?;
     }
 
+    // Re-apply un-replayed pending changes over newly synced headers/flags so local triage isn't overwritten.
+    let mut written: HashSet<u32> = batch.headers.iter().map(|h| h.uid).collect();
+    written.extend(batch.flag_changes.iter().map(|f| f.uid));
+    if !written.is_empty() {
+        for (c, _) in list_pending_rows(&tx, account_id)? {
+            if c.mailbox != mailbox {
+                continue;
+            }
+            let uids: Vec<u32> = c.uids.into_iter().filter(|u| written.contains(u)).collect();
+            if !uids.is_empty() {
+                for k in edit_messages(&tx, account_id, mailbox, &uids, &c.edit)? {
+                    touched.insert(k);
+                }
+            }
+        }
+    }
+
     if let Some(state) = &batch.state {
         tx.execute(
             "UPDATE mailboxes
@@ -1460,8 +1637,20 @@ fn apply_changes_tx(
         }
     }
 
+    let resolve_merged = |mut k: String| -> String {
+        let mut hops = 0;
+        while let Some(next) = merges.get(&k) {
+            if next == &k || hops >= merges.len() {
+                break;
+            }
+            k = next.clone();
+            hops += 1;
+        }
+        k
+    };
+    let resolved_news: BTreeSet<String> = news.into_iter().map(&resolve_merged).collect();
     let mut arrived_threads = Vec::new();
-    for key in &news {
+    for key in &resolved_news {
         let in_inbox_now: i64 = tx
             .query_row(
                 "SELECT in_inbox FROM threads WHERE account_id = ?1 AND thread_key = ?2",
@@ -1632,4 +1821,1039 @@ fn query_thread_messages(
     })?;
 
     rows.collect()
+}
+
+fn query_thread_row(
+    conn: &Connection,
+    account_id: &str,
+    thread_key: &str,
+) -> rusqlite::Result<Option<ThreadRow>> {
+    let sql = format!(
+        "SELECT {ROW_COLS}, s.wake_at, (t.reminded_at IS NOT NULL) AS reminded
+         FROM threads t
+         LEFT JOIN snoozes s ON s.account_id = t.account_id AND s.thread_key = t.thread_key
+         WHERE t.account_id = ?1 AND t.thread_key = ?2"
+    );
+    conn.query_row(&sql, params![account_id, thread_key], |r| {
+        let wake_at: Option<i64> = r.get(15)?;
+        let reminded: bool = r.get::<_, i64>(16)? != 0;
+        let raw = RawRowData {
+            account_id: r.get(0)?,
+            thread_key: r.get(1)?,
+            subject: r.get(2)?,
+            from_label: r.get(3)?,
+            last_date: r.get(4)?,
+            snippet: r.get(5)?,
+            unread: r.get::<_, i64>(6)? != 0,
+            starred: r.get::<_, i64>(7)? != 0,
+            count: r.get(8)?,
+            is_list: r.get::<_, i64>(9)? != 0,
+            sender: r.get(10)?,
+            labels_json: r.get(11)?,
+            woke_at: r.get(12)?,
+            vip: r.get::<_, Option<i64>>(13)?.unwrap_or(0) != 0,
+            known: r.get::<_, Option<i64>>(14)?.unwrap_or(0) != 0,
+            wake_at,
+            reminded,
+        };
+        Ok(raw.into_thread_row())
+    })
+    .optional()
+}
+
+fn is_gmail_account(conn: &Connection, account_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM mailboxes WHERE account_id = ?1 AND role = 'all'",
+        params![account_id],
+        |_| Ok(true),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+}
+
+fn is_user_label_folder(path: &str, role: Option<&str>) -> bool {
+    role.is_none()
+        && !path.eq_ignore_ascii_case("INBOX")
+        && path != SNOOZED_LABEL
+        && !path.starts_with("[Gmail]/")
+        && !path.starts_with("[Google Mail]/")
+}
+
+fn query_labels(conn: &Connection, account_id: &str) -> rusqlite::Result<LabelSet> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT path, role FROM mailboxes WHERE account_id = ?1 ORDER BY path COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map(params![account_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let boxes: Vec<(String, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
+    if boxes.is_empty() {
+        return Ok(LabelSet {
+            moves: false,
+            names: Vec::new(),
+        });
+    }
+    let moves = !boxes.iter().any(|(_, role)| role.as_deref() == Some("all"));
+    let names = boxes
+        .into_iter()
+        .filter(|(path, role)| is_user_label_folder(path, role.as_deref()))
+        .map(|(path, _)| path)
+        .collect();
+    Ok(LabelSet { moves, names })
+}
+
+fn folder_thread_label(
+    conn: &Connection,
+    account_id: &str,
+    thread_key: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut role_stmt =
+        conn.prepare_cached("SELECT path, role FROM mailboxes WHERE account_id = ?1")?;
+    let roles: HashMap<String, Option<String>> = role_stmt
+        .query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut msg_stmt = conn.prepare_cached(
+        "SELECT labels_json, mailbox FROM messages
+         WHERE account_id = ?1 AND thread_key = ?2
+         ORDER BY date DESC, id DESC",
+    )?;
+    let rows = msg_stmt.query_map(params![account_id, thread_key], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (labels_json, mailbox) = row?;
+        let candidates: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+        let folder = candidates.into_iter().next().unwrap_or(mailbox);
+        let role = roles.get(&folder).and_then(|r| r.as_deref());
+        if is_user_label_folder(&folder, role) {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
+}
+
+struct Folders {
+    archive: String,
+    trash: String,
+    snoozed: String,
+}
+
+fn folders_of(conn: &Connection, account_id: &str) -> rusqlite::Result<Option<Folders>> {
+    let mut stmt = conn.prepare_cached("SELECT path, role FROM mailboxes WHERE account_id = ?1")?;
+    let boxes: Vec<(String, Option<String>)> = stmt
+        .query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if boxes.is_empty() || boxes.iter().any(|(_, role)| role.as_deref() == Some("all")) {
+        return Ok(None);
+    }
+    let archive = boxes
+        .iter()
+        .find(|(_, role)| role.as_deref() == Some("archive"))
+        .map(|(p, _)| p.clone())
+        .unwrap_or_else(|| "Archive".to_string());
+    let trash = boxes
+        .iter()
+        .find(|(_, role)| role.as_deref() == Some("trash"))
+        .map(|(p, _)| p.clone())
+        .unwrap_or_else(|| "Trash".to_string());
+    Ok(Some(Folders {
+        archive,
+        trash,
+        snoozed: SNOOZED_LABEL.to_string(),
+    }))
+}
+
+#[derive(Clone)]
+struct ActionMessage {
+    mailbox: String,
+    uid: u32,
+    labels: Vec<String>,
+    unread: bool,
+    starred: bool,
+    role: Option<String>,
+}
+
+struct PlannedEdit {
+    pick: Vec<ActionMessage>,
+    edit: MessageEdit,
+}
+
+fn plan_folder_action(
+    action: &ThreadAction,
+    msgs: &[ActionMessage],
+    folders: &Folders,
+) -> Option<Vec<PlannedEdit>> {
+    let in_inbox: Vec<ActionMessage> = msgs
+        .iter()
+        .filter(|m| m.role.as_deref() == Some("inbox"))
+        .cloned()
+        .collect();
+    match action {
+        ThreadAction::Done => Some(vec![PlannedEdit {
+            pick: in_inbox,
+            edit: MessageEdit {
+                move_to: Some(folders.archive.clone()),
+                ..Default::default()
+            },
+        }]),
+        ThreadAction::Mute { on } => Some(if *on {
+            vec![PlannedEdit {
+                pick: in_inbox,
+                edit: MessageEdit {
+                    move_to: Some(folders.archive.clone()),
+                    ..Default::default()
+                },
+            }]
+        } else {
+            Vec::new()
+        }),
+        ThreadAction::Snooze { .. } => Some(vec![PlannedEdit {
+            pick: in_inbox,
+            edit: MessageEdit {
+                move_to: Some(folders.snoozed.clone()),
+                ..Default::default()
+            },
+        }]),
+        ThreadAction::Delete => Some(vec![PlannedEdit {
+            pick: msgs
+                .iter()
+                .filter(|m| m.mailbox != folders.trash)
+                .cloned()
+                .collect(),
+            edit: MessageEdit {
+                move_to: Some(folders.trash.clone()),
+                ..Default::default()
+            },
+        }]),
+        ThreadAction::Label { label, on } => {
+            if !*on {
+                return Some(Vec::new());
+            }
+            Some(vec![PlannedEdit {
+                pick: msgs
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.role.as_deref(), None | Some("inbox") | Some("archive"))
+                            && m.mailbox != *label
+                    })
+                    .cloned()
+                    .collect(),
+                edit: MessageEdit {
+                    move_to: Some(label.clone()),
+                    ..Default::default()
+                },
+            }])
+        }
+        ThreadAction::Star { .. } | ThreadAction::Read { .. } | ThreadAction::Unsnooze => None,
+    }
+}
+
+fn plan_action(
+    action: &ThreadAction,
+    msgs: &[ActionMessage],
+    folders: Option<&Folders>,
+) -> Vec<PlannedEdit> {
+    if let Some(f) = folders
+        && let Some(plan) = plan_folder_action(action, msgs, f)
+    {
+        return plan;
+    }
+    let labelled: Vec<ActionMessage> = msgs
+        .iter()
+        .filter(|m| m.role.as_deref() != Some("inbox"))
+        .cloned()
+        .collect();
+    let in_inbox: Vec<ActionMessage> = labelled
+        .iter()
+        .filter(|m| m.labels.iter().any(|l| l == INBOX_LABEL))
+        .cloned()
+        .collect();
+    let latest = msgs.last().cloned();
+    match action {
+        ThreadAction::Done => vec![PlannedEdit {
+            pick: in_inbox,
+            edit: MessageEdit {
+                remove_labels: Some(vec![INBOX_LABEL.to_string()]),
+                ..Default::default()
+            },
+        }],
+        ThreadAction::Label { label, on } => {
+            let has = |m: &ActionMessage| m.labels.iter().any(|l| l == label);
+            if *on {
+                vec![PlannedEdit {
+                    pick: labelled.into_iter().filter(|m| !has(m)).collect(),
+                    edit: MessageEdit {
+                        add_labels: Some(vec![label.clone()]),
+                        ..Default::default()
+                    },
+                }]
+            } else {
+                vec![PlannedEdit {
+                    pick: labelled.into_iter().filter(has).collect(),
+                    edit: MessageEdit {
+                        remove_labels: Some(vec![label.clone()]),
+                        ..Default::default()
+                    },
+                }]
+            }
+        }
+        ThreadAction::Snooze { .. } => vec![PlannedEdit {
+            pick: in_inbox,
+            edit: MessageEdit {
+                remove_labels: Some(vec![INBOX_LABEL.to_string()]),
+                add_labels: Some(vec![SNOOZED_LABEL.to_string()]),
+                ..Default::default()
+            },
+        }],
+        ThreadAction::Unsnooze => Vec::new(),
+        ThreadAction::Mute { on } => {
+            if *on {
+                vec![PlannedEdit {
+                    pick: in_inbox,
+                    edit: MessageEdit {
+                        remove_labels: Some(vec![INBOX_LABEL.to_string()]),
+                        ..Default::default()
+                    },
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        ThreadAction::Delete => vec![
+            PlannedEdit {
+                pick: labelled,
+                edit: MessageEdit {
+                    add_labels: Some(vec![TRASH_LABEL.to_string()]),
+                    ..Default::default()
+                },
+            },
+            PlannedEdit {
+                pick: in_inbox,
+                edit: MessageEdit {
+                    remove_labels: Some(vec![INBOX_LABEL.to_string()]),
+                    ..Default::default()
+                },
+            },
+        ],
+        ThreadAction::Star { on } => {
+            if *on {
+                let pick = if msgs.iter().any(|m| m.starred) {
+                    Vec::new()
+                } else {
+                    latest.into_iter().collect()
+                };
+                vec![PlannedEdit {
+                    pick,
+                    edit: MessageEdit {
+                        add_flags: Some(vec![FLAGGED_FLAG.to_string()]),
+                        ..Default::default()
+                    },
+                }]
+            } else {
+                vec![PlannedEdit {
+                    pick: msgs.iter().filter(|m| m.starred).cloned().collect(),
+                    edit: MessageEdit {
+                        remove_flags: Some(vec![FLAGGED_FLAG.to_string()]),
+                        ..Default::default()
+                    },
+                }]
+            }
+        }
+        ThreadAction::Read { on } => {
+            if *on {
+                vec![PlannedEdit {
+                    pick: msgs.iter().filter(|m| m.unread).cloned().collect(),
+                    edit: MessageEdit {
+                        add_flags: Some(vec![SEEN_FLAG.to_string()]),
+                        ..Default::default()
+                    },
+                }]
+            } else {
+                let pick = if msgs.iter().any(|m| m.unread) {
+                    Vec::new()
+                } else {
+                    latest.into_iter().collect()
+                };
+                vec![PlannedEdit {
+                    pick,
+                    edit: MessageEdit {
+                        remove_flags: Some(vec![SEEN_FLAG.to_string()]),
+                        ..Default::default()
+                    },
+                }]
+            }
+        }
+    }
+}
+
+fn edited_vec(xs: Vec<String>, add: Option<&[String]>, remove: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let remove_set: HashSet<&str> = remove.unwrap_or(&[]).iter().map(String::as_str).collect();
+    for x in xs {
+        if !remove_set.contains(x.as_str()) && seen.insert(x.clone()) {
+            out.push(x);
+        }
+    }
+    for x in add.unwrap_or(&[]) {
+        if seen.insert(x.clone()) {
+            out.push(x.clone());
+        }
+    }
+    out
+}
+
+fn edit_messages(
+    conn: &Connection,
+    account_id: &str,
+    mailbox: &str,
+    uids: &[u32],
+    edit: &MessageEdit,
+) -> rusqlite::Result<Vec<String>> {
+    let mut keys = BTreeSet::new();
+    let mailbox_role = |path: &str| -> rusqlite::Result<Option<String>> {
+        conn.query_row(
+            "SELECT role FROM mailboxes WHERE account_id = ?1 AND path = ?2",
+            params![account_id, path],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+    };
+
+    if let Some(dest) = edit.move_to.as_deref() {
+        let in_inbox = i64::from(mailbox_role(dest)?.as_deref() == Some("inbox"));
+        let is_gmail = is_gmail_account(conn, account_id)?;
+        let dest_labels_json = if is_gmail {
+            None
+        } else {
+            Some(serde_json::to_string(&[dest]).unwrap_or_else(|_| "[]".to_string()))
+        };
+        let mut stmt = conn.prepare_cached(
+            "UPDATE messages
+             SET in_inbox = ?1, labels_json = COALESCE(?2, labels_json)
+             WHERE account_id = ?3 AND mailbox = ?4 AND uid = ?5
+             RETURNING thread_key",
+        )?;
+        for &uid in uids {
+            let mut rows = stmt.query(params![
+                in_inbox,
+                dest_labels_json,
+                account_id,
+                mailbox,
+                uid as i64
+            ])?;
+            while let Some(r) = rows.next()? {
+                keys.insert(r.get::<_, String>(0)?);
+            }
+        }
+        return Ok(keys.into_iter().collect());
+    }
+
+    let is_inbox_mailbox = mailbox_role(mailbox)?.as_deref() == Some("inbox");
+    let mut get = conn.prepare_cached(
+        "SELECT flags_json, labels_json, thread_key FROM messages
+         WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+    )?;
+    let mut set = conn.prepare_cached(
+        "UPDATE messages
+         SET flags_json = ?1, labels_json = ?2, unread = ?3, starred = ?4, in_inbox = ?5
+         WHERE account_id = ?6 AND mailbox = ?7 AND uid = ?8",
+    )?;
+    for &uid in uids {
+        let Some((flags_json, labels_json, thread_key)) = get
+            .query_row(params![account_id, mailbox, uid as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        let flags = edited_vec(
+            serde_json::from_str(&flags_json).unwrap_or_default(),
+            edit.add_flags.as_deref(),
+            edit.remove_flags.as_deref(),
+        );
+        let labels = edited_vec(
+            serde_json::from_str(&labels_json).unwrap_or_default(),
+            edit.add_labels.as_deref(),
+            edit.remove_labels.as_deref(),
+        );
+        let unread = i64::from(!flags.iter().any(|f| f == SEEN_FLAG));
+        let starred = i64::from(flags.iter().any(|f| f == FLAGGED_FLAG));
+        let in_inbox = i64::from(is_inbox_mailbox || labels.iter().any(|l| l == INBOX_LABEL));
+        set.execute(params![
+            serde_json::to_string(&flags).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()),
+            unread,
+            starred,
+            in_inbox,
+            account_id,
+            mailbox,
+            uid as i64,
+        ])?;
+        keys.insert(thread_key);
+    }
+    Ok(keys.into_iter().collect())
+}
+
+struct NewPendingChange<'a> {
+    account_id: &'a str,
+    thread_key: &'a str,
+    mailbox: &'a str,
+    uids: &'a [u32],
+    edit: &'a MessageEdit,
+    now_ms: i64,
+    send_after: i64,
+}
+
+fn queue_change(conn: &Connection, change: NewPendingChange<'_>) -> rusqlite::Result<i64> {
+    let uids_json = serde_json::to_string(change.uids).unwrap_or_else(|_| "[]".to_string());
+    let edit_json = serde_json::to_string(change.edit).unwrap_or_else(|_| "{}".to_string());
+    conn.execute(
+        "INSERT INTO pending_changes(account_id, thread_key, mailbox, uids_json, edit_json, created_at, send_after)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            change.account_id,
+            change.thread_key,
+            change.mailbox,
+            uids_json,
+            edit_json,
+            change.now_ms,
+            change.send_after,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn record_action_tx(
+    conn: &mut Connection,
+    key: &str,
+    action: &ThreadAction,
+    now_ms: i64,
+    hold_ms: i64,
+) -> rusqlite::Result<RecordActionResult> {
+    let Some((account_id, thread_key)) = parse_thread_key(key) else {
+        return Ok(RecordActionResult::default());
+    };
+    let msgs: Vec<ActionMessage> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.mailbox, m.uid, m.labels_json, m.unread, m.starred, mb.role
+             FROM messages m
+             LEFT JOIN mailboxes mb ON mb.account_id = m.account_id AND mb.path = m.mailbox
+             WHERE m.account_id = ?1 AND m.thread_key = ?2
+             ORDER BY m.date ASC, m.id ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id, thread_key], |r| {
+            let labels_json: String = r.get(2)?;
+            Ok(ActionMessage {
+                mailbox: r.get(0)?,
+                uid: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+                unread: r.get::<_, i64>(3)? != 0,
+                starred: r.get::<_, i64>(4)? != 0,
+                role: r.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let send_after = if matches!(action, ThreadAction::Delete) && hold_ms > 0 {
+        now_ms + hold_ms
+    } else {
+        0
+    };
+    let mut changes = Vec::new();
+    let mut inbox_changed = false;
+
+    let tx = conn.transaction()?;
+    if let ThreadAction::Mute { on } = action {
+        if *on {
+            tx.execute(
+                "INSERT INTO muted_threads(account_id, thread_key) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![account_id, thread_key],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM muted_threads WHERE account_id = ?1 AND thread_key = ?2",
+                params![account_id, thread_key],
+            )?;
+        }
+    }
+
+    let folders = folders_of(&tx, &account_id)?;
+    let mine = my_addresses(&tx)?;
+    for planned in plan_action(action, &msgs, folders.as_ref()) {
+        let mut by_mailbox: Vec<(String, Vec<u32>)> = Vec::new();
+        for m in planned.pick {
+            if let Some((_, uids)) = by_mailbox.iter_mut().find(|(mb, _)| *mb == m.mailbox) {
+                uids.push(m.uid);
+            } else {
+                by_mailbox.push((m.mailbox, vec![m.uid]));
+            }
+        }
+        for (mailbox, uids) in by_mailbox {
+            let id = queue_change(
+                &tx,
+                NewPendingChange {
+                    account_id: &account_id,
+                    thread_key: &thread_key,
+                    mailbox: &mailbox,
+                    uids: &uids,
+                    edit: &planned.edit,
+                    now_ms,
+                    send_after,
+                },
+            )?;
+            changes.push(PendingChange {
+                id,
+                account_id: account_id.clone(),
+                thread_key: thread_key.clone(),
+                mailbox: mailbox.clone(),
+                uids: uids.clone(),
+                edit: planned.edit.clone(),
+                attempts: 0,
+            });
+            for k in edit_messages(&tx, &account_id, &mailbox, &uids, &planned.edit)? {
+                if refresh_thread(&tx, &account_id, &k, &mine)? {
+                    inbox_changed = true;
+                }
+            }
+        }
+    }
+
+    if matches!(
+        action,
+        ThreadAction::Done
+            | ThreadAction::Delete
+            | ThreadAction::Snooze { .. }
+            | ThreadAction::Mute { .. }
+            | ThreadAction::Label { .. }
+    ) {
+        tx.execute(
+            "UPDATE threads SET reminded_at = NULL
+             WHERE account_id = ?1 AND thread_key = ?2 AND reminded_at IS NOT NULL",
+            params![account_id, thread_key],
+        )?;
+    }
+    if let ThreadAction::Snooze { until } = action
+        && !changes.is_empty()
+    {
+        let ids_json = serde_json::to_string(&changes.iter().map(|c| c.id).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".to_string());
+        tx.execute(
+            "INSERT OR REPLACE INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account_id, thread_key, until, ids_json],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(RecordActionResult {
+        changes,
+        inbox_changed,
+    })
+}
+
+fn list_pending_rows(
+    conn: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<Vec<(PendingChange, i64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, account_id, thread_key, mailbox, uids_json, edit_json, attempts, send_after
+         FROM pending_changes
+         WHERE account_id = ?1 AND state = 'pending'
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![account_id], |r| {
+        let uids_json: String = r.get(4)?;
+        let edit_json: String = r.get(5)?;
+        let change = PendingChange {
+            id: r.get(0)?,
+            account_id: r.get(1)?,
+            thread_key: r.get(2)?,
+            mailbox: r.get(3)?,
+            uids: serde_json::from_str(&uids_json).unwrap_or_default(),
+            edit: serde_json::from_str(&edit_json).unwrap_or_default(),
+            attempts: r.get(6)?,
+        };
+        let send_after: i64 = r.get(7)?;
+        Ok((change, send_after))
+    })?;
+    rows.collect()
+}
+
+fn pending_changes_tx(
+    conn: &mut Connection,
+    account_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Vec<PendingChange>> {
+    conn.execute(
+        "DELETE FROM pending_changes WHERE account_id = ?1 AND state = 'cancelled'",
+        params![account_id],
+    )?;
+    let mut held = HashSet::new();
+    let mut out = Vec::new();
+    for (c, send_after) in list_pending_rows(conn, account_id)? {
+        if send_after > now_ms || held.contains(&c.thread_key) {
+            held.insert(c.thread_key);
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+struct StoredChangeRow {
+    account_id: String,
+    thread_key: String,
+    mailbox: String,
+    uids: Vec<u32>,
+    edit: MessageEdit,
+    state: String,
+    result: Option<ChangeResult>,
+}
+
+fn load_change_row(conn: &Connection, id: i64) -> rusqlite::Result<Option<StoredChangeRow>> {
+    conn.query_row(
+        "SELECT account_id, thread_key, mailbox, uids_json, edit_json, state, result_json
+         FROM pending_changes WHERE id = ?1",
+        params![id],
+        |r| {
+            let uids_json: String = r.get(3)?;
+            let edit_json: String = r.get(4)?;
+            let result_json: Option<String> = r.get(6)?;
+            Ok(StoredChangeRow {
+                account_id: r.get(0)?,
+                thread_key: r.get(1)?,
+                mailbox: r.get(2)?,
+                uids: serde_json::from_str(&uids_json).unwrap_or_default(),
+                edit: serde_json::from_str(&edit_json).unwrap_or_default(),
+                state: r.get(5)?,
+                result: result_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
+            })
+        },
+    )
+    .optional()
+}
+
+fn inverse_of_edit(edit: &MessageEdit) -> MessageEdit {
+    MessageEdit {
+        add_flags: edit.remove_flags.clone(),
+        remove_flags: edit.add_flags.clone(),
+        add_labels: edit.remove_labels.clone(),
+        remove_labels: edit.add_labels.clone(),
+        move_to: None,
+    }
+}
+
+fn inverse_change(c: &StoredChangeRow) -> Option<(String, Vec<u32>, MessageEdit)> {
+    let Some(dest) = c.edit.move_to.as_deref() else {
+        return Some((c.mailbox.clone(), c.uids.clone(), inverse_of_edit(&c.edit)));
+    };
+    let moved: Vec<u32> = c
+        .result
+        .as_ref()
+        .and_then(|r| r.moved_uids.as_ref())
+        .map(|u| u.iter().copied().filter(|&x| x > 0).collect())
+        .unwrap_or_default();
+    if moved.is_empty() {
+        None
+    } else {
+        Some((
+            dest.to_string(),
+            moved,
+            MessageEdit {
+                move_to: Some(c.mailbox.clone()),
+                ..Default::default()
+            },
+        ))
+    }
+}
+
+fn relocate_moved_messages(
+    tx: &Connection,
+    c: &StoredChangeRow,
+    dest: &str,
+    moved_uids: &[u32],
+) -> rusqlite::Result<()> {
+    let is_gmail = is_gmail_account(tx, &c.account_id)?;
+    let dest_in_inbox = i64::from(
+        tx.query_row(
+            "SELECT role FROM mailboxes WHERE account_id = ?1 AND path = ?2",
+            params![c.account_id, dest],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .as_deref()
+            == Some("inbox"),
+    );
+    let dest_labels_json = if is_gmail {
+        None
+    } else {
+        Some(serde_json::to_string(&[dest]).unwrap_or_else(|_| "[]".to_string()))
+    };
+    for (&old_uid, &new_uid) in c.uids.iter().zip(moved_uids.iter()) {
+        if new_uid == 0 {
+            continue;
+        }
+        let dest_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
+                params![c.account_id, dest, new_uid as i64],
+                |r| r.get::<_, i64>(0),
+            )?
+            != 0;
+        if dest_exists {
+            tx.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+                params![c.account_id, c.mailbox, old_uid as i64],
+            )?;
+        } else {
+            let new_remote_id = if is_gmail {
+                None
+            } else {
+                Some(format!("{dest}:{new_uid}"))
+            };
+            tx.execute(
+                "UPDATE messages
+                 SET mailbox = ?1,
+                     uid = ?2,
+                     remote_id = COALESCE(?3, remote_id),
+                     labels_json = COALESCE(?4, labels_json),
+                     in_inbox = ?5
+                 WHERE account_id = ?6 AND mailbox = ?7 AND uid = ?8",
+                params![
+                    dest,
+                    new_uid as i64,
+                    new_remote_id,
+                    dest_labels_json,
+                    dest_in_inbox,
+                    c.account_id,
+                    c.mailbox,
+                    old_uid as i64,
+                ],
+            )?;
+        }
+    }
+    let mine = my_addresses(tx)?;
+    let _ = refresh_thread(tx, &c.account_id, &c.thread_key, &mine)?;
+    Ok(())
+}
+
+fn change_applied_tx(
+    conn: &mut Connection,
+    id: i64,
+    result: Option<&ChangeResult>,
+) -> rusqlite::Result<Option<AccountId>> {
+    let Some(mut c) = load_change_row(conn, id)? else {
+        return Ok(None);
+    };
+    let result_json = result.and_then(|r| serde_json::to_string(r).ok());
+    if c.state == "cancelled" {
+        c.result = result.cloned();
+        let inv = inverse_change(&c);
+        let tx = conn.transaction()?;
+        if let Some((mailbox, uids, edit)) = &inv {
+            queue_change(
+                &tx,
+                NewPendingChange {
+                    account_id: &c.account_id,
+                    thread_key: &c.thread_key,
+                    mailbox,
+                    uids,
+                    edit,
+                    now_ms: 0,
+                    send_after: 0,
+                },
+            )?;
+        }
+        tx.execute("DELETE FROM pending_changes WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        return Ok(inv.map(|_| c.account_id));
+    }
+
+    let tx = conn.transaction()?;
+    if let (Some(dest), Some(res)) = (c.edit.move_to.as_deref(), result)
+        && let Some(moved_uids) = res.moved_uids.as_deref()
+    {
+        relocate_moved_messages(&tx, &c, dest, moved_uids)?;
+    }
+    tx.execute(
+        "UPDATE pending_changes SET state = 'applied', last_error = NULL, result_json = ?1 WHERE id = ?2",
+        params![result_json, id],
+    )?;
+    tx.execute(
+        "DELETE FROM pending_changes
+         WHERE state IN ('applied', 'undone')
+           AND id <= COALESCE((SELECT max(id) FROM pending_changes), 0) - ?1",
+        params![KEEP_APPLIED],
+    )?;
+    tx.commit()?;
+    Ok(None)
+}
+
+fn change_failed_tx(
+    conn: &mut Connection,
+    id: i64,
+    error: &str,
+    rejected: bool,
+) -> rusqlite::Result<i64> {
+    if load_change_row(conn, id)?.is_some_and(|c| c.state == "cancelled") {
+        conn.execute("DELETE FROM pending_changes WHERE id = ?1", params![id])?;
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE pending_changes SET attempts = attempts + ?1, last_error = ?2 WHERE id = ?3",
+        params![i64::from(rejected), error, id],
+    )?;
+    conn.query_row(
+        "SELECT attempts FROM pending_changes WHERE id = ?1",
+        params![id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(0))
+}
+
+fn revert_locally(conn: &Connection, c: &StoredChangeRow) -> rusqlite::Result<bool> {
+    let mut keys = BTreeSet::new();
+    if c.edit.move_to.is_none() {
+        for k in edit_messages(
+            conn,
+            &c.account_id,
+            &c.mailbox,
+            &c.uids,
+            &inverse_of_edit(&c.edit),
+        )? {
+            keys.insert(k);
+        }
+    } else {
+        let back = MessageEdit {
+            move_to: Some(c.mailbox.clone()),
+            ..Default::default()
+        };
+        for k in edit_messages(conn, &c.account_id, &c.mailbox, &c.uids, &back)? {
+            keys.insert(k);
+        }
+        if let Some(dest) = c.edit.move_to.as_deref()
+            && let Some(moved) = c.result.as_ref().and_then(|r| r.moved_uids.as_ref())
+        {
+            let positive: Vec<u32> = moved.iter().copied().filter(|&u| u > 0).collect();
+            if !positive.is_empty() {
+                for k in edit_messages(conn, &c.account_id, dest, &positive, &back)? {
+                    keys.insert(k);
+                }
+            }
+        }
+    }
+    let mine = my_addresses(conn)?;
+    let mut inbox_changed = false;
+    for k in keys {
+        if refresh_thread(conn, &c.account_id, &k, &mine)? {
+            inbox_changed = true;
+        }
+    }
+    Ok(inbox_changed)
+}
+
+fn rollback_change_tx(conn: &mut Connection, id: i64) -> rusqlite::Result<Option<RollbackResult>> {
+    let Some(c) = load_change_row(conn, id)? else {
+        return Ok(None);
+    };
+    if c.state != "pending" {
+        return Ok(None);
+    }
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM pending_changes WHERE id = ?1", params![id])?;
+    let inbox_changed = revert_locally(&tx, &c)?;
+    let subject: String = tx
+        .query_row(
+            "SELECT subject FROM threads WHERE account_id = ?1 AND thread_key = ?2",
+            params![c.account_id, c.thread_key],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    tx.commit()?;
+    Ok(Some(RollbackResult {
+        subject,
+        inbox_changed,
+    }))
+}
+
+fn undo_tx(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<UndoResult> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    for &id in &sorted {
+        if let Some(c) = load_change_row(conn, id)?
+            && c.state == "applied"
+            && (c
+                .edit
+                .add_labels
+                .as_ref()
+                .is_some_and(|ls| ls.iter().any(|l| l == TRASH_LABEL))
+                || inverse_change(&c).is_none())
+        {
+            return Ok(UndoResult::default());
+        }
+    }
+
+    let mut accounts = BTreeSet::new();
+    let mut inbox_changed = false;
+    let tx = conn.transaction()?;
+    for id in sorted {
+        let Some(c) = load_change_row(&tx, id)? else {
+            continue;
+        };
+        if c.state == "cancelled" || c.state == "undone" {
+            continue;
+        }
+        if c.state == "pending" {
+            tx.execute(
+                "UPDATE pending_changes SET state = 'cancelled' WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE pending_changes SET state = 'undone' WHERE id = ?1",
+                params![id],
+            )?;
+            if let Some((mailbox, uids, edit)) = inverse_change(&c) {
+                queue_change(
+                    &tx,
+                    NewPendingChange {
+                        account_id: &c.account_id,
+                        thread_key: &c.thread_key,
+                        mailbox: &mailbox,
+                        uids: &uids,
+                        edit: &edit,
+                        now_ms: 0,
+                        send_after: 0,
+                    },
+                )?;
+                accounts.insert(c.account_id.clone());
+            }
+        }
+        if revert_locally(&tx, &c)? {
+            inbox_changed = true;
+        }
+    }
+    tx.commit()?;
+    Ok(UndoResult {
+        accounts: accounts.into_iter().collect(),
+        inbox_changed,
+    })
 }

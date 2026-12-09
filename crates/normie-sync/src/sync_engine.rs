@@ -3,7 +3,8 @@
 use crate::mime::extract_text;
 use crate::provider::{AsyncMailProvider, ChangesOptions, SyncError};
 use normie_core::domain::{
-    AccountId, AccountKind, Caps, MailEvent, Mailbox, MailboxRole, RemoteHeader, SNOOZED_LABEL,
+    AccountId, AccountKind, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole, RemoteHeader,
+    SNOOZED_LABEL,
 };
 use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
 use std::collections::HashSet;
@@ -160,7 +161,10 @@ impl SyncEngine {
         (self.observer.on_inbox_changed)(&self.cfg.account_id);
     }
 
-    async fn synced_mailboxes(&self) -> Vec<String> {
+    /// Returns the mailboxes kept in sync for this `Account`.
+    ///
+    /// Gmail syncs `All Mail`; folder-only servers sync `Inbox`, `Sent`, `Archive`, `Trash`, and `Snoozed`.
+    pub async fn synced_mailboxes(&self) -> Vec<String> {
         let meta = self.state.lock().await;
         let Some(ref primary) = meta.primary else {
             return Vec::new();
@@ -264,11 +268,130 @@ impl SyncEngine {
         }
     }
 
+    async fn ensure_mailbox(&self, path: &str) -> Result<(), SyncError> {
+        let exists = {
+            let meta = self.state.lock().await;
+            meta.mailboxes.iter().any(|m| m.path == path)
+        };
+        if exists {
+            return Ok(());
+        }
+        let (mut boxes, caps) = {
+            let mut prov = self.provider.lock().await;
+            prov.create_mailbox(path).await?;
+            let boxes = prov.list_mailboxes().await?;
+            let caps = prov.caps();
+            (boxes, caps)
+        };
+        if !caps.labels {
+            if path.eq_ignore_ascii_case("Archive")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Archive))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Archive);
+            } else if path.eq_ignore_ascii_case("Trash")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Trash))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Trash);
+            }
+        }
+        self.store
+            .set_mailboxes(&self.cfg.account_id, &boxes)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        let mut meta = self.state.lock().await;
+        meta.mailboxes = boxes;
+        Ok(())
+    }
+
+    /// Replays queued local triage edits (`pending_changes`) to the mail server in order.
+    pub async fn replay(&self) -> Result<(), SyncError> {
+        loop {
+            let pending = self
+                .store
+                .pending_changes(&self.cfg.account_id, current_epoch_ms())
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+
+            let mut replay_again = false;
+            for c in pending {
+                if let Some(dest) = c.edit.move_to.as_deref() {
+                    if let Err(err) = self.ensure_mailbox(dest).await {
+                        let rejected = matches!(err, SyncError::Rejected(_));
+                        let _ = self.store.change_failed(c.id, &err.to_string(), rejected);
+                        if !rejected {
+                            return Err(err);
+                        }
+                        continue;
+                    }
+                    let moved_res = {
+                        let mut prov = self.provider.lock().await;
+                        prov.move_messages(&c.mailbox, &c.uids, dest).await
+                    };
+                    match moved_res {
+                        Ok(moved_uids) => {
+                            let res = ChangeResult {
+                                moved_uids: Some(moved_uids),
+                            };
+                            let inverse_queued = self
+                                .store
+                                .change_applied(c.id, Some(&res))
+                                .map_err(|e| SyncError::Other(e.to_string()))?;
+                            if inverse_queued.is_some() {
+                                replay_again = true;
+                            }
+                        }
+                        Err(err) => {
+                            let rejected = matches!(err, SyncError::Rejected(_));
+                            let _ = self.store.change_failed(c.id, &err.to_string(), rejected);
+                            if !rejected {
+                                return Err(err);
+                            }
+                        }
+                    }
+                } else {
+                    let edit_res = {
+                        let mut prov = self.provider.lock().await;
+                        prov.edit(&c.mailbox, &c.uids, &c.edit).await
+                    };
+                    match edit_res {
+                        Ok(()) => {
+                            let inverse_queued = self
+                                .store
+                                .change_applied(c.id, None)
+                                .map_err(|e| SyncError::Other(e.to_string()))?;
+                            if inverse_queued.is_some() {
+                                replay_again = true;
+                            }
+                        }
+                        Err(err) => {
+                            let rejected = matches!(err, SyncError::Rejected(_));
+                            let _ = self.store.change_failed(c.id, &err.to_string(), rejected);
+                            if !rejected {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !replay_again {
+                return Ok(());
+            }
+        }
+    }
+
     /// Runs one full sync pass (headers + `CONDSTORE` deltas + UID-diff deletions, then bodies).
     /// Returns the number of newly arrived Inbox messages.
     pub async fn sync_once(&self) -> Result<usize, SyncError> {
         self.emit_status(AccountSyncStatus::Syncing);
-        let res = self.sync_all_mailboxes().await;
+        let res = async {
+            self.replay().await?;
+            self.sync_all_mailboxes().await
+        }
+        .await;
         match res {
             Ok(new_mail) => {
                 self.emit_status(AccountSyncStatus::Idle);

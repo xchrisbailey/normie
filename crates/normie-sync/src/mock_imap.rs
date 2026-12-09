@@ -178,6 +178,40 @@ impl MockImapState {
             next_gmail_id: 2_000_000_000,
         }
     }
+
+    /// Generic folder-only IMAP server without `SPECIAL-USE` or `X-GM-EXT-1`, supporting `MOVE` + `UIDPLUS`.
+    pub fn generic_imap() -> Self {
+        let mut mailboxes = BTreeMap::new();
+        for (path, uv) in [
+            ("INBOX", 300),
+            ("Sent", 301),
+            ("Archive", 302),
+            ("Trash", 303),
+            ("Work", 304),
+        ] {
+            mailboxes.insert(
+                path.to_string(),
+                MockMailbox::new(path, vec!["\\HasNoChildren".to_string()], uv),
+            );
+        }
+        Self {
+            capabilities: vec![
+                "IMAP4rev1".to_string(),
+                "IDLE".to_string(),
+                "UIDPLUS".to_string(),
+                "MOVE".to_string(),
+                "CONDSTORE".to_string(),
+                "AUTH=PLAIN".to_string(),
+            ],
+            mailboxes,
+            expected_user: None,
+            expected_password: None,
+            rejected_error: None,
+            fail_next_select: None,
+            recorded_commands: Vec::new(),
+            next_gmail_id: 3_000_000_000,
+        }
+    }
 }
 
 /// An in-process TCP mock IMAP server for deterministic protocol and sync testing.
@@ -205,6 +239,11 @@ impl MockImapServer {
     /// Starts an iCloud/generic-configured mock IMAP server bound to `127.0.0.1:0`.
     pub async fn start_icloud() -> std::io::Result<Self> {
         Self::start_with_state(MockImapState::icloud()).await
+    }
+
+    /// Starts a generic folder-only mock IMAP server (no `SPECIAL-USE`, with `MOVE`) bound to `127.0.0.1:0`.
+    pub async fn start_generic_imap() -> std::io::Result<Self> {
+        Self::start_with_state(MockImapState::generic_imap()).await
     }
 
     /// Starts a mock IMAP server with custom initial state.
@@ -262,6 +301,25 @@ impl MockImapServer {
     /// Forces the next `SELECT`/`EXAMINE` command to fail with `NO`.
     pub async fn fail_next_select(&self, reason: Option<String>) {
         self.state.lock().await.fail_next_select = reason;
+    }
+
+    /// Creates or updates a mailbox with explicit IMAP attributes.
+    pub async fn add_mailbox(&self, path: &str, attributes: Vec<String>) {
+        let mut st = self.state.lock().await;
+        let uv = (st.mailboxes.len() as u32 + 1) * 100;
+        st.mailboxes
+            .insert(path.to_string(), MockMailbox::new(path, attributes, uv));
+    }
+
+    /// Returns a snapshot of all messages currently stored in `mailbox`, ordered by UID.
+    pub async fn mailbox_messages(&self, mailbox: &str) -> Vec<MockMessage> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .map(|mb| mb.messages.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Adds a message into `mailbox` (assigning UID if 0) and notifies active `IDLE` watchers.
@@ -705,8 +763,14 @@ async fn handle_connection(
                                     }
                                     IdlePush::Flags { mailbox, seq, uid, flags, labels, modseq } if mailbox == sel => {
                                         let fl = flags.join(" ");
-                                        let lb = labels.iter().map(|l| format_label(l)).collect::<Vec<_>>().join(" ");
-                                        writer.write_all(format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) X-GM-LABELS ({lb}) MODSEQ ({modseq}))\r\n").as_bytes()).await?;
+                                        let has_gm = state.lock().await.capabilities.iter().any(|c| c == "X-GM-EXT-1");
+                                        let line = if has_gm {
+                                            let lb = labels.iter().map(|l| format_label(l)).collect::<Vec<_>>().join(" ");
+                                            format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) X-GM-LABELS ({lb}) MODSEQ ({modseq}))\r\n")
+                                        } else {
+                                            format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) MODSEQ ({modseq}))\r\n")
+                                        };
+                                        writer.write_all(line.as_bytes()).await?;
                                         writer.flush().await?;
                                     }
                                     IdlePush::Expunge { mailbox, seq, .. } if mailbox == sel => {
