@@ -1,11 +1,14 @@
 //! Settings panel shell, Appearance controls, and diagonal split `Theme` preview tiles.
 
 use crate::app::{NormieApp, TriRule};
+use crate::ui::add_account::{self, AddAccountMode};
 use crate::ui::theme::ThemePalette;
 use crate::updater::{UpdateState, update_note};
 use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
+use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
+use normie_sync::accounts::{PasswordAccountSettings, PasswordProvider};
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el,
     row, text, text_input,
@@ -142,11 +145,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
             label_style,
             note_style,
         ),
-        SettingsTab::Accounts => placeholder_tab(
-            "Accounts",
-            "Account sign-in and Identity management land in M2.",
+        SettingsTab::Accounts => accounts_tab(
+            state,
             palette,
             heading_style,
+            body_style,
+            label_style,
             note_style,
         ),
         SettingsTab::Splits => splits_tab(
@@ -195,14 +199,223 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
             ),
         );
 
-    col()
+    let mut panel = col()
         .key("settings-panel")
         .w_full()
         .h_full()
         .fill(palette.ground)
         .child(header)
         .child(tabs)
-        .child(body)
+        .child(body);
+    if state.add_account.open {
+        panel = panel.child(add_account::view(state, palette));
+    }
+    panel
+}
+
+fn account_kind_label(state: &NormieApp, acct: &Account) -> &'static str {
+    match acct.kind {
+        AccountKind::Gmail => "Gmail",
+        AccountKind::Fake => "Fake",
+        AccountKind::Imap => {
+            let is_icloud = state
+                .account_records
+                .iter()
+                .find(|r| r.id == acct.id)
+                .and_then(|r| r.settings.as_ref())
+                .and_then(|v| serde_json::from_value::<PasswordAccountSettings>(v.clone()).ok())
+                .is_some_and(|s| s.provider == PasswordProvider::Icloud);
+            if is_icloud { "iCloud" } else { "IMAP" }
+        }
+    }
+}
+
+fn accounts_tab(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let mut root = col()
+        .key("settings-accounts-tab")
+        .w_full()
+        .gap(20.0)
+        .child(text("Accounts").font(heading_style).color(palette.fg));
+
+    if state.accounts.is_empty() {
+        root = root.child(
+            text("No Accounts yet.")
+                .key("settings-accounts-empty")
+                .font(note_style)
+                .color(palette.fg3),
+        );
+    } else {
+        let mut list = col()
+            .key("settings-accounts-list")
+            .role("list")
+            .label("Accounts")
+            .w_full()
+            .gap(8.0);
+        for acct in &state.accounts {
+            let acct_id = acct.id.clone();
+            let kind_label = account_kind_label(state, acct);
+            let confirming = state.removing_account_id.as_deref() == Some(acct.id.as_str());
+
+            let mut info = col().gap(2.0).child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(&acct.email).font(label_style).color(palette.fg))
+                    .child(text(kind_label).font(note_style).color(palette.fg3)),
+            );
+            if acct.status == AccountStatus::NeedsSignIn {
+                let err_text = state
+                    .sign_in_errors
+                    .get(&acct.id)
+                    .cloned()
+                    .unwrap_or_else(|| "Needs sign-in".to_string());
+                info = info.child(text(err_text).font(note_style).color(palette.ansi[1]));
+            }
+
+            let actions = if confirming {
+                let id_cancel = acct_id.clone();
+                let id_confirm = acct_id.clone();
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Its mail on this Mac is deleted; the server keeps it.")
+                            .font(note_style)
+                            .color(palette.fg2),
+                    )
+                    .child(action_pill(
+                        format!("settings-account-remove-cancel-{id_cancel}"),
+                        "Cancel",
+                        format!("Cancel removing {}", acct.email),
+                        true,
+                        palette,
+                        note_style,
+                        |app| {
+                            app.removing_account_id = None;
+                        },
+                    ))
+                    .child(
+                        el().key(format!("settings-account-remove-confirm-{id_confirm}"))
+                            .role("button")
+                            .label(format!("Remove {} forever", acct.email))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(palette.ansi[1])
+                            .on_press(move |app: &mut NormieApp| {
+                                app.remove_account(&id_confirm);
+                            })
+                            .child(
+                                text("Remove forever")
+                                    .font(note_style)
+                                    .color(palette.accent_fg),
+                            ),
+                    )
+            } else {
+                let mut row_actions = row().gap(6.0).center_y();
+                if acct.status == AccountStatus::NeedsSignIn {
+                    let id_reauth = acct_id.clone();
+                    row_actions = row_actions.child(
+                        el().key(format!("settings-account-reauth-{id_reauth}"))
+                            .role("button")
+                            .label(format!("Sign in to {} again", acct.email))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(palette.sel)
+                            .border(1.0, palette.accent)
+                            .on_press_tx(move |app: &mut NormieApp, tx| {
+                                app.retry_sign_in(&id_reauth, Some(tx));
+                            })
+                            .child(text("Sign in again").font(note_style).color(palette.accent)),
+                    );
+                }
+                let id_rem = acct_id.clone();
+                row_actions.child(action_pill(
+                    format!("settings-account-remove-{id_rem}"),
+                    "Remove…",
+                    format!("Remove {}", acct.email),
+                    true,
+                    palette,
+                    note_style,
+                    move |app| {
+                        app.removing_account_id = Some(id_rem.clone());
+                    },
+                ))
+            };
+
+            list = list.child(
+                row()
+                    .key(format!("settings-account-{}", acct.id))
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .fill(palette.paper)
+                    .border(1.0, palette.line)
+                    .child(info)
+                    .child(actions),
+            );
+        }
+        root = root.child(list);
+    }
+
+    let add_bar = row()
+        .key("settings-accounts-add")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text("Add an Account").font(body_style).color(palette.fg2))
+        .child(action_pill(
+            "settings-add-gmail".to_string(),
+            "Gmail…",
+            "Add Gmail Account".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.open_add_account(AddAccountMode::Gmail);
+            },
+        ))
+        .child(action_pill(
+            "settings-add-icloud".to_string(),
+            "iCloud…",
+            "Add iCloud Account".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.open_add_account(AddAccountMode::Icloud);
+            },
+        ))
+        .child(action_pill(
+            "settings-add-imap".to_string(),
+            "Other IMAP…",
+            "Add IMAP Account".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.open_add_account(AddAccountMode::Imap);
+            },
+        ));
+
+    root = root.child(add_bar);
+    root
 }
 
 fn placeholder_tab(

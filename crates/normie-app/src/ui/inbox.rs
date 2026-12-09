@@ -210,8 +210,8 @@ fn needs_sign_in_banner(
             .center_y()
             .fill(palette.sel)
             .border(1.0, palette.accent)
-            .on_press(move |app: &mut NormieApp| {
-                app.retry_sign_in(&acct_id);
+            .on_press_tx(move |app: &mut NormieApp, tx| {
+                app.retry_sign_in(&acct_id, Some(tx));
             })
             .child(text(button_label).font(bold_style).color(palette.accent));
         if let Some(reason) = state.sign_in_errors.get(&acct.id) {

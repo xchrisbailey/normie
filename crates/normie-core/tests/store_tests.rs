@@ -83,7 +83,7 @@ fn resets_interrupted_outbox_rows_from_sending_to_queued_on_startup() {
     {
         let store = Store::open(db.path()).unwrap();
         store
-            .with_writer_for_test(|conn| {
+            .with_writer_for_test(move |conn| {
                 conn.execute(
                     "INSERT INTO outbox(account_id, message_id, message_json, send_at, state, created_at)
                      VALUES (?1, ?2, '{}', 1000, 'sending', 1000)",
@@ -102,7 +102,7 @@ fn resets_interrupted_outbox_rows_from_sending_to_queued_on_startup() {
 
     let reopened = Store::open(db.path()).unwrap();
     let states = reopened
-        .with_writer_for_test(|conn| {
+        .with_writer_for_test(move |conn| {
             let mut stmt = conn.prepare("SELECT message_id, state FROM outbox ORDER BY id ASC")?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -140,7 +140,7 @@ fn unified_inbox_interleaves_accounts_and_marks_done() {
         .unwrap();
 
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_for_test(move |conn| {
             conn.execute("INSERT INTO vip(address) VALUES ('alice@example.com')", [])?;
             conn.execute(
                 "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
@@ -285,7 +285,7 @@ fn migrates_v1_database_forward_to_v20_and_triggers_fts5() {
 
     // Migration 20 FTS5 triggers should index newly inserted messages
     store
-        .with_writer_for_test(|conn| {
+        .with_writer_for_test(move |conn| {
             conn.execute(
                 "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread)
                  VALUES ('gmail:me@example.com', '[Gmail]/All Mail', 2, 'gm-2', 't-2', 'Rust migration', '{\"name\":\"Grace\",\"address\":\"grace@example.com\"}', '[]', 2000, '[]', '[\"\\\\Inbox\"]', 1, 1)",
@@ -297,6 +297,137 @@ fn migrates_v1_database_forward_to_v20_and_triggers_fts5() {
                 |r| r.get(0),
             )?;
             assert_eq!(count, 1);
+            Ok(())
+        })
+        .unwrap();
+
+    store.close().unwrap();
+}
+
+#[test]
+fn remove_account_cleans_all_tables_for_target_account_only() {
+    let db = TempDb::new("remove_account");
+    let store = Store::open(db.path()).unwrap();
+    let victim = "imap:victim@example.com";
+    let survivor = "gmail:keep@example.com";
+
+    store
+        .upsert_account(victim, AccountKind::Imap, "victim@example.com")
+        .unwrap();
+    store
+        .upsert_account(survivor, AccountKind::Gmail, "keep@example.com")
+        .unwrap();
+    store
+        .set_identities(victim, &["victim@example.com".to_string()])
+        .unwrap();
+    store
+        .set_identities(survivor, &["keep@example.com".to_string()])
+        .unwrap();
+
+    store
+        .with_writer_for_test(move |conn| {
+            for (acct, uid, msg_id) in [(victim, 1i64, "<v1@ex>"), (survivor, 1i64, "<s1@ex>")] {
+                conn.execute(
+                    "INSERT INTO mailboxes(account_id, path, role) VALUES (?1, 'INBOX', 'inbox')",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, has_body)
+                     VALUES (?1, 'INBOX', ?2, 'r1', 't-1', ?3, 'Subject', '{\"address\":\"a@b.com\"}', '[]', 1000, '[]', '[\"\\\\Inbox\"]', 1, 1, 1)",
+                    params![acct, uid, msg_id],
+                )?;
+                let mid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO bodies(message_id, raw, text) VALUES (?1, X'41', 'hello')",
+                    params![mid],
+                )?;
+                conn.execute(
+                    "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox)
+                     VALUES (?1, 't-1', 'Subject', 'A', 1000, 'hello', 1, 1, 1)",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO pending_changes(account_id, thread_key, mailbox, uids_json, edit_json, created_at)
+                     VALUES (?1, 't-1', 'INBOX', '[1]', '{}', 1000)",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO muted_threads(account_id, thread_key) VALUES (?1, 't-1')",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO outbox(account_id, message_id, message_json, send_at, created_at)
+                     VALUES (?1, ?2, '{}', 1000, 1000)",
+                    params![acct, msg_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO drafts(account_id, content_json, updated_at) VALUES (?1, '{}', 1000)",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO draft_deletions(account_id, mailbox, uid) VALUES (?1, 'Drafts', 1)",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO thread_refs(account_id, message_id, thread_key) VALUES (?1, ?2, 't-1')",
+                    params![acct, msg_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
+                     VALUES (?1, 't-1', 2000, '[]')",
+                    params![acct],
+                )?;
+                conn.execute(
+                    "INSERT INTO reminders(account_id, message_id, due_at) VALUES (?1, ?2, 3000)",
+                    params![acct, msg_id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(store.unified_inbox(10).unwrap().len(), 2);
+
+    store.remove_account(victim).unwrap();
+
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].account_id, survivor);
+
+    store
+        .with_reader(move |conn| {
+            let tables = [
+                ("accounts", "id"),
+                ("mailboxes", "account_id"),
+                ("messages", "account_id"),
+                ("threads", "account_id"),
+                ("pending_changes", "account_id"),
+                ("muted_threads", "account_id"),
+                ("outbox", "account_id"),
+                ("drafts", "account_id"),
+                ("draft_deletions", "account_id"),
+                ("thread_refs", "account_id"),
+                ("identities", "account_id"),
+                ("snoozes", "account_id"),
+                ("reminders", "account_id"),
+            ];
+            for (table, col) in tables {
+                let victim_cnt: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {col} = ?1"),
+                    params![victim],
+                    |r| r.get(0),
+                )?;
+                let survivor_cnt: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {col} = ?1"),
+                    params![survivor],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(victim_cnt, 0, "{table} still has rows for removed account");
+                assert_eq!(survivor_cnt, 1, "{table} lost row for surviving account");
+            }
+            let body_cnt: i64 =
+                conn.query_row("SELECT count(*) FROM bodies", [], |r| r.get(0))?;
+            assert_eq!(body_cnt, 1);
             Ok(())
         })
         .unwrap();
