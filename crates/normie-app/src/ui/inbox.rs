@@ -108,7 +108,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                     } else {
                         body_style
                     };
-                    row()
+                    let mut row_el = row()
                         .key(format!("inner-{}-{}", r.account_id, r.thread_key))
                         .w_full()
                         .h(row_height)
@@ -119,7 +119,24 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                         .on_press_tx(move |app: &mut NormieApp, tx| {
                             app.open_thread_at(i, Some(tx));
                         })
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                        .child(
+                            el().key(format!("unread-{}-{}", r.account_id, r.thread_key))
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(dot_color),
+                        );
+
+                    if r.starred {
+                        row_el = row_el.child(
+                            text("★")
+                                .key(format!("star-{}-{}", r.account_id, r.thread_key))
+                                .label("Starred")
+                                .font(label_style)
+                                .color(p.accent),
+                        );
+                    }
+
+                    row_el = row_el
                         .child(
                             text(&r.from)
                                 .font(from_font)
@@ -140,8 +157,19 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                                 .color(p.fg3)
                                 .grow(1.0)
                                 .truncate(),
-                        )
-                        .child(text(count_badge).font(mono_style).color(p.fg3))
+                        );
+
+                    if r.tags.muted {
+                        row_el = row_el.child(
+                            text("Muted")
+                                .key(format!("muted-{}-{}", r.account_id, r.thread_key))
+                                .label("Muted")
+                                .font(mono_style)
+                                .color(p.fg3),
+                        );
+                    }
+
+                    row_el.child(text(count_badge).font(mono_style).color(p.fg3))
                 },
             )
             .virtual_rows_version(ver);

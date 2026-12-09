@@ -5,7 +5,7 @@ use base64::Engine as _;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mail_parser::MessageParser;
 use normie_core::search::parse_search_query;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -72,6 +72,13 @@ enum IdlePush {
     },
 }
 
+/// Fault injected on the next `UID STORE`, `UID MOVE`, or `UID COPY` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockFault {
+    Reject(String),
+    DropConnection,
+}
+
 /// Shared mutable state of a [`MockImapServer`].
 #[derive(Debug)]
 pub struct MockImapState {
@@ -81,6 +88,7 @@ pub struct MockImapState {
     pub expected_password: Option<String>,
     pub rejected_error: Option<String>,
     pub fail_next_select: Option<String>,
+    pub fail_store_or_move: VecDeque<MockFault>,
     pub recorded_commands: Vec<String>,
     next_gmail_id: u64,
 }
@@ -140,6 +148,7 @@ impl MockImapState {
             expected_password: None,
             rejected_error: None,
             fail_next_select: None,
+            fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
             next_gmail_id: 1_000_000_000,
         }
@@ -176,6 +185,7 @@ impl MockImapState {
             expected_password: None,
             rejected_error: None,
             fail_next_select: None,
+            fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
             next_gmail_id: 2_000_000_000,
         }
@@ -264,6 +274,33 @@ impl MockImapServer {
     /// Forces the next `SELECT`/`EXAMINE` command to fail with `NO`.
     pub async fn fail_next_select(&self, reason: Option<String>) {
         self.state.lock().await.fail_next_select = reason;
+    }
+
+    /// Queues faults applied sequentially to subsequent `UID STORE`, `UID MOVE`, or `UID COPY` calls.
+    pub async fn queue_store_or_move_faults(&self, faults: Vec<MockFault>) {
+        let mut st = self.state.lock().await;
+        st.fail_store_or_move.extend(faults);
+    }
+
+    /// Returns a snapshot of the stored message in `mailbox` at `uid`, if present.
+    pub async fn message_snapshot(&self, mailbox: &str, uid: u32) -> Option<MockMessage> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .and_then(|mb| mb.messages.get(&uid).cloned())
+    }
+
+    /// Returns sorted UIDs currently stored in `mailbox`.
+    pub async fn mailbox_uids(&self, mailbox: &str) -> Vec<u32> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .map(|mb| mb.messages.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Adds a message into `mailbox` (assigning UID if 0) and notifies active `IDLE` watchers.
@@ -449,6 +486,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "STORE" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_store(
                         tag,
                         subargs,
@@ -460,6 +500,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "MOVE" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_move(
                         tag,
                         subargs,
@@ -470,6 +513,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "COPY" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_copy(
                         tag,
                         subargs,
@@ -732,6 +778,32 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+async fn take_and_apply_fault(
+    tag: &str,
+    state: &Arc<Mutex<MockImapState>>,
+    writer: &mut OwnedWriteHalf,
+) -> std::io::Result<bool> {
+    let Some(fault) = state.lock().await.fail_store_or_move.pop_front() else {
+        return Ok(false);
+    };
+    match fault {
+        MockFault::Reject(msg) => {
+            writer
+                .write_all(format!("{tag} NO {msg}\r\n").as_bytes())
+                .await?;
+            writer.flush().await?;
+            Ok(true)
+        }
+        MockFault::DropConnection => {
+            let _ = writer.shutdown().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated connection drop",
+            ))
+        }
+    }
 }
 
 async fn handle_append(

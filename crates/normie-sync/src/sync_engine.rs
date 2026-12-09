@@ -5,9 +5,10 @@ use crate::provider::{
     AsyncMailProvider, ChangesOptions, ServerQuery, SyncError, search_server_with_async_provider,
 };
 use normie_core::domain::{
-    AccountId, AccountKind, Caps, MailEvent, Mailbox, MailboxRole, RemoteHeader, SNOOZED_LABEL,
+    AccountId, AccountKind, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole, PendingStatus,
+    RemoteHeader, SNOOZED_LABEL,
 };
-use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
+use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,16 +26,41 @@ pub enum AccountSyncStatus {
     Error(String),
 }
 
+/// Notification emitted when a queued triage edit fails permanently and is rolled back locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRollbackNotice {
+    pub account_id: AccountId,
+    pub thread_key: String,
+    pub subject: String,
+    pub error: String,
+}
+
+/// Summary returned by [`SyncEngine::replay`] / [`SyncEngine::replay_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplayOutcome {
+    pub applied: usize,
+    pub rolled_back: usize,
+    pub had_rejection: bool,
+    pub had_transient_failure: bool,
+    pub next_send_at: Option<i64>,
+}
+
 /// Callback invoked when an `Account`'s sync status changes.
 pub type StatusCallback = Arc<dyn Fn(&str, AccountSyncStatus) + Send + Sync>;
 /// Callback invoked when synced changes alter the `Unified Inbox`.
 pub type InboxChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
+/// Callback invoked when the pending triage/outbox status changes.
+pub type PendingStatusCallback = Arc<dyn Fn(PendingStatus) + Send + Sync>;
+/// Callback invoked when a change fails permanently and is rolled back locally.
+pub type ChangeFailedCallback = Arc<dyn Fn(ChangeRollbackNotice) + Send + Sync>;
 
 /// Observability callbacks emitted by [`SyncEngine`] to the UI layer.
 #[derive(Clone)]
 pub struct SyncObserver {
     pub on_status: StatusCallback,
     pub on_inbox_changed: InboxChangedCallback,
+    pub on_pending_changed: PendingStatusCallback,
+    pub on_change_failed: ChangeFailedCallback,
 }
 
 impl Default for SyncObserver {
@@ -42,6 +68,8 @@ impl Default for SyncObserver {
         Self {
             on_status: Arc::new(|_, _| {}),
             on_inbox_changed: Arc::new(|_| {}),
+            on_pending_changed: Arc::new(|_| {}),
+            on_change_failed: Arc::new(|_| {}),
         }
     }
 }
@@ -88,6 +116,7 @@ fn current_epoch_ms() -> i64 {
 pub struct SyncEngineHandle {
     stop_tx: watch::Sender<bool>,
     wake: Arc<Notify>,
+    wake_replay: Arc<Notify>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -97,10 +126,16 @@ impl SyncEngineHandle {
         self.wake.notify_one();
     }
 
+    /// Requests an immediate replay pass for queued `pending_changes`.
+    pub fn trigger_replay(&self) {
+        self.wake_replay.notify_one();
+    }
+
     /// Gracefully stops the background sync and `IDLE` watcher tasks.
     pub async fn stop(self) {
         let _ = self.stop_tx.send(true);
         self.wake.notify_waiters();
+        self.wake_replay.notify_waiters();
         if let Some(handle) = self.task.lock().await.take() {
             let _ = handle.await;
         }
@@ -160,6 +195,135 @@ impl SyncEngine {
 
     fn emit_inbox_changed(&self) {
         (self.observer.on_inbox_changed)(&self.cfg.account_id);
+    }
+
+    fn emit_pending_changed(&self) {
+        if let Ok(status) = self.store.pending_status() {
+            (self.observer.on_pending_changed)(status);
+        }
+    }
+
+    async fn ensure_mailbox(&self, path: &str) -> Result<(), SyncError> {
+        let exists = {
+            let meta = self.state.lock().await;
+            meta.mailboxes.iter().any(|m| m.path == path)
+        };
+        if exists {
+            return Ok(());
+        }
+        let boxes = {
+            let mut prov = self.provider.lock().await;
+            prov.create_mailbox(path).await?;
+            prov.list_mailboxes().await?
+        };
+        self.store
+            .set_mailboxes(&self.cfg.account_id, &boxes)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        self.state.lock().await.mailboxes = boxes;
+        Ok(())
+    }
+
+    /// Replays queued `pending_changes` to `MailProvider` using the current wall clock.
+    pub async fn replay(&self) -> Result<ReplayOutcome, SyncError> {
+        self.replay_at(current_epoch_ms()).await
+    }
+
+    /// Replays queued `pending_changes` ready at `now_ms`, retrying transient failures and rolling
+    /// back permanently rejected edits (`attempts >= MAX_REJECTIONS`).
+    pub async fn replay_at(&self, now_ms: i64) -> Result<ReplayOutcome, SyncError> {
+        let mut outcome = ReplayOutcome::default();
+
+        loop {
+            let pending = self
+                .store
+                .pending_changes(&self.cfg.account_id, now_ms)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            if pending.is_empty() {
+                break;
+            }
+
+            let mut replay_again = false;
+            for change in pending {
+                let res: Result<Option<ChangeResult>, SyncError> =
+                    if let Some(dest) = change.edit.move_to.as_deref() {
+                        match self.ensure_mailbox(dest).await {
+                            Ok(()) => {
+                                let mut prov = self.provider.lock().await;
+                                prov.move_messages(&change.mailbox, &change.uids, dest)
+                                    .await
+                                    .map(|moved_uids| {
+                                        Some(ChangeResult {
+                                            moved_uids: Some(moved_uids),
+                                        })
+                                    })
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        let mut prov = self.provider.lock().await;
+                        prov.edit(&change.mailbox, &change.uids, &change.edit)
+                            .await
+                            .map(|()| None)
+                    };
+
+                match res {
+                    Ok(change_res) => {
+                        let inverse_queued = self
+                            .store
+                            .change_applied(change.id, change_res.as_ref())
+                            .map_err(|e| SyncError::Other(e.to_string()))?;
+                        outcome.applied += 1;
+                        if inverse_queued.is_some() {
+                            replay_again = true;
+                        }
+                        self.emit_pending_changed();
+                    }
+                    Err(err) => {
+                        let rejected = matches!(err, SyncError::Rejected(_));
+                        let msg = err.to_string();
+                        let attempts = self
+                            .store
+                            .change_failed(change.id, &msg, rejected)
+                            .map_err(|e| SyncError::Other(e.to_string()))?;
+                        if rejected
+                            && attempts >= MAX_REJECTIONS
+                            && let Some(rb) = self
+                                .store
+                                .rollback_change(change.id)
+                                .map_err(|e| SyncError::Other(e.to_string()))?
+                        {
+                            outcome.rolled_back += 1;
+                            if rb.inbox_changed {
+                                self.emit_inbox_changed();
+                            }
+                            (self.observer.on_change_failed)(ChangeRollbackNotice {
+                                account_id: rb.account_id,
+                                thread_key: rb.thread_key,
+                                subject: rb.subject,
+                                error: msg,
+                            });
+                        }
+                        self.emit_pending_changed();
+                        if !rejected {
+                            outcome.had_transient_failure = true;
+                            break;
+                        }
+                        outcome.had_rejection = true;
+                    }
+                }
+            }
+
+            if outcome.had_transient_failure || outcome.had_rejection || !replay_again {
+                break;
+            }
+        }
+
+        outcome.next_send_at = self
+            .store
+            .next_send_at(&self.cfg.account_id)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        self.emit_pending_changed();
+        Ok(outcome)
     }
 
     async fn synced_mailboxes(&self) -> Vec<String> {
@@ -266,11 +430,20 @@ impl SyncEngine {
         }
     }
 
-    /// Runs one full sync pass (headers + `CONDSTORE` deltas + UID-diff deletions, then bodies).
-    /// Returns the number of newly arrived Inbox messages.
+    /// Runs one full sync pass (replaying pending edits first, then headers + `CONDSTORE`
+    /// deltas + UID-diff deletions, then bodies). Returns the number of newly arrived Inbox messages.
     pub async fn sync_once(&self) -> Result<usize, SyncError> {
         self.emit_status(AccountSyncStatus::Syncing);
-        let res = self.sync_all_mailboxes().await;
+        let res = async {
+            let replay_out = self.replay().await?;
+            if replay_out.had_transient_failure {
+                return Err(SyncError::Other(
+                    "transient error while replaying pending changes".to_string(),
+                ));
+            }
+            self.sync_all_mailboxes().await
+        }
+        .await;
         match res {
             Ok(new_mail) => {
                 self.emit_status(AccountSyncStatus::Idle);
@@ -382,6 +555,7 @@ impl SyncEngine {
 
         let now_ms = current_epoch_ms();
         let mut any_inbox_changed = false;
+        let mut any_replay_needed = false;
 
         if cs.headers.is_empty() {
             let batch = ApplyChangesBatch {
@@ -396,6 +570,7 @@ impl SyncEngine {
                 .apply_changes(&self.cfg.account_id, mailbox, &batch, now_ms)
                 .map_err(|e| SyncError::Other(e.to_string()))?;
             any_inbox_changed |= res.inbox_changed;
+            any_replay_needed |= res.replay_needed;
         } else {
             let total = cs.headers.len();
             let mut flag_changes = Some(cs.flag_changes);
@@ -425,11 +600,15 @@ impl SyncEngine {
                     .apply_changes(&self.cfg.account_id, mailbox, &batch, now_ms)
                     .map_err(|e| SyncError::Other(e.to_string()))?;
                 any_inbox_changed |= res.inbox_changed;
+                any_replay_needed |= res.replay_needed;
             }
         }
 
         if any_inbox_changed {
             self.emit_inbox_changed();
+        }
+        if any_replay_needed {
+            self.emit_pending_changed();
         }
         Ok(new_mail)
     }
@@ -508,11 +687,13 @@ impl SyncEngine {
         }
     }
 
-    /// Spawns the background Tokio sync + `IDLE` watch loop for this `Account`.
+    /// Spawns the background Tokio sync + `IDLE` + replay watch loop for this `Account`.
     pub fn spawn_live(self: Arc<Self>) -> SyncEngineHandle {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let wake = Arc::new(Notify::new());
+        let wake_replay = Arc::new(Notify::new());
         let wake_loop = Arc::clone(&wake);
+        let wake_replay_loop = Arc::clone(&wake_replay);
         let engine = Arc::clone(&self);
 
         let task = tokio::spawn(async move {
@@ -530,8 +711,8 @@ impl SyncEngine {
                     break;
                 }
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
                             return;
                         }
                     }
@@ -587,10 +768,30 @@ impl SyncEngine {
             // Skip immediate first tick since initial sync just ran or will run via IDLE/trigger.
             poll_interval.tick().await;
 
+            let mut replay_failures = 0u32;
+            let mut replay_deadline: Option<tokio::time::Instant> = None;
+
+            let arm_next_hold =
+                |engine: &SyncEngine, deadline: &mut Option<tokio::time::Instant>| {
+                    if let Ok(Some(send_at)) = engine.store.next_send_at(&engine.cfg.account_id) {
+                        let wait_ms = (send_at - current_epoch_ms()).max(0) as u64;
+                        *deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+                    }
+                };
+            arm_next_hold(&engine, &mut replay_deadline);
+
             loop {
+                let sleep_until_replay = async {
+                    match replay_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
@@ -605,17 +806,33 @@ impl SyncEngine {
                             engine.reconnect(&stop_rx).await;
                             let _ = engine.sync_once().await;
                         }
+                        if replay_deadline.is_none() {
+                            arm_next_hold(&engine, &mut replay_deadline);
+                        }
                     }
                     _ = wake_loop.notified() => {
                         if engine.sync_once().await.is_err() {
                             engine.reconnect(&stop_rx).await;
                             let _ = engine.sync_once().await;
                         }
+                        if replay_deadline.is_none() {
+                            arm_next_hold(&engine, &mut replay_deadline);
+                        }
+                    }
+                    _ = wake_replay_loop.notified() => {
+                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
+                    }
+                    _ = sleep_until_replay => {
+                        replay_deadline = None;
+                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
                     }
                     _ = poll_interval.tick() => {
                         if engine.sync_once().await.is_err() {
                             engine.reconnect(&stop_rx).await;
                             let _ = engine.sync_once().await;
+                        }
+                        if replay_deadline.is_none() {
+                            arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                 }
@@ -629,7 +846,64 @@ impl SyncEngine {
         SyncEngineHandle {
             stop_tx,
             wake,
+            wake_replay,
             task: Mutex::new(Some(task)),
+        }
+    }
+}
+
+async fn run_replay_step(
+    engine: &SyncEngine,
+    stop_rx: &watch::Receiver<bool>,
+    replay_failures: &mut u32,
+    replay_deadline: &mut Option<tokio::time::Instant>,
+) {
+    match engine.replay().await {
+        Ok(out) if !out.had_transient_failure && !out.had_rejection => {
+            *replay_failures = 0;
+            *replay_deadline = out.next_send_at.map(|send_at| {
+                let wait_ms = (send_at - current_epoch_ms()).max(0) as u64;
+                tokio::time::Instant::now() + Duration::from_millis(wait_ms)
+            });
+        }
+        Ok(out) => {
+            if out.had_transient_failure && !*stop_rx.borrow() {
+                engine.reconnect(stop_rx).await;
+            }
+            let has_pending = engine
+                .store
+                .pending_status()
+                .map(|s| s.count > 0)
+                .unwrap_or(false);
+            if has_pending {
+                let shift = (*replay_failures).min(6);
+                *replay_failures = replay_failures.saturating_add(1);
+                let delay = engine
+                    .cfg
+                    .backoff_base
+                    .saturating_mul(1u32 << shift)
+                    .min(Duration::from_secs(60));
+                *replay_deadline = Some(tokio::time::Instant::now() + delay);
+            } else {
+                *replay_failures = 0;
+                *replay_deadline = out.next_send_at.map(|send_at| {
+                    let wait_ms = (send_at - current_epoch_ms()).max(0) as u64;
+                    tokio::time::Instant::now() + Duration::from_millis(wait_ms)
+                });
+            }
+        }
+        Err(_) => {
+            if !*stop_rx.borrow() {
+                engine.reconnect(stop_rx).await;
+            }
+            let shift = (*replay_failures).min(6);
+            *replay_failures = replay_failures.saturating_add(1);
+            let delay = engine
+                .cfg
+                .backoff_base
+                .saturating_mul(1u32 << shift)
+                .min(Duration::from_secs(60));
+            *replay_deadline = Some(tokio::time::Instant::now() + delay);
         }
     }
 }

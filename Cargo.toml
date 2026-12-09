@@ -28,8 +28,11 @@ hex = "0.4"
 hmac = "0.13"
 imap-proto = "0.17"
 libc = "0.2"
+mail-builder = "2.0.1"
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+mail-send = { version = "0.7.0", default-features = false, features = ["ring", "tls12", "logging"] }
 pbkdf2 = "0.13"
+pulldown-cmark = "0.13.6"
 rune = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
 rusqlite = { version = "0.35", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
