@@ -65,6 +65,7 @@ fn main() -> ExitCode {
     let db_path = resolve_db_path(&user_data_dir, &inputs);
     let settings_path = user_data_dir.join("settings.json");
     let splits_path = user_data_dir.join("splits.json");
+    let snippets_path = user_data_dir.join("snippets.json");
     let user_themes_dir = user_data_dir.join("themes");
     let settings = load_settings_or_default(&settings_path);
     let keymap_path = user_data_dir.join("keymap.json");
@@ -235,6 +236,7 @@ fn main() -> ExitCode {
         .with_app_handle(init_handle)
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path.clone())
+        .with_snippets_path(snippets_path.clone())
         .with_updater(updater);
         if let Some(mgr) = account_manager {
             normie = normie.with_account_manager(mgr);

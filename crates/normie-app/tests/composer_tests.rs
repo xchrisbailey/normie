@@ -148,8 +148,8 @@ fn compose_send_outbox_hold_and_undo_restores_draft_and_unmounts_webview() {
     assert!(store_check.list_outbox().unwrap().is_empty());
     assert!(rt.find("outbox-toast").is_none());
     let reopened = rt.state.composer.as_ref().expect("composer reopened");
-    assert_eq!(reopened.to.text, "alice@example.com");
-    assert_eq!(reopened.bcc.text, "secret@example.com");
+    assert_eq!(reopened.to.formatted(), "alice@example.com");
+    assert_eq!(reopened.bcc.formatted(), "secret@example.com");
     assert_eq!(reopened.subject.text, "Hello");
     assert_eq!(reopened.body.text, "Hi **Alice**");
     assert!(rt.native_views().is_empty());
@@ -158,6 +158,224 @@ fn compose_send_outbox_hold_and_undo_restores_draft_and_unmounts_webview() {
     send_key(&mut rt, Key::Escape);
     assert!(rt.state.composer.is_none());
     assert_eq!(rt.native_views().len(), 1);
+}
+
+#[test]
+fn composer_contacts_autocomplete_chips_and_snippet_expansion() {
+    use normie_core::snippets::Snippet;
+
+    let tmp = TempDir::new("autocomplete-snippets");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+    // Mark Grace Hopper as sent-to so she outranks any seen-only 'gr*' contact, and add a second 'gr*' contact.
+    store
+        .with_writer_for_test(|conn| {
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('grace@example.com', 'Grace Hopper', 5, 1, 1700000000000)
+                 ON CONFLICT(address) DO UPDATE SET sent_count = 5, last_at = 1700000000000",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('greg@example.com', 'Greg Park', 1, 0, 1699990000000)
+                 ON CONFLICT(address) DO NOTHING",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let store_check = store.clone();
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            let mut app = NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }]);
+            app.snippets = vec![
+                Snippet {
+                    trigger: "thanks".to_string(),
+                    name: "Thanks".to_string(),
+                    text: "Thanks so much!".to_string(),
+                },
+                Snippet {
+                    trigger: "sig".to_string(),
+                    name: "Signature".to_string(),
+                    text: "\n— Me".to_string(),
+                },
+            ];
+            app
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    send_text(&mut rt, "c");
+    assert!(rt.state.composer.is_some());
+
+    // Type "gr" in To -> dropdown appears with Grace Hopper first, Greg Park second
+    rt.try_click("composer-to").unwrap();
+    send_text(&mut rt, "g");
+    send_text(&mut rt, "r");
+    assert!(rt.find("composer-suggestions").is_some());
+    assert!(rt.find("composer-suggestion-0").is_some());
+    assert!(rt.find("composer-suggestion-1").is_some());
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().to.suggestions[0].address,
+        "grace@example.com"
+    );
+
+    // Down + Enter picks Greg Park as a chip and clears input/suggestions
+    send_key(&mut rt, Key::Down);
+    send_key(&mut rt, Key::Enter);
+    {
+        let c = rt.state.composer.as_ref().unwrap();
+        assert_eq!(c.to.chips.len(), 1);
+        assert_eq!(c.to.chips[0].address, "greg@example.com");
+        assert!(c.to.input.text.is_empty());
+        assert!(c.to.suggestions.is_empty());
+    }
+    assert!(rt.find("composer-to-chip-0").is_some());
+
+    // Backspace on empty input removes the last chip
+    send_key(&mut rt, Key::Backspace);
+    assert!(rt.state.composer.as_ref().unwrap().to.chips.is_empty());
+    assert!(rt.find("composer-to-chip-0").is_none());
+
+    // Type "gra" and Tab -> inserts Grace Hopper chip
+    for ch in "gra".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    assert!(rt.find("composer-suggestions").is_some());
+    send_key(&mut rt, Key::Tab);
+    {
+        let c = rt.state.composer.as_ref().unwrap();
+        assert_eq!(
+            c.to.chips,
+            vec![Address {
+                name: Some("Grace Hopper".to_string()),
+                address: "grace@example.com".to_string(),
+            }]
+        );
+    }
+
+    // Also test Cc autocomplete + Escape dismissing suggestions without closing Composer
+    rt.try_click("composer-copies-btn").unwrap();
+    rt.try_click("composer-cc").unwrap();
+    send_text(&mut rt, "a");
+    send_text(&mut rt, "d");
+    assert!(rt.find("composer-suggestions").is_some());
+    send_key(&mut rt, Key::Escape);
+    assert!(
+        rt.state.composer.is_some(),
+        "Escape must dismiss dropdown, not close Composer"
+    );
+    assert!(rt.find("composer-suggestions").is_none());
+    // Typing again re-opens suggestions; Tab picks Ada Lovelace chip
+    send_key(&mut rt, Key::Backspace);
+    send_text(&mut rt, "d");
+    assert!(rt.find("composer-suggestions").is_some());
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().cc.chips[0].address,
+        "ada@example.com"
+    );
+
+    // Body snippet expansion: type "Great work. ;thanks" then Tab -> expands!
+    rt.try_click("composer-body").unwrap();
+    for ch in "Great work. ;thanks".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().body.text,
+        "Great work. Thanks so much!"
+    );
+
+    // Snippet picker button inside Composer inserts selected snippet at cursor
+    rt.try_click("composer-snippets-btn").unwrap();
+    assert!(rt.find("composer-snippet-picker").is_some());
+    rt.try_click("composer-snippet-item-sig").unwrap();
+    assert!(rt.find("composer-snippet-picker").is_none());
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().body.text,
+        "Great work. Thanks so much!\n— Me"
+    );
+
+    // Cmd+K Command Palette over Composer lists snippets and inserts on Enter
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.palette.open);
+    assert!(rt.find("palette-item-snippet:thanks").is_some());
+    send_key(&mut rt, Key::Enter);
+    assert!(!rt.state.palette.open);
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().body.text,
+        "Great work. Thanks so much!\n— MeThanks so much!"
+    );
+
+    // Send records recipients into contacts table
+    send_cmd_enter(&mut rt);
+    assert!(rt.state.composer.is_none());
+    let sent_ada = store_check
+        .search_contacts("ada", 5, 1_800_000_000_000)
+        .unwrap();
+    assert_eq!(sent_ada[0].address, "ada@example.com");
+}
+
+#[test]
+fn address_field_state_commits_separators_dedups_and_validates() {
+    use normie_app::ui::composer::AddressFieldState;
+
+    let mut field = AddressFieldState::new();
+    field.input.replace_text("Ada <ada@example.com>, gra");
+    assert!(field.commit_separators());
+    assert_eq!(
+        field.chips,
+        vec![Address {
+            name: Some("Ada".to_string()),
+            address: "ada@example.com".to_string(),
+        }]
+    );
+    assert_eq!(field.input.text, "gra");
+
+    // Duplicate chip (case-insensitive) is ignored cleanly
+    assert!(!field.add_chip(Address {
+        name: None,
+        address: "ADA@EXAMPLE.COM".to_string(),
+    }));
+    assert_eq!(field.chips.len(), 1);
+    assert!(field.input.text.is_empty());
+
+    // Invalid partial input is caught by all_addresses()
+    field.input.replace_text("not-an-email");
+    assert!(field.all_addresses().is_err());
+
+    // Valid input commits cleanly and remove_chip_at deletes by index
+    field.input.replace_text("bob@example.com");
+    assert!(field.commit_input_if_valid());
+    assert_eq!(field.chips.len(), 2);
+    assert_eq!(field.remove_chip_at(0).unwrap().address, "ada@example.com");
+    assert_eq!(field.chips.len(), 1);
 }
 
 #[test]
@@ -303,7 +521,7 @@ fn reply_reply_all_forward_auto_select_secondary_identity_and_switch_in_composer
         assert_eq!(c.title, "Reply");
         assert_eq!(c.from.address, "work@example.com");
         assert_eq!(c.from.name.as_deref(), Some("Chris Work"));
-        assert_eq!(c.to.text, "Ada Replies <replies@example.com>");
+        assert_eq!(c.to.formatted(), "Ada Replies <replies@example.com>");
         assert_eq!(c.subject.text, "Re: Spec Review");
         assert_eq!(c.in_reply_to.as_deref(), Some("<msg-2@example.com>"));
         assert_eq!(
@@ -363,10 +581,10 @@ fn reply_reply_all_forward_auto_select_secondary_identity_and_switch_in_composer
         assert_eq!(c.title, "Reply All");
         assert_eq!(c.from.address, "work@example.com");
         assert_eq!(
-            c.to.text,
+            c.to.formatted(),
             "Ada Replies <replies@example.com>, Bob <bob@example.com>"
         );
-        assert_eq!(c.cc.text, "Carol <carol@example.com>");
+        assert_eq!(c.cc.formatted(), "Carol <carol@example.com>");
         assert!(c.show_copies);
     }
     send_key(&mut rt, Key::Escape);
@@ -379,8 +597,8 @@ fn reply_reply_all_forward_auto_select_secondary_identity_and_switch_in_composer
         let c = rt.state.composer.as_ref().expect("forward composer");
         assert_eq!(c.title, "Forward");
         assert_eq!(c.from.address, "work@example.com");
-        assert!(c.to.text.is_empty());
-        assert!(c.cc.text.is_empty());
+        assert!(c.to.formatted().is_empty());
+        assert!(c.cc.formatted().is_empty());
         assert_eq!(c.subject.text, "Fwd: Spec Review");
         assert!(c.in_reply_to.is_none());
         assert!(c.references.is_none());

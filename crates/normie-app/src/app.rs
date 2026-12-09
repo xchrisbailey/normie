@@ -37,6 +37,7 @@ use normie_core::safe_storage::{
     save_account_identities,
 };
 use normie_core::search::ServerQuery;
+use normie_core::snippets::{Snippet, is_valid_trigger, load_snippets_file, save_snippets_atomic};
 use normie_core::splits::{
     AccountSummary, SplitAccount, SplitDef, SplitEntry, SplitSummary, StringOrList,
     account_summaries, filter_rows_by_account, is_valid_split_id, load_splits_file,
@@ -48,8 +49,8 @@ use normie_core::themes::{
 };
 use normie_core::watcher::WatchEvent;
 use normie_sync::accounts::{
-    AccountManager, AccountSetupError, AccountVerifier, LiveAccountVerifier,
-    account_id_for_gmail, account_id_for_password, validate_password_account,
+    AccountManager, AccountSetupError, AccountVerifier, LiveAccountVerifier, account_id_for_gmail,
+    account_id_for_password, validate_password_account,
 };
 use normie_sync::oauth::{
     GoogleClientConfig, LoopbackAuthSession, exchange_code, fetch_gmail_address, generate_pkce,
@@ -262,6 +263,72 @@ impl SplitEditorState {
     }
 }
 
+/// Interactive create/edit form state for the Settings `Snippets` section.
+#[derive(Debug, Clone)]
+pub struct SnippetEditorState {
+    pub editing_trigger: Option<String>,
+    pub trigger: TextEdit,
+    pub name: TextEdit,
+    pub text: TextEdit,
+    pub error: Option<String>,
+}
+
+impl Default for SnippetEditorState {
+    fn default() -> Self {
+        Self {
+            editing_trigger: None,
+            trigger: TextEdit::new(""),
+            name: TextEdit::new(""),
+            text: TextEdit::new(""),
+            error: None,
+        }
+    }
+}
+
+impl SnippetEditorState {
+    /// Resets the form back to blank "New Snippet" mode.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Populates the form to edit an existing [`Snippet`].
+    pub fn load_snippet(&mut self, snippet: &Snippet) {
+        self.editing_trigger = Some(snippet.trigger.clone());
+        self.trigger = TextEdit::new(&snippet.trigger);
+        self.name = TextEdit::new(&snippet.name);
+        self.text = TextEdit::new(&snippet.text);
+        self.error = None;
+    }
+
+    /// Validates and builds a [`Snippet`] from current form fields.
+    pub fn to_snippet(&self) -> Result<Snippet, String> {
+        let trigger = self.trigger.text.trim().to_string();
+        if trigger.is_empty() {
+            return Err("Snippet needs a trigger.".to_string());
+        }
+        if !is_valid_trigger(&trigger) {
+            return Err(
+                "Trigger must use letters, digits, '-' and '_' only (starting with a letter or digit)."
+                    .to_string(),
+            );
+        }
+        if self.text.text.is_empty() {
+            return Err("Snippet needs text.".to_string());
+        }
+        let raw_name = self.name.text.trim();
+        let name = if raw_name.is_empty() {
+            trigger.clone()
+        } else {
+            raw_name.to_string()
+        };
+        Ok(Snippet {
+            trigger,
+            name,
+            text: self.text.text.clone(),
+        })
+    }
+}
+
 /// One editable `Identity` row inside Settings -> Accounts.
 #[derive(Debug, Clone)]
 pub struct IdentityRowEdit {
@@ -439,6 +506,10 @@ pub struct NormieApp {
     pub accounts_path: Option<PathBuf>,
     pub keymap_path: Option<PathBuf>,
     pub splits_path: Option<PathBuf>,
+    pub snippets_path: Option<PathBuf>,
+    pub snippets: Vec<Snippet>,
+    pub snippet_problems: Vec<String>,
+    pub snippet_editor: SnippetEditorState,
     pub splits: Vec<SplitDef>,
     pub split_entries: Vec<SplitEntry>,
     pub split_problems: Vec<String>,
@@ -572,6 +643,10 @@ impl NormieApp {
             accounts_path: None,
             keymap_path: None,
             splits_path: None,
+            snippets_path: None,
+            snippets: Vec::new(),
+            snippet_problems: Vec::new(),
+            snippet_editor: SnippetEditorState::default(),
             splits: parsed_splits.splits,
             split_entries: parsed_splits.entries,
             split_problems: parsed_splits.problems,
@@ -667,6 +742,13 @@ impl NormieApp {
     pub fn with_splits_path(mut self, path: PathBuf) -> Self {
         self.reload_splits_from_path(&path);
         self.splits_path = Some(path);
+        self
+    }
+
+    /// Attaches `snippets.json` path and loads configured [`Snippet`]s immediately.
+    pub fn with_snippets_path(mut self, path: PathBuf) -> Self {
+        self.reload_snippets_from_path(&path);
+        self.snippets_path = Some(path);
         self
     }
 
@@ -1119,11 +1201,7 @@ impl NormieApp {
 
     /// Applies a newly added or re-authenticated [`AccountRecord`] to UI state.
     pub fn apply_account_upsert(&mut self, record: AccountRecord) {
-        if let Some(pos) = self
-            .account_records
-            .iter()
-            .position(|r| r.id == record.id)
-        {
+        if let Some(pos) = self.account_records.iter().position(|r| r.id == record.id) {
             self.account_records[pos] = record.clone();
         } else {
             self.account_records.push(record.clone());
@@ -1483,16 +1561,10 @@ impl NormieApp {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(1_700_000_000_000);
-                let tokens = exchange_code(
-                    &http,
-                    &client,
-                    &code,
-                    &redirect_uri,
-                    &pkce.verifier,
-                    now_ms,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let tokens =
+                    exchange_code(&http, &client, &code, &redirect_uri, &pkce.verifier, now_ms)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 let email = fetch_gmail_address(&http, &client, &tokens.access_token)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1503,11 +1575,8 @@ impl NormieApp {
                         .map_err(|e| e.to_string())?;
                     if let Some(ref handle) = handle_opt {
                         let acct = record.to_account();
-                        let eng_cfg = SyncEngineConfig::new(
-                            acct.id.clone(),
-                            acct.kind,
-                            acct.email.clone(),
-                        );
+                        let eng_cfg =
+                            SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
                         let observer = Self::sync_observer_for_app(handle.clone());
                         let _ = mgr
                             .start_sync_for_record(&record, eng_cfg, observer, Some(client))
@@ -1852,7 +1921,12 @@ impl NormieApp {
                         changed = true;
                     }
                 }
-                WatchEvent::SnippetsChanged => {}
+                WatchEvent::SnippetsChanged => {
+                    if let Some(path) = self.snippets_path.clone() {
+                        self.reload_snippets_from_path(&path);
+                        changed = true;
+                    }
+                }
             }
         }
 
@@ -2239,6 +2313,11 @@ impl NormieApp {
         }
 
         self.outbox_clock_ms = now_ms;
+        let mut sent_recipients = Vec::with_capacity(msg.to.len() + msg.cc.len() + msg.bcc.len());
+        sent_recipients.extend(msg.to.iter().cloned());
+        sent_recipients.extend(msg.cc.iter().cloned());
+        sent_recipients.extend(msg.bcc.iter().cloned());
+        let _ = self.store.record_sent_contacts(&sent_recipients, now_ms);
         self.refresh_outbox();
         if let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
@@ -2252,6 +2331,31 @@ impl NormieApp {
                 tx.wake_after(Duration::from_millis(16));
             }
             tx.wake_after(Duration::from_millis(250));
+        }
+        true
+    }
+
+    /// Inserts a snippet matching `trigger` into the active Composer body at the cursor and
+    /// focuses the Composer body field.
+    pub fn insert_snippet_by_trigger(&mut self, trigger: &str, tx: Option<&mut Tx>) -> bool {
+        let Some(snippet_text) = self
+            .snippets
+            .iter()
+            .find(|s| s.trigger.eq_ignore_ascii_case(trigger))
+            .map(|s| s.text.clone())
+        else {
+            return false;
+        };
+        let Some(composer) = self.composer.as_mut() else {
+            return false;
+        };
+        composer.snippet_picker_open = false;
+        composer.snippet_query.clear();
+        composer.snippet_selected = 0;
+        composer.body.insert(&snippet_text);
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx {
+            tx.focus("composer-body", false);
         }
         true
     }
@@ -2788,6 +2892,78 @@ impl NormieApp {
         self.apply_and_persist_split_entries(next).is_ok()
     }
 
+    /// Reloads `snippets.json` from `path`, updating `snippets` and `snippet_problems`.
+    pub fn reload_snippets_from_path(&mut self, path: &Path) {
+        let parsed = load_snippets_file(path);
+        self.snippets = parsed.snippets;
+        self.snippet_problems = parsed.problems;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn persist_snippets(&self, next: &[Snippet]) -> Result<(), String> {
+        if let Some(ref path) = self.snippets_path {
+            save_snippets_atomic(path, next).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Creates or updates a [`Snippet`] and persists `snippets.json` atomically.
+    pub fn save_snippet(
+        &mut self,
+        original_trigger: Option<&str>,
+        snippet: Snippet,
+    ) -> Result<(), String> {
+        if !is_valid_trigger(&snippet.trigger) {
+            return Err(
+                "Trigger must use letters, digits, '-' and '_' only (starting with a letter or digit)."
+                    .to_string(),
+            );
+        }
+        let conflict = self.snippets.iter().any(|s| {
+            s.trigger.eq_ignore_ascii_case(&snippet.trigger)
+                && original_trigger.is_none_or(|orig| !s.trigger.eq_ignore_ascii_case(orig))
+        });
+        if conflict {
+            return Err(format!(
+                "A Snippet with trigger \";{}\" already exists.",
+                snippet.trigger
+            ));
+        }
+        let mut next = self.snippets.clone();
+        if let Some(orig) = original_trigger {
+            if let Some(pos) = next
+                .iter()
+                .position(|s| s.trigger.eq_ignore_ascii_case(orig))
+            {
+                next[pos] = snippet;
+            } else {
+                next.push(snippet);
+            }
+        } else {
+            next.push(snippet);
+        }
+        self.persist_snippets(&next)?;
+        self.snippets = next;
+        self.snippet_problems.clear();
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Deletes a [`Snippet`] by trigger and persists `snippets.json` atomically.
+    pub fn delete_snippet(&mut self, trigger: &str) -> Result<(), String> {
+        let mut next = self.snippets.clone();
+        let before = next.len();
+        next.retain(|s| !s.trigger.eq_ignore_ascii_case(trigger));
+        if next.len() == before {
+            return Ok(());
+        }
+        self.persist_snippets(&next)?;
+        self.snippets = next;
+        self.snippet_problems.clear();
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     fn triage_selected(
         &mut self,
         action: ThreadAction,
@@ -3081,12 +3257,27 @@ impl NormieApp {
         }
 
         if self.composer.is_some() {
+            if palette::is_palette_toggle_key(self, ev) {
+                self.toggle_palette(tx);
+                return true;
+            }
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
-                if let Some(c) = self.composer.as_mut()
-                    && c.identity_picker_open
-                {
-                    c.identity_picker_open = false;
-                    return true;
+                if let Some(c) = self.composer.as_mut() {
+                    if c.snippet_picker_open {
+                        c.snippet_picker_open = false;
+                        if let Some(tx) = tx {
+                            tx.focus("composer-body", false);
+                        }
+                        return true;
+                    }
+                    if c.identity_picker_open {
+                        c.identity_picker_open = false;
+                        return true;
+                    }
+                    if c.dismiss_active_suggestions() {
+                        self.version = self.version.wrapping_add(1);
+                        return true;
+                    }
                 }
                 self.close_composer(tx);
                 return true;

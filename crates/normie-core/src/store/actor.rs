@@ -842,6 +842,77 @@ impl Store {
         })
     }
 
+    /// Searches SQLite `contacts` matching the prefix of `address` or any word of `name`,
+    /// ranking people the user has written to (`sent_count > 0`) first, then by frequency and recency.
+    pub fn search_contacts(
+        &self,
+        query: &str,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Vec<Address>, StoreError> {
+        let q: String = query
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '%' | '_' | '\\'))
+            .collect();
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT address, name FROM contacts
+                 WHERE address LIKE ?1 || '%'
+                    OR lower(name) LIKE ?1 || '%'
+                    OR lower(name) LIKE '% ' || ?1 || '%'
+                 ORDER BY (sent_count > 0) DESC,
+                   (sent_count * 4 + seen_count) * (1.0 / (1.0 + max(0.0, (?2 - last_at) / 2592000000.0))) DESC,
+                   last_at DESC,
+                   address ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![q, now_ms as f64, limit as i64], |r| {
+                let address: String = r.get(0)?;
+                let name: Option<String> = r.get(1)?;
+                Ok(Address {
+                    name: name.filter(|n| !n.is_empty()),
+                    address,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Records sent recipients in `contacts` (incrementing `sent_count` and updating `last_at`),
+    /// skipping invalid addresses and the user's own `Account`/`Identity` addresses.
+    pub fn record_sent_contacts(
+        &self,
+        recipients: &[Address],
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let recipients = recipients.to_vec();
+        self.with_writer(move |conn| {
+            let mine = my_addresses(conn)?;
+            let tx = conn.transaction()?;
+            note_sent_recipients(&tx, &mine, &recipients, now_ms)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Rebuilds `contacts` from every stored message in SQLite.
+    pub fn rebuild_contacts(&self) -> Result<(), StoreError> {
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            rebuild_contacts_tx(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Loads every message in a `Thread` (`account_id`, `thread_key`), oldest first,
     /// including `image_senders` allowlist status.
     pub fn thread_messages(
@@ -1814,6 +1885,64 @@ fn my_addresses(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
     )?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
+}
+
+fn note_sent_recipients(
+    conn: &Connection,
+    mine: &HashSet<String>,
+    recipients: &[Address],
+    date: i64,
+) -> rusqlite::Result<()> {
+    let mut up = conn.prepare_cached(
+        "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+         VALUES (?1, ?2, 1, 0, ?3)
+         ON CONFLICT(address) DO UPDATE SET
+           name = COALESCE(excluded.name, name),
+           sent_count = sent_count + 1,
+           last_at = max(last_at, excluded.last_at)",
+    )?;
+    for addr in recipients {
+        let lower = addr.address.trim().to_ascii_lowercase();
+        if !lower.contains('@') || mine.contains(&lower) {
+            continue;
+        }
+        let name = addr
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        up.execute(params![lower, name, date])?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `contacts` from every stored message inside an open transaction.
+pub(crate) fn rebuild_contacts_tx(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM contacts;
+         INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+         SELECT address, max(name), sum(sent), sum(1 - sent), max(date) FROM (
+           SELECT lower(json_extract(m.from_json, '$.address')) AS address,
+                  nullif(json_extract(m.from_json, '$.name'), '') AS name,
+                  0 AS sent,
+                  m.date AS date
+             FROM messages m WHERE m.from_json IS NOT NULL
+           UNION ALL
+           SELECT lower(json_extract(t.value, '$.address')) AS address,
+                  nullif(json_extract(t.value, '$.name'), '') AS name,
+                  (lower(json_extract(m.from_json, '$.address')) IN (
+                     SELECT lower(email) FROM accounts UNION SELECT lower(address) FROM identities
+                   )) AS sent,
+                  m.date AS date
+             FROM messages m, json_each(m.to_json) t
+         )
+         WHERE address IS NOT NULL
+           AND address LIKE '%@%'
+           AND address NOT IN (
+             SELECT lower(email) FROM accounts UNION SELECT lower(address) FROM identities
+           )
+         GROUP BY address;",
+    )
 }
 
 fn note_contacts(
