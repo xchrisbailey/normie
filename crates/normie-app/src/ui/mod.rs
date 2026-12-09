@@ -3,4 +3,5 @@ pub mod key_help;
 pub mod palette;
 pub mod reader;
 pub mod settings;
+pub mod splits;
 pub mod theme;

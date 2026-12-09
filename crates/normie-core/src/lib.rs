@@ -7,6 +7,7 @@ pub mod paths;
 pub mod reader_cache;
 pub mod safe_storage;
 pub mod sanitize;
+pub mod splits;
 pub mod store;
 pub mod themes;
 pub mod watcher;

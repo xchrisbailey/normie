@@ -19,13 +19,18 @@ use normie_core::keymap::{
     merge_keymap,
 };
 use normie_core::reader_cache::ReaderPrefetcher;
+use normie_core::splits::{
+    AccountSummary, SplitAccount, SplitDef, SplitEntry, SplitSummary, StringOrList,
+    account_summaries, filter_rows_by_account, is_valid_split_id, load_splits_file,
+    parse_splits_value, save_splits_atomic, slugify_split_id, split_summaries,
+};
 use normie_core::store::{Store, StoreError};
 use normie_core::themes::{
     ActiveTheme, DEFAULT_THEME, ThemeChoice, ThemeList, ThemeStore, ThemeType,
 };
 use normie_core::watcher::WatchEvent;
 use normie_sync::provider::MailProvider;
-use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, Tx};
+use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -56,6 +61,168 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/katagami/KatagamiMono-Italic.ttf"),
 ];
 
+/// Tri-state boolean rule filter used by the Settings `Splits` editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TriRule {
+    #[default]
+    Any,
+    Only,
+    Exclude,
+}
+
+impl TriRule {
+    pub fn from_option(v: Option<bool>) -> Self {
+        match v {
+            None => Self::Any,
+            Some(true) => Self::Only,
+            Some(false) => Self::Exclude,
+        }
+    }
+
+    pub fn to_option(self) -> Option<bool> {
+        match self {
+            Self::Any => None,
+            Self::Only => Some(true),
+            Self::Exclude => Some(false),
+        }
+    }
+}
+
+/// Interactive create/edit form state for the Settings `Splits` tab.
+#[derive(Debug, Clone)]
+pub struct SplitEditorState {
+    pub editing_id: Option<String>,
+    pub name: TextEdit,
+    pub id: TextEdit,
+    pub from: TextEdit,
+    pub label: TextEdit,
+    pub account: Option<String>,
+    pub newsletter: TriRule,
+    pub vip: TriRule,
+    pub notify: bool,
+    pub error: Option<String>,
+}
+
+impl Default for SplitEditorState {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name: TextEdit::new(""),
+            id: TextEdit::new(""),
+            from: TextEdit::new(""),
+            label: TextEdit::new(""),
+            account: None,
+            newsletter: TriRule::Any,
+            vip: TriRule::Any,
+            notify: false,
+            error: None,
+        }
+    }
+}
+
+impl SplitEditorState {
+    /// Resets the form back to blank "Create Split" mode.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Populates the form to edit an existing [`SplitEntry`].
+    pub fn load_entry(&mut self, entry: &SplitEntry) {
+        self.editing_id = Some(entry.id.clone());
+        let display_name = entry
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| SplitEntry::default_name_for(&entry.id).to_string());
+        self.name = TextEdit::new(&display_name);
+        self.id = TextEdit::new(&entry.id);
+        self.from = TextEdit::new(
+            entry
+                .from
+                .as_ref()
+                .map_or_else(String::new, StringOrList::to_csv),
+        );
+        self.label = TextEdit::new(
+            entry
+                .label
+                .as_ref()
+                .map_or_else(String::new, StringOrList::to_csv),
+        );
+        self.account = entry.account.clone();
+        self.newsletter = TriRule::from_option(entry.newsletter);
+        self.vip = TriRule::from_option(entry.vip);
+        let default_notify = entry.id == "important";
+        self.notify = entry.notify.unwrap_or(default_notify);
+        self.error = None;
+    }
+
+    /// Converts current form values into a [`SplitEntry`].
+    pub fn to_entry(&self) -> Result<SplitEntry, String> {
+        let trimmed_name = self.name.text.trim();
+        if let Some(ref orig_id) = self.editing_id
+            && SplitEntry::is_built_in_id(orig_id)
+        {
+            let default_name = SplitEntry::default_name_for(orig_id);
+            let name_opt = if trimmed_name.is_empty() || trimmed_name == default_name {
+                None
+            } else {
+                Some(trimmed_name.to_string())
+            };
+            let notify_opt = if orig_id == "accounts" && !self.notify {
+                None
+            } else {
+                Some(self.notify)
+            };
+            return Ok(SplitEntry {
+                id: orig_id.clone(),
+                name: name_opt,
+                notify: notify_opt,
+                from: None,
+                account: None,
+                label: None,
+                newsletter: None,
+                vip: None,
+            });
+        }
+
+        if trimmed_name.is_empty() {
+            return Err("Split needs a name.".to_string());
+        }
+        let raw_id = self.id.text.trim();
+        let resolved_id = if let Some(ref orig_id) = self.editing_id {
+            if raw_id.is_empty() {
+                orig_id.clone()
+            } else {
+                raw_id.to_ascii_lowercase()
+            }
+        } else if raw_id.is_empty() {
+            slugify_split_id(trimmed_name)
+        } else {
+            raw_id.to_ascii_lowercase()
+        };
+
+        if !is_valid_split_id(&resolved_id) {
+            return Err("Split id must use lowercase letters, digits, and '-'.".to_string());
+        }
+        if SplitEntry::is_built_in_id(&resolved_id) {
+            return Err(format!(
+                "\"{resolved_id}\" is a reserved built-in Split id."
+            ));
+        }
+
+        Ok(SplitEntry {
+            id: resolved_id,
+            name: Some(trimmed_name.to_string()),
+            notify: if self.notify { Some(true) } else { None },
+            from: StringOrList::from_csv(&self.from.text),
+            account: self.account.clone().filter(|s| !s.trim().is_empty()),
+            label: StringOrList::from_csv(&self.label.text),
+            newsletter: self.newsletter.to_option(),
+            vip: self.vip.to_option(),
+        })
+    }
+}
+
 /// Top-level Rune application state for Normie.
 pub struct NormieApp {
     pub store: Store,
@@ -64,6 +231,7 @@ pub struct NormieApp {
     pub accounts: Vec<Account>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
+    pub all_rows: Vec<ThreadRow>,
     pub rows: Vec<ThreadRow>,
     pub selected: usize,
     pub version: u64,
@@ -78,6 +246,14 @@ pub struct NormieApp {
     pub palette_dark: ThemePalette,
     pub settings_path: Option<PathBuf>,
     pub keymap_path: Option<PathBuf>,
+    pub splits_path: Option<PathBuf>,
+    pub splits: Vec<SplitDef>,
+    pub split_entries: Vec<SplitEntry>,
+    pub split_problems: Vec<String>,
+    pub active_split_id: String,
+    pub account_filter: Option<AccountId>,
+    pub split_more_open: bool,
+    pub split_editor: SplitEditorState,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub actions: Vec<ResolvedAction>,
@@ -130,10 +306,8 @@ impl NormieApp {
         settings_path: Option<PathBuf>,
         user_themes_dir: PathBuf,
     ) -> Result<Self, StoreError> {
-        let rows = store.unified_inbox(INBOX_LIMIT)?;
+        let all_rows = store.unified_inbox(INBOX_LIMIT)?;
         let prefetcher = ReaderPrefetcher::new(store.clone());
-        prefetcher.prefetch_adjacent(&rows, 0, PREFETCH_RADIUS);
-
         let appearance = appearance.normalize();
         let theme_store = ThemeStore::new(user_themes_dir);
         let theme_list = theme_store.list();
@@ -148,15 +322,16 @@ impl NormieApp {
 
         let merged = merge_keymap(DEFAULT_ACTIONS, None);
         let resolver = KeyResolver::new(&merged.actions, 1000);
-
-        Ok(Self {
+        let parsed_splits = parse_splits_value(None, &[]);
+        let mut app = Self {
             store,
             providers,
             prefetcher,
             accounts: Vec::new(),
             sign_in_errors: BTreeMap::new(),
             credential_store: None,
-            rows,
+            all_rows,
+            rows: Vec::new(),
             selected: 0,
             version: 1,
             color_mode,
@@ -170,6 +345,14 @@ impl NormieApp {
             palette_dark,
             settings_path,
             keymap_path: None,
+            splits_path: None,
+            splits: parsed_splits.splits,
+            split_entries: parsed_splits.entries,
+            split_problems: parsed_splits.problems,
+            active_split_id: "inbox".to_string(),
+            account_filter: None,
+            split_more_open: false,
+            split_editor: SplitEditorState::default(),
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             actions: merged.actions,
@@ -182,12 +365,32 @@ impl NormieApp {
             reader_host: ReaderHost::new(),
             app_handle: None,
             started_at: Instant::now(),
-        })
+        };
+        app.recompute_visible_rows();
+        app.prefetcher
+            .prefetch_adjacent(&app.rows, 0, PREFETCH_RADIUS);
+        Ok(app)
     }
 
     /// Attaches [`Account`] records to [`NormieApp`].
     pub fn with_accounts(mut self, accounts: Vec<Account>) -> Self {
         self.accounts = accounts;
+        if let Some(path) = self.splits_path.clone() {
+            self.reload_splits_from_path(&path);
+        } else {
+            let parsed = parse_splits_value(None, &self.split_accounts());
+            self.splits = parsed.splits;
+            self.split_entries = parsed.entries;
+            self.split_problems = parsed.problems;
+            self.recompute_visible_rows();
+        }
+        self
+    }
+
+    /// Attaches `splits.json` path and loads configured `Split`s immediately.
+    pub fn with_splits_path(mut self, path: PathBuf) -> Self {
+        self.reload_splits_from_path(&path);
+        self.splits_path = Some(path);
         self
     }
 
@@ -459,7 +662,13 @@ impl NormieApp {
                         changed = true;
                     }
                 }
-                WatchEvent::SplitsChanged | WatchEvent::SnippetsChanged => {}
+                WatchEvent::SplitsChanged => {
+                    if let Some(path) = self.splits_path.clone() {
+                        self.reload_splits_from_path(&path);
+                        changed = true;
+                    }
+                }
+                WatchEvent::SnippetsChanged => {}
             }
         }
 
@@ -711,12 +920,245 @@ impl NormieApp {
         }
     }
 
+    /// Returns configured [`SplitAccount`] descriptors for rule resolution.
+    pub fn split_accounts(&self) -> Vec<SplitAccount> {
+        self.accounts.iter().map(SplitAccount::from).collect()
+    }
+
+    /// Returns `all_rows` filtered by the currently selected `Account` filter (`None` = all).
+    pub fn account_filtered_rows(&self) -> Vec<ThreadRow> {
+        filter_rows_by_account(&self.all_rows, self.account_filter.as_deref())
+    }
+
+    /// Computes total and unread counts for each `Split` over the active `Account` filter.
+    pub fn split_summaries(&self) -> BTreeMap<String, SplitSummary> {
+        let filtered = self.account_filtered_rows();
+        split_summaries(&self.splits, &filtered, 0)
+    }
+
+    /// Computes total and unread counts per `Account` across `all_rows`.
+    pub fn account_summaries(&self) -> Vec<AccountSummary> {
+        account_summaries(&self.accounts, &self.all_rows)
+    }
+
+    /// Returns the currently active [`SplitDef`] (falling back to the first `Split`).
+    pub fn active_split(&self) -> &SplitDef {
+        self.splits
+            .iter()
+            .find(|s| s.id == self.active_split_id)
+            .unwrap_or(&self.splits[0])
+    }
+
+    fn recompute_visible_rows(&mut self) {
+        if !self.splits.iter().any(|s| s.id == self.active_split_id) {
+            self.active_split_id = self
+                .splits
+                .first()
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "inbox".to_string());
+        }
+        let split = self.active_split().clone();
+        let acct_filter = self.account_filter.as_deref();
+        self.rows = self
+            .all_rows
+            .iter()
+            .filter(|r| acct_filter.is_none_or(|id| r.account_id == id) && split.matches(r))
+            .cloned()
+            .collect();
+        if self.rows.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.rows.len() {
+            self.selected = self.rows.len() - 1;
+        }
+    }
+
+    /// Opens `Split` `id`, resetting selection to the top of the list.
+    pub fn open_split(&mut self, id: &str, mut tx: Option<&mut Tx>) -> bool {
+        if !self.splits.iter().any(|s| s.id == id) {
+            return false;
+        }
+        self.close_reader(tx.as_deref_mut());
+        self.active_split_id = id.to_string();
+        self.split_more_open = false;
+        self.selected = 0;
+        self.recompute_visible_rows();
+        self.prefetcher
+            .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx
+            && let Some(row) = self.selected_row()
+        {
+            tx.scroll_into_view_in(
+                "inbox-scroll",
+                format!("row-{}-{}", row.account_id, row.thread_key),
+            );
+        }
+        true
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) `Split` tab.
+    pub fn step_split(&mut self, delta: isize, tx: Option<&mut Tx>) -> bool {
+        if self.splits.is_empty() {
+            return false;
+        }
+        let cur = self
+            .splits
+            .iter()
+            .position(|s| s.id == self.active_split_id)
+            .unwrap_or(0) as isize;
+        let len = self.splits.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let next_id = self.splits[next].id.clone();
+        self.open_split(&next_id, tx)
+    }
+
+    /// Narrows the `Unified Inbox` (and active `Split`) to `account_id`, or `None` for all `Account`s.
+    pub fn set_account_filter(
+        &mut self,
+        account_id: Option<String>,
+        mut tx: Option<&mut Tx>,
+    ) -> bool {
+        if let Some(ref id) = account_id
+            && !self.accounts.iter().any(|a| &a.id == id)
+        {
+            return false;
+        }
+        self.close_reader(tx.as_deref_mut());
+        self.account_filter = account_id;
+        self.selected = 0;
+        self.recompute_visible_rows();
+        self.prefetcher
+            .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx
+            && let Some(row) = self.selected_row()
+        {
+            tx.scroll_into_view_in(
+                "inbox-scroll",
+                format!("row-{}-{}", row.account_id, row.thread_key),
+            );
+        }
+        true
+    }
+
+    /// Applies `0` (`All Accounts`) or `1..=9` (`Account` index `n - 1`) filter command.
+    pub fn filter_account_number(&mut self, n: usize, tx: Option<&mut Tx>) -> bool {
+        if n == 0 {
+            return self.set_account_filter(None, tx);
+        }
+        let Some(acct_id) = self.accounts.get(n - 1).map(|a| a.id.clone()) else {
+            return false;
+        };
+        self.set_account_filter(Some(acct_id), tx)
+    }
+
+    /// Reloads `splits.json` from `path`, updating `splits`, `split_entries`, and visible rows.
+    pub fn reload_splits_from_path(&mut self, path: &Path) {
+        let parsed = load_splits_file(path, &self.split_accounts());
+        self.splits = parsed.splits;
+        self.split_entries = parsed.entries;
+        self.split_problems = parsed.problems;
+        self.recompute_visible_rows();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn apply_and_persist_split_entries(
+        &mut self,
+        next_entries: Vec<SplitEntry>,
+    ) -> Result<(), String> {
+        let val = serde_json::to_value(&next_entries).map_err(|e| e.to_string())?;
+        let parsed = parse_splits_value(Some(&val), &self.split_accounts());
+        if !parsed.problems.is_empty() {
+            return Err(parsed.problems.join("; "));
+        }
+        if let Some(ref path) = self.splits_path {
+            save_splits_atomic(path, &parsed.entries).map_err(|e| e.to_string())?;
+        }
+        self.splits = parsed.splits;
+        self.split_entries = parsed.entries;
+        self.split_problems.clear();
+        self.recompute_visible_rows();
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Appends a new custom `Split` and persists `splits.json` atomically.
+    pub fn create_split(&mut self, entry: SplitEntry) -> Result<(), String> {
+        if SplitEntry::is_built_in_id(&entry.id) {
+            return Err(format!("\"{}\" is a reserved built-in Split id.", entry.id));
+        }
+        if self.split_entries.iter().any(|e| e.id == entry.id) {
+            return Err(format!("A Split with id \"{}\" already exists.", entry.id));
+        }
+        let mut next = self.split_entries.clone();
+        next.push(entry);
+        self.apply_and_persist_split_entries(next)
+    }
+
+    /// Updates an existing `Split` entry by `original_id` and persists `splits.json` atomically.
+    pub fn update_split(&mut self, original_id: &str, entry: SplitEntry) -> Result<(), String> {
+        let Some(pos) = self.split_entries.iter().position(|e| e.id == original_id) else {
+            return Err(format!("Split \"{original_id}\" not found."));
+        };
+        if entry.id != original_id && self.split_entries.iter().any(|e| e.id == entry.id) {
+            return Err(format!("A Split with id \"{}\" already exists.", entry.id));
+        }
+        let was_active = self.active_split_id == original_id;
+        let next_id = entry.id.clone();
+        let mut next = self.split_entries.clone();
+        next[pos] = entry;
+        self.apply_and_persist_split_entries(next)?;
+        if was_active {
+            self.active_split_id = next_id;
+            self.recompute_visible_rows();
+        }
+        Ok(())
+    }
+
+    /// Reorders `Split` `id` up (`delta = -1`) or down (`delta = 1`) in `splits.json`.
+    /// `Inbox` remains pinned at index `0`.
+    pub fn move_split(&mut self, id: &str, delta: isize) -> bool {
+        if id == "inbox" || id == "snoozed" || delta == 0 {
+            return false;
+        }
+        let Some(pos) = self.split_entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let min_pos = usize::from(self.split_entries.first().is_some_and(|e| e.id == "inbox"));
+        let target = pos as isize + delta;
+        if target < min_pos as isize || target >= self.split_entries.len() as isize {
+            return false;
+        }
+        let mut next = self.split_entries.clone();
+        next.swap(pos, target as usize);
+        self.apply_and_persist_split_entries(next).is_ok()
+    }
+
+    /// Removes `Split` `id` from `splits.json` (`inbox` and `snoozed` cannot be deleted).
+    pub fn delete_split(&mut self, id: &str) -> bool {
+        if id == "inbox" || id == "snoozed" {
+            return false;
+        }
+        let Some(pos) = self.split_entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let mut next = self.split_entries.clone();
+        next.remove(pos);
+        if self.active_split_id == id {
+            self.active_split_id = "inbox".to_string();
+        }
+        self.apply_and_persist_split_entries(next).is_ok()
+    }
+
     /// Marks the currently selected `Thread` as `Done` in SQLite and removes it from the list.
     pub fn mark_selected_done(&mut self, tx: Option<&mut Tx>) -> bool {
         if self.selected >= self.rows.len() {
             return false;
         }
         let removed = self.rows.remove(self.selected);
+        self.all_rows.retain(|r| {
+            !(r.account_id == removed.account_id && r.thread_key == removed.thread_key)
+        });
         let _ = self
             .store
             .mark_done(&removed.account_id, &removed.thread_key);
@@ -774,9 +1216,11 @@ impl NormieApp {
             return true;
         }
 
-        if !self.palette.open
-            && !self.key_help_open
-            && !ev.mods.cmd
+        if self.palette.open || self.key_help_open {
+            return false;
+        }
+
+        if !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt
             && matches!(&ev.key, Key::Text(t) if t == ",")
@@ -812,7 +1256,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let mut root = if let Some(open) = &state.reader {
         reader::view(state, open, palette)
     } else {
-        inbox::view(state, palette)
+        inbox::view(state, cx, palette)
     };
     if state.palette.open {
         root = root.child(palette::view(state, palette));

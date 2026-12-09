@@ -226,13 +226,13 @@ pub const DEFAULT_ACTIONS: &[ActionDef] = &[
     ActionDef {
         id: "split.next",
         name: "Next Split",
-        default_keys: &["Tab"],
+        default_keys: &["Tab", "]"],
         contexts: LIST_READER,
     },
     ActionDef {
         id: "split.prev",
         name: "Previous Split",
-        default_keys: &["Shift-Tab"],
+        default_keys: &["Shift-Tab", "["],
         contexts: LIST_READER,
     },
     ActionDef {
