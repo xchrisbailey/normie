@@ -1,8 +1,8 @@
 //! SQLite WAL single-writer actor and read-only worker connection with idle memory shrink.
 
 use crate::domain::{
-    AccountKind, Address, FlagChange, INBOX_LABEL, Mailbox, MailboxRole, RemoteHeader, RowTags,
-    SyncState, ThreadRow, thread_row_key,
+    AccountKind, Address, AttachmentInfo, FlagChange, INBOX_LABEL, Mailbox, MailboxRole,
+    RemoteHeader, RowTags, SyncState, ThreadMessage, ThreadRow, thread_row_key,
 };
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -401,6 +401,49 @@ impl Store {
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// Loads every message in a `Thread` (`account_id`, `thread_key`), oldest first,
+    /// including `image_senders` allowlist status.
+    pub fn thread_messages(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+    ) -> Result<Vec<ThreadMessage>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        self.with_reader(move |conn| query_thread_messages(conn, &account_id, &thread_key))
+    }
+
+    /// Permanently allows remote images for `address` (case-insensitive) in `image_senders`.
+    pub fn allow_images_from(&self, address: &str) -> Result<(), StoreError> {
+        let normalized = address.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        self.with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO image_senders(address) VALUES (?1) ON CONFLICT DO NOTHING",
+                params![normalized],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Returns whether `address` (case-insensitive) is in `image_senders`.
+    pub fn is_image_sender_allowed(&self, address: &str) -> Result<bool, StoreError> {
+        let normalized = address.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM image_senders WHERE address = ?1)",
+                params![normalized],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
         })
     }
 
@@ -1425,4 +1468,57 @@ fn put_bodies_tx(
             .collect(),
         inbox_changed,
     })
+}
+
+fn query_thread_messages(
+    conn: &Connection,
+    account_id: &str,
+    thread_key: &str,
+) -> rusqlite::Result<Vec<ThreadMessage>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.id, m.from_json, m.to_json, m.date, m.subject, b.text, b.html, b.attachments_json,
+                EXISTS (
+                    SELECT 1 FROM image_senders s
+                    WHERE s.address = lower(json_extract(m.from_json, '$.address'))
+                ) AS images_allowed
+         FROM messages m
+         LEFT JOIN bodies b ON b.message_id = m.id
+         WHERE m.account_id = ?1 AND m.thread_key = ?2
+         ORDER BY m.date ASC, m.id ASC",
+    )?;
+    let rows = stmt.query_map(params![account_id, thread_key], |r| {
+        let id: i64 = r.get(0)?;
+        let from_json: Option<String> = r.get(1)?;
+        let to_json: String = r.get(2)?;
+        let date: i64 = r.get(3)?;
+        let subject: String = r.get(4)?;
+        let text: Option<String> = r.get(5)?;
+        let html_raw: Option<String> = r.get(6)?;
+        let attachments_json: Option<String> = r.get(7)?;
+        let images_allowed: i64 = r.get(8)?;
+
+        let from: Option<Address> = from_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let to: Vec<Address> = serde_json::from_str(&to_json).unwrap_or_default();
+        let html = html_raw.filter(|h| !h.is_empty());
+        let attachments: Vec<AttachmentInfo> = attachments_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        Ok(ThreadMessage {
+            id,
+            from,
+            to,
+            date,
+            subject,
+            text,
+            html,
+            images_allowed: images_allowed != 0,
+            attachments,
+        })
+    })?;
+
+    rows.collect()
 }

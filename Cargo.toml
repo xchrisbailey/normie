@@ -4,6 +4,7 @@ members = [
     "crates/normie-core",
     "crates/normie-sync",
     "crates/normie-app",
+    "crates/normie-bundle",
 ]
 
 [workspace.package]

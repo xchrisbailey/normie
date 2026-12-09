@@ -1,16 +1,17 @@
 //! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
-//! `j`/`k` navigation, `Done` persistence, and headless `--tree` tooling.
+//! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
-use normie_core::config::{Appearance, ColorMode};
+use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
+use normie_core::themes::ThemeType;
 use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
@@ -109,6 +110,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
+    let init_settings_path = settings_path.clone();
+    let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
     let cred_store = Arc::new(RuneCredentialStore::memory());
@@ -121,17 +127,25 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 fake_account_id.to_string(),
                 "Sign-in expired or migration failed".to_string(),
             );
-            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
-                .expect("load NormieApp from seeded store")
-                .with_accounts(vec![Account {
-                    id: fake_account_id.to_string(),
-                    kind: AccountKind::Fake,
-                    email: "me@example.com".to_string(),
-                    status: AccountStatus::NeedsSignIn,
-                    identities: Vec::new(),
-                }])
-                .with_sign_in_errors(errors)
-                .with_credential_store(cred_store)
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(init_settings_path),
+                init_themes_dir,
+            )
+            .expect("load NormieApp from seeded store")
+            .with_accounts(vec![Account {
+                id: fake_account_id.to_string(),
+                kind: AccountKind::Fake,
+                email: "me@example.com".to_string(),
+                status: AccountStatus::NeedsSignIn,
+                identities: Vec::new(),
+            }])
+            .with_sign_in_errors(errors)
+            .with_credential_store(cred_store)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -230,6 +244,129 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("retried fake Account did not persist credential".to_string());
     }
 
+    // Verify Reader open (Enter on The Normie Weekly), Shadow DOM + CSP default blocking,
+    // `i` session unlock, `Shift+I` permanent sender allowlist, `Cmd+K` Palette + `?` KeyHelp
+    // overlays unmounting NativeView cleanly above Reader, and `Escape` close.
+    if rt.state.rows[0].subject != "The Normie Weekly" {
+        return Err(format!(
+            "expected first seeded thread to be 'The Normie Weekly', got '{}'",
+            rt.state.rows[0].subject
+        ));
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("pressing Enter on selected Thread must open Reader".to_string());
+    }
+    if rt.find("reader-bar").is_none()
+        || rt.find("reader-subject").is_none()
+        || rt.find("images-bar").is_none()
+        || rt.find("reader-webview").is_none()
+    {
+        return Err(
+            "Reader view missing expected chrome, images-bar, or reader-webview".to_string(),
+        );
+    }
+    if rt.native_views().len() != 1 {
+        return Err(format!(
+            "expected 1 NativeView when Reader is open, got {}",
+            rt.native_views().len()
+        ));
+    }
+    let snapshot_blocked = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot on open".to_string())?;
+    if !snapshot_blocked.contains("img-src data:; font-src data:")
+        || !snapshot_blocked.contains(r#"<template class="msg-html-template">"#)
+        || snapshot_blocked.contains("<script")
+        || snapshot_blocked.contains("tracker.example")
+        || snapshot_blocked.contains("javascript:")
+    {
+        return Err("Reader HTML snapshot failed default CSP / sanitization check".to_string());
+    }
+
+    // `i` unlocks remote images for active Thread and reloads CSP.
+    send_text(&mut rt, "i");
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after pressing 'i'".to_string());
+    }
+    let snapshot_after_i = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot after 'i'".to_string())?;
+    if !snapshot_after_i.contains("img-src data: https: http:")
+        || !snapshot_after_i.contains("tracker.example")
+    {
+        return Err("Reader HTML snapshot did not unlock remote images on 'i'".to_string());
+    }
+
+    // Move to next Thread with `j` and back to `The Normie Weekly` with `k`, then `Shift+I`.
+    send_text(&mut rt, "j");
+    if rt.state.selected != 1 {
+        return Err("pressing 'j' inside Reader must advance to next Thread".to_string());
+    }
+    send_text(&mut rt, "k");
+    if rt.state.selected != 0 || rt.find("images-bar").is_none() {
+        return Err(
+            "pressing 'k' back to The Normie Weekly must restore blocked images-bar".to_string(),
+        );
+    }
+    send_shift_text(&mut rt, "I");
+    if !rt
+        .state
+        .store
+        .is_image_sender_allowed("weekly@example.com")
+        .map_err(|e| format!("query image_senders: {e}"))?
+    {
+        return Err("Shift+I must persist sender in image_senders SQLite table".to_string());
+    }
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after Shift+I permanent sender allow".to_string());
+    }
+
+    // `Cmd+K` opens central Command Palette modal above Reader, unmounting NativeView so typing works cleanly.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open
+        || rt.find("palette-modal").is_none()
+        || rt.find("palette-input").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("Cmd+K above Reader must open palette and unmount NativeView".to_string());
+    }
+    send_text(&mut rt, "b");
+    send_text(&mut rt, "a");
+    if rt.state.palette.query.text != "ba" {
+        return Err(format!(
+            "typing into central palette above Reader failed, got '{}'",
+            rt.state.palette.query.text
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.native_views().len() != 1 {
+        return Err("Escape must close palette and restore Reader NativeView".to_string());
+    }
+
+    // `?` Key Help overlay above Reader also unmounts NativeView and restores it on Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open
+        || rt.find("key-help-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'?' above Reader must open Key Help and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.native_views().len() != 1 {
+        return Err("Escape must close Key Help and restore Reader NativeView".to_string());
+    }
+
+    // Escape closes Reader back to Unified Inbox.
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
+        return Err("Escape inside Reader must return to Unified Inbox".to_string());
+    }
+
     // Verify j / k / Up / Down navigation.
     if rt.state.selected != 0 {
         return Err("initial selection must be 0".to_string());
@@ -283,6 +420,41 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .any(|r| r.account_id == second_account_id && r.thread_key == second_thread_key)
     {
         return Err("Done thread still present in NormieApp state".to_string());
+    }
+
+    // Verify Appearance settings, grouped Themes, diagonal split preview tiles, and 3-way Color Mode.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings button: {e}"))?;
+    if !rt.state.settings_open || rt.find("settings-panel").is_none() {
+        return Err("settings-panel did not open".to_string());
+    }
+    if rt.find("theme-preview-catppuccin").is_none() {
+        return Err("missing diagonal split theme-preview-catppuccin tile".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click settings-mode-light: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click theme-tile-catppuccin: {e}"))?;
+    if rt.state.active_theme(true).theme.id != "catppuccin-latte" {
+        return Err(format!(
+            "expected catppuccin-latte in Light mode, got {}",
+            rt.state.active_theme(true).theme.id
+        ));
+    }
+    // Single-look dark theme renders dark while preserving saved ColorMode::Light
+    rt.try_click("theme-tile-dracula")
+        .map_err(|e| format!("click theme-tile-dracula: {e}"))?;
+    if rt.state.color_mode != ColorMode::Light
+        || rt.state.active_theme(false).theme.theme_type != ThemeType::Dark
+    {
+        return Err(
+            "single-look theme must render in its look without mutating saved ColorMode"
+                .to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.settings_open {
+        return Err("Escape must close Settings panel".to_string());
     }
 
     // Verify Cmd+K Command Palette open, fuzzy filter, arrow & j/k selection, Escape, and Enter execution.
@@ -406,6 +578,13 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
 
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {
+        return Err(format!(
+            "settings.json did not persist theme/color_mode across restart: {persisted_settings:?}"
+        ));
+    }
+
     let reopened = Store::open(&tmp.db).map_err(|e| format!("reopen smoke store: {e}"))?;
     let persisted = reopened
         .unified_inbox(100)
@@ -442,9 +621,17 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let handle = app.handle();
     configure_app_menus(app, &actions)
         .init(move || {
-            NormieApp::from_store(reopened, Appearance::default(), ColorMode::System)
-                .expect("load NormieApp for --tree")
-                .with_app_handle(handle)
+            NormieApp::with_config(
+                reopened,
+                Vec::new(),
+                persisted_settings.appearance,
+                persisted_settings.color_mode,
+                persisted_settings.theme,
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("load NormieApp for --tree")
+            .with_app_handle(handle)
         })
         .args([
             "--script".to_string(),

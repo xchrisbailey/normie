@@ -1,6 +1,7 @@
 //! Central command dispatch, Rune key-event mapping, `keymap.json` reload, and native macOS menus.
 
 use crate::app::NormieApp;
+use crate::ui::settings::SettingsTab;
 use normie_core::config::ColorMode;
 use normie_core::keymap::{APP_SECTION, Context, ResolvedAction, is_action_id, menu_sections};
 use rune::{App, ColorScheme, Key, KeyEvent, MenuError, MenuItem, Shortcut, Tx};
@@ -224,11 +225,11 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
     }
 
     let handled = match id {
-        "list.down" | "reader.next" => {
+        "list.down" => {
             app.move_selection(1, tx);
             true
         }
-        "list.up" | "reader.prev" => {
+        "list.up" => {
             app.move_selection(-1, tx);
             true
         }
@@ -242,6 +243,33 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             }
             true
         }
+        "list.open" => app.open_selected_thread(tx),
+        "reader.next" => {
+            app.move_selection(1, tx);
+            true
+        }
+        "reader.prev" => {
+            app.move_selection(-1, tx);
+            true
+        }
+        "reader.pageDown" => {
+            app.reader_host.scroll_page(1);
+            true
+        }
+        "reader.pageUp" => {
+            app.reader_host.scroll_page(-1);
+            true
+        }
+        "reader.images" => app.load_reader_images(false),
+        "reader.imagesAlways" => app.load_reader_images(true),
+        "reader.close" => {
+            app.close_reader(tx);
+            true
+        }
+        "compose.reply" => {
+            app.trigger_reply();
+            true
+        }
         "thread.done" => app.mark_selected_done(tx),
         "palette.open" => {
             app.toggle_palette(tx);
@@ -251,8 +279,14 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.toggle_key_help(tx);
             true
         }
+        "settings.open" => {
+            app.close_overlays(tx);
+            app.open_settings(SettingsTab::Appearance);
+            true
+        }
         "go.inbox" => {
             app.close_overlays(tx.as_deref_mut());
+            app.close_reader(tx.as_deref_mut());
             app.select_index(0, tx);
             true
         }
@@ -286,7 +320,11 @@ pub fn color_scheme_of(mode: ColorMode) -> ColorScheme {
     }
 }
 
-/// Returns the active [`Context`] for `NormieApp` (currently always `List` until Reader/Composer land).
-pub fn active_context(_app: &NormieApp) -> Context {
-    Context::List
+/// Returns the active [`Context`] for `NormieApp` (`Reader` when a `Thread` is open, else `List`).
+pub fn active_context(app: &NormieApp) -> Context {
+    if app.reader.is_some() {
+        Context::Reader
+    } else {
+        Context::List
+    }
 }

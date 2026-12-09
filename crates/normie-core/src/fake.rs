@@ -202,6 +202,16 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
         let weekly_uid = (count + 1) as i64;
         let weekly_date = now_ms + 1000;
         let weekly_text = "Hello from Normie. This is an HTML newsletter.";
+        let weekly_html = concat!(
+            "<style>h1 { color: #d20f39 }</style>\n",
+            "<h1>Hello from Normie</h1>\n",
+            "<p>This is an <b>HTML</b> newsletter. ",
+            "<a href=\"https://example.com/read\">Read more</a> or ",
+            "<a href=\"javascript:alert(1)\">do not click</a>.</p>\n",
+            "<img src=\"https://tracker.example/open.gif\" width=\"1\" height=\"1\">\n",
+            "<script>document.title = \"pwned\"</script>",
+        );
+        let weekly_attachments = r#"[{"index":1,"filename":"agenda.txt","contentType":"text/plain","size":16}]"#;
         let weekly_raw = "Subject: The Normie Weekly\r\nFrom: Normie Weekly <weekly@example.com>\r\nList-Unsubscribe: <https://example.com/unsubscribe>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from Normie. This is an HTML newsletter.";
         tx.execute(
             "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
@@ -218,8 +228,14 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
         )?;
         let weekly_msg_id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO bodies(message_id, raw, text) VALUES (?1, ?2, ?3)",
-            params![weekly_msg_id, weekly_raw.as_bytes(), weekly_text],
+            "INSERT INTO bodies(message_id, raw, text, html, attachments_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                weekly_msg_id,
+                weekly_raw.as_bytes(),
+                weekly_text,
+                weekly_html,
+                weekly_attachments,
+            ],
         )?;
         threads.push(ThreadAcc {
             thread_key: "t-weekly".to_string(),
