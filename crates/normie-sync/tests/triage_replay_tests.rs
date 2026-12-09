@@ -1,3 +1,4 @@
+use normie_core::current_epoch_ms as now_ms;
 use normie_core::domain::{AccountKind, PendingStatus, ThreadAction, thread_row_key};
 use normie_core::store::{DELETE_HOLD_MS, MAX_REJECTIONS, Store};
 use normie_sync::imap_provider::{
@@ -8,7 +9,7 @@ use normie_sync::sync_engine::{ChangeRollbackNotice, SyncEngine, SyncEngineConfi
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 static SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -32,13 +33,6 @@ impl Drop for TempDb {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
 }
 
 fn sample_rfc5322(from: &str, to: &str, subject: &str, msg_id: &str, body: &str) -> Vec<u8> {

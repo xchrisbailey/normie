@@ -1,4 +1,5 @@
 use normie_core::credentials::{CredentialStore, InMemoryCredentialStore, account_service_name};
+use normie_core::current_epoch_ms as now_ms;
 use normie_core::domain::{AccountKind, AccountStatus};
 use normie_core::safe_storage::{
     AccountIdentityRecord, AccountRecord, AccountSecretPayload, ElectronAccountStatus,
@@ -14,7 +15,7 @@ use normie_sync::oauth::OAuthTokenSet;
 use normie_sync::sync_engine::{SyncEngineConfig, SyncObserver};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -138,13 +139,6 @@ impl Drop for MockSmtpServer {
             let _ = tx.send(());
         }
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
 }
 
 #[test]

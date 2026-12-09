@@ -23,7 +23,7 @@ pub const DEFAULT_FIXTURE_DB: &str = "bench/.fixtures/store-100k.sqlite";
 /// Default message count when running `--smoke` or `--generate-synthetic` without `--messages`.
 pub const DEFAULT_SYNTHETIC_MESSAGES: usize = 1_500;
 /// Result limit passed to [`Store::search`] during the FTS5 search benchmark.
-pub const SEARCH_LIMIT: usize = 100;
+pub const BENCH_SEARCH_LIMIT: usize = 100;
 /// Maximum number of store-derived text queries mixed into the search benchmark.
 const MAX_DERIVED_SEARCH_QUERIES: usize = 4;
 
@@ -69,7 +69,7 @@ impl BenchConfig {
             palette_iters: 20,
             thread_open_steps: 30,
             triage_done_steps: 30,
-            search_iters: 20,
+            search_iters: 30,
             idle_shrink_after: Duration::from_millis(500),
             settle_wait: Duration::from_millis(650),
             json: false,
@@ -90,7 +90,7 @@ impl BenchConfig {
             palette_iters: 6,
             thread_open_steps: 10,
             triage_done_steps: 10,
-            search_iters: 10,
+            search_iters: 16,
             idle_shrink_after: Duration::from_millis(150),
             settle_wait: Duration::from_millis(250),
             json: false,
@@ -274,19 +274,23 @@ fn push_unique(list: &mut Vec<String>, token: String) {
     }
 }
 
-/// Builds the search benchmark query pool.
+/// Builds the search benchmark query pool mirroring Electron's `searchMs` mix.
 ///
-/// Text terms are derived from the loaded `ThreadRow`s (subject, sender, and snippet fallback) so
-/// every query matches the FTS5 index of whatever store is benchmarked — synthetic or a real
-/// fixture — while the standard operators mirror the Electron `searchMs` query mix.
-///
-/// `has:attachment` is deliberately excluded: it is a correlated messages/bodies `EXISTS` scan
-/// (~74 ms and 0 hits at 100k messages) rather than FTS5 work, so it would dominate this budget.
+/// Covers common/rare words, multi-word AND queries, quoted `subject:"..."` phrases, `from:` /
+/// `is:unread` operators, and a deliberate no-match term (`zzzz`). Text terms are derived from
+/// loaded `ThreadRow`s so the mix exercises the FTS5 index on both synthetic and real fixtures.
 fn build_search_queries(rows: &[ThreadRow]) -> Vec<String> {
     let mut subject_tokens: Vec<String> = Vec::new();
     let mut sender_tokens: Vec<String> = Vec::new();
+    let mut subject_phrase: Option<String> = None;
     for row in rows.iter().take(64) {
-        for token in search_tokens(&row.subject) {
+        let tokens = search_tokens(&row.subject);
+        if subject_phrase.is_none()
+            && let [first, second, ..] = tokens.as_slice()
+        {
+            subject_phrase = Some(format!("{first} {second}"));
+        }
+        for token in tokens {
             push_unique(&mut subject_tokens, token);
         }
         for token in search_tokens(&row.from) {
@@ -303,8 +307,10 @@ fn build_search_queries(rows: &[ThreadRow]) -> Vec<String> {
     }
 
     let mut queries: Vec<String> = Vec::new();
-    // Two subject terms from one row keep the free-text AND semantics returning hits.
-    if let [first, second, ..] = subject_tokens.as_slice() {
+    if let Some(phrase) = &subject_phrase {
+        queries.push(phrase.clone());
+        queries.push(format!("subject:\"{phrase}\""));
+    } else if let [first, second, ..] = subject_tokens.as_slice() {
         queries.push(format!("{first} {second}"));
     }
     for token in subject_tokens.iter().take(MAX_DERIVED_SEARCH_QUERIES) {
@@ -494,21 +500,21 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     // Warm every query once so cold page-cache / connection setup does not skew the samples,
     // matching the frame warm-up above.
     for query in &search_queries {
-        let _ = store.search(query, None, SEARCH_LIMIT)?;
+        let _ = store.search(query, None, BENCH_SEARCH_LIMIT)?;
     }
-    let search_iters = config.search_iters;
+    let search_iters = config.search_iters.max(1);
     let mut search_ms = Vec::with_capacity(search_iters);
     let mut search_matches = 0usize;
     for i in 0..search_iters {
         let query = &search_queries[i % search_queries.len()];
         let t0 = Instant::now();
-        let hits = store.search(query, None, SEARCH_LIMIT)?;
+        let hits = store.search(query, None, BENCH_SEARCH_LIMIT)?;
         search_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         search_matches += hits.len();
     }
-    if search_iters > 0 && search_ms.is_empty() {
+    if search_matches == 0 {
         return Err(BenchError::Precondition(
-            "FTS5 search benchmark produced no samples".to_string(),
+            "FTS5 search benchmark returned zero matches across all queries".to_string(),
         ));
     }
 

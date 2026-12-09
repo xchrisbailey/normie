@@ -179,6 +179,20 @@ fn check_limit(
     }
 }
 
+fn check_stats(name: &str, stats: &LatencyStats, limit: f64, unit_detail: String) -> BudgetCheck {
+    check_limit(
+        name,
+        stats.p95_ms,
+        limit,
+        "ms",
+        format!(
+            "p50 {:.2}, p95 {:.2}, max {:.2} ms ({unit_detail})",
+            stats.p50_ms, stats.p95_ms, stats.max_ms
+        ),
+        Some(stats.samples),
+    )
+}
+
 /// Evaluates every performance budget against `report`, returning individual checks and overall pass.
 pub fn evaluate_budgets(report: &BenchReport, budgets: &PerfBudgets) -> (Vec<BudgetCheck>, bool) {
     let checks = vec![
@@ -196,105 +210,53 @@ pub fn evaluate_budgets(report: &BenchReport, budgets: &PerfBudgets) -> (Vec<Bud
             ),
             Some(report.cold_start.samples_ms.len()),
         ),
-        check_limit(
+        check_stats(
             "key_move_p95_ms",
-            report.interactive.key_move.p95_ms,
+            &report.interactive.key_move,
             budgets.key_move_p95_ms,
-            "ms",
-            format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames)",
-                report.interactive.key_move.p50_ms,
-                report.interactive.key_move.p95_ms,
-                report.interactive.key_move.max_ms,
-                report.interactive.key_move.samples
-            ),
-            Some(report.interactive.key_move.samples),
+            format!("{} frames", report.interactive.key_move.samples),
         ),
-        check_limit(
+        check_stats(
             "split_switch_p95_ms",
-            report.interactive.split_switch.p95_ms,
+            &report.interactive.split_switch,
             budgets.split_switch_p95_ms,
-            "ms",
-            format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames)",
-                report.interactive.split_switch.p50_ms,
-                report.interactive.split_switch.p95_ms,
-                report.interactive.split_switch.max_ms,
-                report.interactive.split_switch.samples
-            ),
-            Some(report.interactive.split_switch.samples),
+            format!("{} frames", report.interactive.split_switch.samples),
         ),
-        check_limit(
+        check_stats(
             "account_filter_p95_ms",
-            report.interactive.account_filter.p95_ms,
+            &report.interactive.account_filter,
             budgets.account_filter_p95_ms,
-            "ms",
-            format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames)",
-                report.interactive.account_filter.p50_ms,
-                report.interactive.account_filter.p95_ms,
-                report.interactive.account_filter.max_ms,
-                report.interactive.account_filter.samples
-            ),
-            Some(report.interactive.account_filter.samples),
+            format!("{} frames", report.interactive.account_filter.samples),
         ),
-        check_limit(
+        check_stats(
             "palette_p95_ms",
-            report.interactive.palette.p95_ms,
+            &report.interactive.palette,
             budgets.palette_p95_ms,
-            "ms",
-            format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames)",
-                report.interactive.palette.p50_ms,
-                report.interactive.palette.p95_ms,
-                report.interactive.palette.max_ms,
-                report.interactive.palette.samples
-            ),
-            Some(report.interactive.palette.samples),
+            format!("{} frames", report.interactive.palette.samples),
         ),
-        check_limit(
+        check_stats(
             "thread_open_p95_ms",
-            report.interactive.thread_open.p95_ms,
+            &report.interactive.thread_open,
             budgets.thread_open_p95_ms,
-            "ms",
             format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames, {} prefetch hits)",
-                report.interactive.thread_open.p50_ms,
-                report.interactive.thread_open.p95_ms,
-                report.interactive.thread_open.max_ms,
-                report.interactive.thread_open.samples,
-                report.interactive.thread_open_cache_hits
+                "{} frames, {} prefetch hits",
+                report.interactive.thread_open.samples, report.interactive.thread_open_cache_hits
             ),
-            Some(report.interactive.thread_open.samples),
         ),
-        check_limit(
+        check_stats(
             "triage_done_p95_ms",
-            report.interactive.triage_done.p95_ms,
+            &report.interactive.triage_done,
             budgets.triage_done_p95_ms,
-            "ms",
-            format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} frames)",
-                report.interactive.triage_done.p50_ms,
-                report.interactive.triage_done.p95_ms,
-                report.interactive.triage_done.max_ms,
-                report.interactive.triage_done.samples
-            ),
-            Some(report.interactive.triage_done.samples),
+            format!("{} frames", report.interactive.triage_done.samples),
         ),
-        check_limit(
+        check_stats(
             "search_p95_ms",
-            report.interactive.search.p95_ms,
+            &report.interactive.search,
             budgets.search_p95_ms,
-            "ms",
             format!(
-                "p50 {:.2}, p95 {:.2}, max {:.2} ms ({} queries, {} matches)",
-                report.interactive.search.p50_ms,
-                report.interactive.search.p95_ms,
-                report.interactive.search.max_ms,
-                report.interactive.search.samples,
-                report.interactive.search_matches
+                "{} queries, {} matches",
+                report.interactive.search.samples, report.interactive.search_matches
             ),
-            Some(report.interactive.search.samples),
         ),
         check_limit(
             "settled_memory_mb",
