@@ -177,6 +177,7 @@ function Inbox({ core }: { core: CoreClient | null }) {
   /** Messages scheduled with Send Later, fetched when the palette opens. */
   const [scheduled, setScheduled] = useState<Array<ScheduledSummary>>([]);
   const setNote = note;
+  const checkSeq = useRef(0);
   const pickTheme = (id: string) => void chooseTheme({ mode: 'fixed', id }).then((t) => setNote(`Theme: ${t.theme.name}`));
   // Following the system keeps the light and dark pair already chosen, or Normie's own.
   const followSystem = () => void chooseTheme(theme.choice.mode === 'system' ? theme.choice : DEFAULT_CHOICE).then(() => setNote('Theme follows the system'));
@@ -484,8 +485,20 @@ function Inbox({ core }: { core: CoreClient | null }) {
       move(() => 0);
     },
     'mail.check': () => {
-      window.normie.checkMail();
+      const seq = ++checkSeq.current;
       setNote('Checking for new mail');
+      void window.normie.checkMail().then((r) => {
+        if (seq !== checkSeq.current) {
+          return;
+        }
+        if (r.failed > 0 && r.newMail === 0) {
+          setNote("Couldn't check for new mail");
+        } else if (r.newMail > 0) {
+          setNote(r.newMail === 1 ? '1 new message' : `${r.newMail} new messages`);
+        } else {
+          setNote('Up to date');
+        }
+      });
     },
     'thread.done': () => triage({ type: 'done' }, () => null),
     'thread.delete': () => triage({ type: 'delete' }, () => null),

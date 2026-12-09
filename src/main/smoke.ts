@@ -971,14 +971,15 @@ async function smokeKeys(w: BrowserWindow, ctx: SmokeContext) {
   await press('Escape');
   const keyHelp = helpText.includes('Snooze') && helpText.includes('Composer') && !(await d.js<boolean>(`!!document.querySelector('.key-help')`));
 
-  // Cmd-Shift-N asks the sync process to check every server now, and says so; the menu item does the same.
+  // Cmd-Shift-N asks the sync process to check every server now, and reports when it finishes; the menu item does the same.
   const pollsBefore = ctx.polls();
   await press('N', 1, ['meta', 'shift']);
+  await d.until(`document.querySelector('.toast-title')?.textContent === 'Up to date'`, 3000);
   const checkNote = await d.js<string>(`document.querySelector('.toast-title')?.textContent ?? ''`);
   const pollsByKey = ctx.polls() - pollsBefore;
   await d.menuAction('mail.check');
   const pollsByMenu = ctx.polls() - pollsBefore - pollsByKey;
-  const checkMail = checkNote === 'Checking for new mail' && pollsByKey === 1 && pollsByMenu === 1;
+  const checkMail = checkNote === 'Up to date' && pollsByKey === 1 && pollsByMenu === 1;
 
   // Closing the window keeps Normie running: the window hides, the page still answers, the menu bar item stays.
   w.close();

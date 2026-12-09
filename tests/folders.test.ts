@@ -67,7 +67,7 @@ describe('folder servers', () => {
     c.engine.startLive();
     p.deliver({ subject: 'Re: Trip', messageId: '<b@x>', inReplyTo: '<a@x>', date: NOW - HOUR }, 'Sent Messages');
     const pass = c.engine.nextPass();
-    c.engine.pollNow();
+    void c.engine.pollNow();
     await pass;
     expect(await rows(c)).toEqual([['Trip', 2]]);
   });

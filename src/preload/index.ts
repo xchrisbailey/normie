@@ -3,7 +3,7 @@
 import { contextBridge, ipcRenderer, webFrame } from 'electron';
 import type { Appearance } from '../core/appearance';
 import type { Prefs } from '../core/prefs';
-import type { UpdateState } from '../core/types';
+import type { MailCheckResult, UpdateState } from '../core/types';
 import type { ActiveTheme, ThemeChoice, ThemeList } from '../core/vscode-theme';
 
 ipcRenderer.on('core-port', (e) => window.postMessage('normie:core-port', '*', e.ports));
@@ -81,7 +81,7 @@ contextBridge.exposeInMainWorld('normie', {
   loginItem: (): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:get'),
   setLoginItem: (on: boolean): Promise<{ on: boolean; packaged: boolean }> => ipcRenderer.invoke('login-item:set', on),
   /** Ask every Account's server for changes now, as coming back to the window does. */
-  checkMail: () => ipcRenderer.send('mail:check'),
+  checkMail: (): Promise<MailCheckResult> => ipcRenderer.invoke('mail:check'),
   /** Where updating Normie stands, and its changes. */
   updateState: (): Promise<UpdateState> => ipcRenderer.invoke('update:get'),
   onUpdateState: (fn: (s: UpdateState) => void) => {

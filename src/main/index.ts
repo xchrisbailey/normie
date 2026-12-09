@@ -27,6 +27,7 @@ import { AccountSetupError } from './auth/password-accounts';
 import type { PasswordAccountInput } from './auth/password-accounts';
 import { verifyPasswordAccount } from './auth/verify';
 import { BUDGETS } from '../core/budgets';
+import type { MailCheckResult } from '../core/types';
 import { mergeKeymap } from '../renderer/commands/keymap';
 import { APP_SECTION, menuSections } from '../renderer/commands/menu';
 import type { MenuEntry } from '../renderer/commands/menu';
@@ -62,6 +63,24 @@ let syncProc: UtilityProcess | undefined;
 let win: BrowserWindow | undefined;
 /** Times the sync process was asked to check for changes, for smoke. */
 let polls = 0;
+let nextPollId = 1;
+const pollWaiters = new Map<number, (r: MailCheckResult) => void>();
+
+type PollDoneMessage = { type: 'poll-done'; id: number } & MailCheckResult;
+
+const isPollDone = (v: unknown): v is PollDoneMessage =>
+  typeof v === 'object' &&
+  v !== null &&
+  'type' in v &&
+  v.type === 'poll-done' &&
+  'id' in v &&
+  typeof v.id === 'number' &&
+  'accounts' in v &&
+  typeof v.accounts === 'number' &&
+  'newMail' in v &&
+  typeof v.newMail === 'number' &&
+  'failed' in v &&
+  typeof v.failed === 'number';
 
 let updater: Updater | undefined;
 /** Smoke's own update feed, which it switches between "up to date" and "an update that won't download". */
@@ -71,6 +90,19 @@ let smokeFeed: StubUpdateFeed | undefined;
 function pollSync() {
   polls++;
   syncProc?.postMessage({ type: 'poll' });
+}
+
+/** Ask every Account's engine to check now and wait until headers are pulled. */
+function checkMailNow(): Promise<MailCheckResult> {
+  polls++;
+  if (!syncProc) {
+    return Promise.resolve({ accounts: 0, newMail: 0, failed: 0 });
+  }
+  const id = nextPollId++;
+  return new Promise<MailCheckResult>((resolve) => {
+    pollWaiters.set(id, resolve);
+    syncProc?.postMessage({ type: 'poll', id });
+  });
 }
 
 function dbPath() {
@@ -166,11 +198,27 @@ function startSync() {
   serve(mainPortChannel(mainSync.port1), { accessToken: (id: string) => accounts.accessToken(id), password: (id: string) => accounts.password(id) });
   syncProc.postMessage({ type: 'main-port' }, [mainSync.port2]);
   syncProc.postMessage({ type: 'accounts', accounts: syncAccounts() });
+  syncProc.on('message', (msg: unknown) => {
+    if (!isPollDone(msg)) {
+      return;
+    }
+    const resolve = pollWaiters.get(msg.id);
+    if (resolve) {
+      pollWaiters.delete(msg.id);
+      resolve({ accounts: msg.accounts, newMail: msg.newMail, failed: msg.failed });
+    }
+  });
   watchExit('sync', syncProc);
 }
 
 function watchExit(name: string, proc: UtilityProcess) {
   proc.on('exit', (code) => {
+    if (name === 'sync') {
+      for (const resolve of pollWaiters.values()) {
+        resolve({ accounts: 0, newMail: 0, failed: 1 });
+      }
+      pollWaiters.clear();
+    }
     if (code !== 0 && !quitting) {
       logError(`[main] ${name} process exited with ${code}`);
     }
@@ -596,7 +644,7 @@ ipcMain.on('notify', (_e, n: { key: string; title: string; body: string }) => {
   note.show();
 });
 
-ipcMain.on('mail:check', pollSync);
+ipcMain.handle('mail:check', checkMailNow);
 
 ipcMain.handle('update:get', (): UpdateState => updater?.state() ?? { type: 'idle' });
 ipcMain.handle('update:check', async (): Promise<UpdateState> => {
