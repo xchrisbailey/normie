@@ -2,11 +2,16 @@
 //! `j`/`k` navigation, `Done` persistence, and headless `--tree` tooling.
 
 use crate::app::{NormieApp, app_spec};
+use crate::credentials::RuneCredentialStore;
 use normie_core::config::{Appearance, ColorMode};
+use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::store::Store;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -78,10 +83,28 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
 
+    let fake_account_id = "fake:me@example.com";
+    let cred_store = Arc::new(RuneCredentialStore::memory());
+    let cred_store_check = Arc::clone(&cred_store);
+
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
+            let mut errors = BTreeMap::new();
+            errors.insert(
+                fake_account_id.to_string(),
+                "Sign-in expired or migration failed".to_string(),
+            );
             NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
                 .expect("load NormieApp from seeded store")
+                .with_accounts(vec![Account {
+                    id: fake_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::NeedsSignIn,
+                    identities: Vec::new(),
+                }])
+                .with_sign_in_errors(errors)
+                .with_credential_store(cred_store)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -126,6 +149,29 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let a11y = rt.accessibility_json().to_string();
     if !a11y.contains("Unified Inbox") {
         return Err("accessibility tree missing 'Unified Inbox'".to_string());
+    }
+
+    // Verify fake-Account needs-sign-in banner and retry affordance in rune-headless.
+    let retry_key = format!("retry-sign-in-{fake_account_id}");
+    if rt.find("needs-sign-in-banner").is_none() || rt.find(&retry_key).is_none() {
+        return Err("missing needs-sign-in-banner or retry button for fake Account".to_string());
+    }
+    if !a11y.contains("Sign in again") {
+        return Err("accessibility tree missing 'Sign in again' retry affordance".to_string());
+    }
+    rt.click(&retry_key);
+    if rt.state.accounts[0].status != AccountStatus::Connected {
+        return Err("clicking fake-Account retry must transition status to Connected".to_string());
+    }
+    if rt.find("needs-sign-in-banner").is_some() {
+        return Err("needs-sign-in-banner should disappear after successful retry".to_string());
+    }
+    if cred_store_check
+        .read(&account_service_name(fake_account_id))
+        .map_err(|e| format!("read retried credential: {e}"))?
+        .is_none()
+    {
+        return Err("retried fake Account did not persist credential".to_string());
     }
 
     // Verify j / k / Up / Down navigation.
