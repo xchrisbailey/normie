@@ -80,6 +80,15 @@ fn build_mime_omits_bcc_header_and_populates_full_envelope_and_reply_headers() {
     let parsed = MessageParser::default().parse(&built.raw).unwrap();
     assert_eq!(parsed.subject(), Some("Markdown + Bcc test"));
     assert_eq!(parsed.message_id(), Some("msg-123@example.com"));
+    assert_eq!(
+        parsed.in_reply_to().and_then(|l| l.iter().next()),
+        Some("parent@example.com")
+    );
+    let refs: Vec<&str> = parsed
+        .references()
+        .map(|l| l.iter().collect())
+        .unwrap_or_default();
+    assert_eq!(refs, vec!["root@example.com", "parent@example.com"]);
     assert!(
         parsed
             .body_html(0)
@@ -135,6 +144,16 @@ async fn smtp_delivers_xoauth2_and_bcc_envelope_without_leaking_bcc_header() {
     let wire_data = String::from_utf8_lossy(&captured.raw_data);
     assert!(!wire_data.to_ascii_lowercase().contains("bcc:"));
     assert!(!wire_data.contains("bcc-secret@example.com"));
+    let parsed_wire = MessageParser::default().parse(&captured.raw_data).unwrap();
+    assert_eq!(
+        parsed_wire.in_reply_to().and_then(|l| l.iter().next()),
+        Some("parent@example.com")
+    );
+    let wire_refs: Vec<&str> = parsed_wire
+        .references()
+        .map(|l| l.iter().collect())
+        .unwrap_or_default();
+    assert_eq!(wire_refs, vec!["root@example.com", "parent@example.com"]);
 }
 
 #[tokio::test]

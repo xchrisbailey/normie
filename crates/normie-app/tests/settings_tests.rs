@@ -3,7 +3,9 @@ use normie_app::ui::settings::SettingsTab;
 use normie_core::config::{
     Appearance, ColorMode, Density, FontChoice, FontFamily, load_settings_or_default,
 };
+use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+use normie_core::safe_storage::read_accounts_file;
 use normie_core::store::Store;
 use normie_core::themes::ThemeType;
 use rune::{App, Env, Key, KeyEvent, Mods};
@@ -225,4 +227,137 @@ fn live_watcher_reloads_settings_and_user_themes_into_normie_app() {
     // Single-look light user theme renders light even when ColorMode is Dark
     assert_eq!(app.active_theme(true).theme.id, "sunrise");
     assert_eq!(app.active_theme(true).theme.theme_type, ThemeType::Light);
+}
+
+#[test]
+fn settings_accounts_tab_creates_reorders_edits_removes_and_persists_identities() {
+    let tmp = TempAppDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+    let accounts_path = tmp.dir.join("accounts.json");
+    let accounts_path_init = accounts_path.clone();
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init NormieApp")
+            .with_accounts(vec![Account {
+                id: "fake:me@example.com".to_string(),
+                kind: AccountKind::Fake,
+                email: "me@example.com".to_string(),
+                status: AccountStatus::Connected,
+                identities: Vec::new(),
+            }])
+            .with_accounts_path(accounts_path_init)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    click_key(&mut rt, "settings-open-btn");
+    click_key(&mut rt, "settings-tab-accounts");
+    assert_eq!(rt.state.settings_tab, SettingsTab::Accounts);
+    assert!(rt.find("account-row-fake:me@example.com").is_some());
+
+    // Open Identities editor for the Account.
+    click_key(&mut rt, "account-identities-btn-fake:me@example.com");
+    assert!(rt.find("identity-editor").is_some());
+
+    // Set display name on row 0 ("Primary")
+    click_key(&mut rt, "identity-name-0");
+    for ch in "Primary".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Add a second Identity and test validation error on bad email first.
+    click_key(&mut rt, "identity-add-btn");
+    click_key(&mut rt, "identity-address-1");
+    for ch in "not-an-email".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "identity-save-btn");
+    assert!(rt.find("identity-editor-error").is_some());
+
+    // Replace invalid address with valid secondary address and make it Default.
+    rt.state.identity_editor.as_mut().unwrap().rows[1].name =
+        rune::TextEdit::new("Work Alias");
+    rt.state.identity_editor.as_mut().unwrap().rows[1].address =
+        rune::TextEdit::new("work@custom.example");
+    rt.frame(1.0 / 60.0);
+
+    click_key(&mut rt, "identity-default-1");
+    click_key(&mut rt, "identity-save-btn");
+    assert!(rt.find("identity-editor").is_none());
+
+    // Verify in-memory Account identities + accounts.json persistence.
+    let idents = &rt.state.accounts[0].identities;
+    assert_eq!(idents.len(), 2);
+    assert_eq!(idents[0].address, "work@custom.example");
+    assert_eq!(idents[0].name.as_deref(), Some("Work Alias"));
+    assert_eq!(idents[1].address, "me@example.com");
+    assert_eq!(idents[1].name.as_deref(), Some("Primary"));
+
+    let disk_records = read_accounts_file(&accounts_path).unwrap();
+    assert_eq!(disk_records.len(), 1);
+    assert_eq!(disk_records[0].identities.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        disk_records[0].identities.as_ref().unwrap()[0].address,
+        "work@custom.example"
+    );
+
+    // Close Settings and open blank Compose -> defaults From to the new default Identity!
+    send_key(&mut rt, Key::Escape);
+    assert!(!rt.state.settings_open);
+    rt.key(KeyEvent {
+        key: Key::Text("c".to_string()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let c = rt.state.composer.as_ref().expect("blank composer");
+    assert_eq!(c.from.address, "work@custom.example");
+    assert_eq!(c.from.name.as_deref(), Some("Work Alias"));
+    send_key(&mut rt, Key::Escape);
+
+    // Reopen Settings -> Accounts -> Identities…, edit name and remove second identity.
+    click_key(&mut rt, "settings-open-btn");
+    click_key(&mut rt, "settings-tab-accounts");
+    click_key(&mut rt, "account-identities-btn-fake:me@example.com");
+    rt.state.identity_editor.as_mut().unwrap().rows[0].name =
+        rune::TextEdit::new("Work Updated");
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "identity-remove-1");
+    click_key(&mut rt, "identity-save-btn");
+
+    assert_eq!(rt.state.accounts[0].identities.len(), 1);
+    assert_eq!(
+        rt.state.accounts[0].identities[0].name.as_deref(),
+        Some("Work Updated")
+    );
+    let disk_after = read_accounts_file(&accounts_path).unwrap();
+    assert_eq!(disk_after[0].identities.as_ref().unwrap().len(), 1);
 }

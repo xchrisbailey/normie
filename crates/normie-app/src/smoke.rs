@@ -15,6 +15,7 @@ use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
+use normie_core::safe_storage::read_accounts_file;
 use normie_core::splits::load_splits_file;
 use normie_core::store::Store;
 use normie_core::themes::ThemeType;
@@ -303,7 +304,20 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
     const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
     let work_account_id = WORK_ACCOUNT_ID;
-    store
+    let w1_raw = concat!(
+        "From: CEO <ceo@acme.com>\r\n",
+        "Reply-To: CEO Office <ceo-replies@acme.com>\r\n",
+        "To: Alias <alias@acme.com>, Partner <partner@acme.com>\r\n",
+        "Cc: Work <work@acme.com>, Legal <legal@acme.com>\r\n",
+        "Subject: Board update\r\n",
+        "Message-ID: <board-1@acme.com>\r\n",
+        "References: <board-0@acme.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Please review the Q4 board deck.\r\n"
+    );
+    let w1_msg_id = store
         .with_writer(|conn| {
             let tx = conn.transaction()?;
             tx.execute(
@@ -320,14 +334,23 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 [WORK_ACCOUNT_ID],
             )?;
             tx.execute(
+                "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
+                 VALUES (?1, 'INBOX', 1, 'w-m1', 'w-1', '<board-1@acme.com>', 'Board update', '{\"name\":\"CEO\",\"address\":\"ceo@acme.com\"}', '[{\"name\":\"Alias\",\"address\":\"alias@acme.com\"},{\"name\":\"Partner\",\"address\":\"partner@acme.com\"}]', 1699990000000, '[]', '[\"\\\\Inbox\"]', 1, 1, 'Please review', 1, 0, 0)",
+                [WORK_ACCOUNT_ID],
+            )?;
+            let w1_msg_id = tx.last_insert_rowid();
+            tx.execute(
                 "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
                  VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
                 [WORK_ACCOUNT_ID],
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(w1_msg_id)
         })
         .map_err(|e| format!("seed second smoke account: {e}"))?;
+    store
+        .store_message_body_raw(w1_msg_id, w1_raw.as_bytes())
+        .map_err(|e| format!("store smoke w1 body: {e}"))?;
 
     let expected_rows = store
         .unified_inbox(100)
@@ -341,10 +364,12 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
+    let accounts_path = tmp.dir.join("accounts.json");
     let splits_path = tmp.dir.join("splits.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
+    let init_accounts_path = accounts_path.clone();
     let init_splits_path = splits_path.clone();
     let init_themes_dir = themes_dir.clone();
 
@@ -430,6 +455,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
                     identities: Vec::new(),
                 },
             ])
+            .with_accounts_path(init_accounts_path)
             .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
@@ -1186,6 +1212,129 @@ pub fn run_smoke_suite() -> Result<(), String> {
     if rt.state.composer.is_some() {
         return Err("Escape must close Composer".to_string());
     }
+
+    // Exercise Settings -> Accounts multi-Identity management and Reply (r), Reply All (a), Forward (f)
+    // with automatic secondary Identity selection and Composer Identity switcher.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Identities: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts settings tab: {e}"))?;
+    rt.try_click("account-identities-btn-fake:work@acme.com")
+        .map_err(|e| format!("open Identities editor for work account: {e}"))?;
+    rt.try_click("identity-add-btn")
+        .map_err(|e| format!("add second identity row: {e}"))?;
+    if let Some(ed) = rt.state.identity_editor.as_mut() {
+        ed.rows[1].name = rune::TextEdit::new("Work Alias");
+        ed.rows[1].address = rune::TextEdit::new("alias@acme.com");
+    }
+    rt.frame(1.0 / 60.0);
+    rt.try_click("identity-save-btn")
+        .map_err(|e| format!("save Identities: {e}"))?;
+    if rt.find("identity-editor").is_some() {
+        return Err("saving valid Identities must close identity-editor".to_string());
+    }
+    let saved_accounts =
+        read_accounts_file(&accounts_path).map_err(|e| format!("read accounts.json: {e}"))?;
+    if saved_accounts.len() != 1
+        || saved_accounts[0]
+            .identities
+            .as_ref()
+            .is_none_or(|ids| ids.len() != 2 || ids[1].address != "alias@acme.com")
+    {
+        return Err("accounts.json did not persist secondary Identity".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Filter to Account 2 (work@acme.com), where row 0 is 'w-1' addressed To: alias@acme.com.
+    send_text(&mut rt, "2");
+    if rt.state.rows.first().map(|r| r.thread_key.as_str()) != Some("w-1") {
+        return Err("expected w-1 as first row for Account 2 in smoke".to_string());
+    }
+    // Reply ('r') -> auto-selects secondary Identity alias@acme.com, populates Reply-To & threading headers.
+    send_text(&mut rt, "r");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'r' must open Reply Composer".to_string())?;
+        if c.title != "Reply"
+            || c.from.address != "alias@acme.com"
+            || c.to.text != "CEO Office <ceo-replies@acme.com>"
+            || c.subject.text != "Re: Board update"
+            || c.in_reply_to.as_deref() != Some("<board-1@acme.com>")
+            || c.references.as_deref()
+                != Some(
+                    [
+                        "<board-0@acme.com>".to_string(),
+                        "<board-1@acme.com>".to_string(),
+                    ]
+                    .as_slice(),
+                )
+        {
+            return Err(format!("Reply context mismatch in smoke: {c:?}"));
+        }
+    }
+    // Composer Identity switcher switches From manually.
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Composer Identity switcher: {e}"))?;
+    rt.try_click("composer-identity-option-1")
+        .map_err(|e| format!("pick primary work Identity: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "work@acme.com")
+    {
+        return Err("Composer Identity switcher did not switch From address".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Reply All ('a') -> includes Partner and Legal while excluding both owned Identities (work@ & alias@).
+    send_text(&mut rt, "a");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'a' must open Reply All Composer".to_string())?;
+        if c.title != "Reply All"
+            || c.from.address != "alias@acme.com"
+            || c.to.text != "CEO Office <ceo-replies@acme.com>, Partner <partner@acme.com>"
+            || c.cc.text != "Legal <legal@acme.com>"
+        {
+            return Err(format!("Reply All context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Forward ('f') from Reader -> blank recipients, Fwd: subject, forwarded block, no threading headers.
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("Enter must open w-1 in Reader".to_string());
+    }
+    send_text(&mut rt, "f");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'f' inside Reader must open Forward Composer".to_string())?;
+        if c.title != "Forward"
+            || !c.to.text.is_empty()
+            || !c.cc.text.is_empty()
+            || c.subject.text != "Fwd: Board update"
+            || c.in_reply_to.is_some()
+            || c.references.is_some()
+            || !c.body.text.contains("---------- Forwarded message ---------")
+            || !c.body.text.contains("Please review the Q4 board deck.")
+        {
+            return Err(format!("Forward context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    send_key(&mut rt, Key::Escape); // close Reader
+    send_text(&mut rt, "0"); // restore All Accounts filter
 
     let persisted_split_accounts = rt.state.split_accounts();
 

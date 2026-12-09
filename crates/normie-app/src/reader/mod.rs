@@ -68,7 +68,7 @@ pub fn classify_navigation_url(url: &str, is_initial_about_blank: bool) -> LinkD
 /// Whether a `keydown` inside `WKWebView` should be forwarded back to Rune instead of staying native.
 ///
 /// Leaves text selection, `Cmd+C`, and `Cmd+A` native in WebKit while forwarding Reader/app
-/// shortcuts (`j`, `k`, `i`, `I`, `e`, `r`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
+/// shortcuts (`j`, `k`, `i`, `I`, `e`, `r`, `a`, `Shift+R`, `f`, `c`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
 pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, alt: bool) -> bool {
     if ctrl || alt {
         return false;
@@ -79,10 +79,14 @@ pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, a
     if key == "Escape" || key == " " || key == "Space" {
         return true;
     }
-    if !shift && matches!(key, "j" | "k" | "i" | "e" | "r") {
+    if !shift && matches!(key, "j" | "k" | "i" | "e" | "r" | "a" | "f" | "c") {
         return true;
     }
-    if key == "I" || (shift && key.eq_ignore_ascii_case("i")) {
+    if key == "I"
+        || (shift && key.eq_ignore_ascii_case("i"))
+        || key == "R"
+        || (shift && key.eq_ignore_ascii_case("r"))
+    {
         return true;
     }
     false
@@ -224,8 +228,9 @@ pub const USER_BRIDGE_JS: &str = r#"(() => {
       k === 'Escape' ||
       k === ' ' ||
       k === 'I' ||
-      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 'r')) ||
-      (e.shiftKey && k.toLowerCase() === 'i');
+      k === 'R' ||
+      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 'r' || k === 'a' || k === 'f' || k === 'c')) ||
+      (e.shiftKey && (k.toLowerCase() === 'i' || k.toLowerCase() === 'r'));
     if (isReaderKey) {
       e.preventDefault();
       post({

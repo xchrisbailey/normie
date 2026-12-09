@@ -10,7 +10,7 @@ use crate::ui::palette::{self, PaletteState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
 use crate::ui::{
-    composer::{self, ComposerFocus, ComposerState},
+    composer::{self, ComposerState},
     inbox, key_help, reader,
 };
 use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
@@ -19,14 +19,16 @@ use normie_core::config::{
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
-    Account, AccountId, AccountKind, AccountStatus, Address, OutboxItem, OutboxState, ThreadRow,
-    generate_message_id,
+    Account, AccountId, AccountKind, AccountStatus, Address, Identity, OutboxItem, OutboxState,
+    ThreadRow, generate_message_id, parse_addresses,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
     merge_keymap,
 };
 use normie_core::reader_cache::ReaderPrefetcher;
+use normie_core::reply::{Original, ReplyKind, plan_reply};
+use normie_core::safe_storage::save_account_identities;
 use normie_core::splits::{
     AccountSummary, SplitAccount, SplitDef, SplitEntry, SplitSummary, StringOrList,
     account_summaries, filter_rows_by_account, is_valid_split_id, load_splits_file,
@@ -242,6 +244,111 @@ impl SplitEditorState {
     }
 }
 
+/// One editable `Identity` row inside Settings -> Accounts.
+#[derive(Debug, Clone)]
+pub struct IdentityRowEdit {
+    pub name: TextEdit,
+    pub address: TextEdit,
+}
+
+/// Form state for managing multiple [`Identity`] entries on one [`Account`].
+#[derive(Debug, Clone)]
+pub struct IdentityEditorState {
+    pub account_id: AccountId,
+    pub account_email: String,
+    pub rows: Vec<IdentityRowEdit>,
+    pub error: Option<String>,
+}
+
+impl IdentityEditorState {
+    /// Initializes editor rows from `account.identities` (or `account.email` when empty).
+    pub fn for_account(account: &Account) -> Self {
+        let rows = account
+            .effective_identities()
+            .into_iter()
+            .map(|ident| IdentityRowEdit {
+                name: TextEdit::new(ident.name.unwrap_or_default()),
+                address: TextEdit::new(ident.address),
+            })
+            .collect();
+        Self {
+            account_id: account.id.clone(),
+            account_email: account.email.clone(),
+            rows,
+            error: None,
+        }
+    }
+
+    /// Appends a new blank `Identity` row inheriting the default row's display name.
+    pub fn add_row(&mut self) {
+        let default_name = self
+            .rows
+            .first()
+            .map(|r| r.name.text.clone())
+            .unwrap_or_default();
+        self.rows.push(IdentityRowEdit {
+            name: TextEdit::new(default_name),
+            address: TextEdit::new(""),
+        });
+        self.error = None;
+    }
+
+    /// Removes row `index` while keeping at least one `Identity` row.
+    pub fn remove_row(&mut self, index: usize) {
+        if self.rows.len() <= 1 || index >= self.rows.len() {
+            return;
+        }
+        self.rows.remove(index);
+        self.error = None;
+    }
+
+    /// Moves row `index` to index `0`, marking it as the Account's default `Identity`.
+    pub fn make_default(&mut self, index: usize) {
+        if index == 0 || index >= self.rows.len() {
+            return;
+        }
+        let chosen = self.rows.remove(index);
+        self.rows.insert(0, chosen);
+        self.error = None;
+    }
+
+    /// Validates all rows and produces normalized [`Identity`] values.
+    pub fn to_identities(&self) -> Result<Vec<Identity>, String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for row in &self.rows {
+            let addr = row.address.text.trim();
+            let name = row.name.text.trim();
+            if addr.is_empty() && name.is_empty() {
+                continue;
+            }
+            if addr.is_empty() {
+                return Err("Enter an email address for each Identity.".to_string());
+            }
+            let parsed = parse_addresses(addr);
+            if !parsed.invalid.is_empty()
+                || parsed.addresses.len() != 1
+                || !parsed.addresses[0].address.eq_ignore_ascii_case(addr)
+            {
+                return Err(format!("Not an email address: {addr}"));
+            }
+            let normalized_addr = parsed.addresses[0].address.clone();
+            if !seen.insert(normalized_addr.to_ascii_lowercase()) {
+                return Err(format!("Duplicate Identity address: {normalized_addr}"));
+            }
+            out.push(Identity {
+                account_id: self.account_id.clone(),
+                address: normalized_addr,
+                name: (!name.is_empty()).then(|| name.to_string()),
+            });
+        }
+        if out.is_empty() {
+            return Err("Keep at least one Identity.".to_string());
+        }
+        Ok(out)
+    }
+}
+
 /// Top-level Rune application state for Normie.
 pub struct NormieApp {
     pub store: Store,
@@ -265,6 +372,7 @@ pub struct NormieApp {
     pub palette_light: ThemePalette,
     pub palette_dark: ThemePalette,
     pub settings_path: Option<PathBuf>,
+    pub accounts_path: Option<PathBuf>,
     pub keymap_path: Option<PathBuf>,
     pub splits_path: Option<PathBuf>,
     pub splits: Vec<SplitDef>,
@@ -274,6 +382,7 @@ pub struct NormieApp {
     pub account_filter: Option<AccountId>,
     pub split_more_open: bool,
     pub split_editor: SplitEditorState,
+    pub identity_editor: Option<IdentityEditorState>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub actions: Vec<ResolvedAction>,
@@ -378,6 +487,7 @@ impl NormieApp {
             palette_light,
             palette_dark,
             settings_path,
+            accounts_path: None,
             keymap_path: None,
             splits_path: None,
             splits: parsed_splits.splits,
@@ -387,6 +497,7 @@ impl NormieApp {
             account_filter: None,
             split_more_open: false,
             split_editor: SplitEditorState::default(),
+            identity_editor: None,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             actions: merged.actions,
@@ -430,6 +541,12 @@ impl NormieApp {
             self.split_problems = parsed.problems;
             self.recompute_visible_rows();
         }
+        self
+    }
+
+    /// Attaches `accounts.json` path used when persisting Account `Identities`.
+    pub fn with_accounts_path(mut self, path: PathBuf) -> Self {
+        self.accounts_path = Some(path);
         self
     }
 
@@ -835,6 +952,73 @@ impl NormieApp {
         self.settings_open = !self.settings_open;
     }
 
+    /// Opens the `Identities` editor for `account_id` inside Settings -> Accounts.
+    pub fn open_identity_editor(&mut self, account_id: &str) {
+        if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
+            self.identity_editor = Some(IdentityEditorState::for_account(acct));
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the [`Identity`] list for `account_id` in memory, SQLite, and `accounts.json`.
+    pub fn set_account_identities(
+        &mut self,
+        account_id: &str,
+        identities: Vec<Identity>,
+    ) -> Result<(), String> {
+        let Some(pos) = self.accounts.iter().position(|a| a.id == account_id) else {
+            return Err(format!("Account \"{account_id}\" not found."));
+        };
+        let mut updated = self.accounts[pos].clone();
+        updated.identities = identities;
+
+        let mut store_addrs: Vec<String> = updated
+            .effective_identities()
+            .into_iter()
+            .map(|i| i.address)
+            .collect();
+        if !store_addrs
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&updated.email))
+        {
+            store_addrs.push(updated.email.clone());
+        }
+        self.store
+            .set_identities(account_id, &store_addrs)
+            .map_err(|e| format!("Failed to update SQLite identities: {e}"))?;
+
+        if let Some(ref path) = self.accounts_path {
+            save_account_identities(path, &updated)
+                .map_err(|e| format!("Failed to save accounts.json: {e}"))?;
+        }
+
+        self.accounts[pos] = updated;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Validates and saves the active [`IdentityEditorState`], closing it on success.
+    pub fn save_identity_editor(&mut self) -> Result<(), String> {
+        let Some(ed) = self.identity_editor.clone() else {
+            return Ok(());
+        };
+        match ed
+            .to_identities()
+            .and_then(|idents| self.set_account_identities(&ed.account_id, idents))
+        {
+            Ok(()) => {
+                self.identity_editor = None;
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(active) = self.identity_editor.as_mut() {
+                    active.error = Some(err.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
     /// Returns `true` if UI-visible state changed.
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
@@ -1133,7 +1317,20 @@ impl NormieApp {
 
     /// Opens the pure Rune `TextEdit` Composer replying to the open or selected `Thread`.
     pub fn open_compose_reply(&mut self, reply_all: bool, tx: Option<&mut Tx>) {
-        let mut draft = ComposerState::new_blank(&self.accounts);
+        let kind = if reply_all {
+            ReplyKind::ReplyAll
+        } else {
+            ReplyKind::Reply
+        };
+        self.open_compose_with_kind(kind, tx);
+    }
+
+    /// Opens the pure Rune `TextEdit` Composer forwarding the open or selected `Thread`.
+    pub fn open_compose_forward(&mut self, tx: Option<&mut Tx>) {
+        self.open_compose_with_kind(ReplyKind::Forward, tx);
+    }
+
+    fn open_compose_with_kind(&mut self, kind: ReplyKind, _tx: Option<&mut Tx>) {
         let target = self
             .reader
             .as_ref()
@@ -1142,72 +1339,40 @@ impl NormieApp {
                 self.selected_row()
                     .map(|r| (r.account_id.clone(), r.thread_key.clone(), r.subject.clone()))
             });
-        if let Some((account_id, thread_key, subject)) = target {
-            if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
-                draft.account_id = acct.id.clone();
-                draft.from = Address {
-                    name: acct.identities.first().and_then(|i| i.name.clone()),
-                    address: acct
-                        .identities
-                        .first()
-                        .map(|i| i.address.clone())
-                        .unwrap_or_else(|| acct.email.clone()),
-                };
-            }
-            let subj = if subject.to_ascii_lowercase().starts_with("re:") {
-                subject
-            } else {
-                format!("Re: {subject}")
-            };
-            draft.subject = rune::TextEdit::new(subj);
-            draft.title = if reply_all {
-                "Reply All".to_string()
-            } else {
-                "Reply".to_string()
-            };
-            if let Ok(msgs) = self.store.thread_messages(&account_id, &thread_key)
-                && let Some(last) = msgs.last()
-                && let Some(ref sender) = last.from
-            {
-                draft.to = rune::TextEdit::new(normie_core::domain::format_addresses(
-                    std::slice::from_ref(sender),
-                ));
-                if reply_all && !last.to.is_empty() {
-                    let cc_addrs: Vec<Address> = last
-                        .to
-                        .iter()
-                        .filter(|a| !a.address.eq_ignore_ascii_case(&draft.from.address))
-                        .cloned()
-                        .collect();
-                    if !cc_addrs.is_empty() {
-                        draft.cc = rune::TextEdit::new(normie_core::domain::format_addresses(&cc_addrs));
-                        draft.show_copies = true;
-                    }
-                }
-            }
-            draft.initial_focus = ComposerFocus::Body;
-        }
-        let _ = tx;
-        self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
-        self.composer = Some(draft);
-        self.resolver.reset();
-        self.version = self.version.wrapping_add(1);
-    }
 
-    /// Opens the pure Rune `TextEdit` Composer forwarding the open or selected `Thread`.
-    pub fn open_compose_forward(&mut self, _tx: Option<&mut Tx>) {
-        let mut draft = ComposerState::new_blank(&self.accounts);
-        draft.title = "Forward".to_string();
-        if let Some(row) = self.selected_row() {
-            let subj = if row.subject.to_ascii_lowercase().starts_with("fwd:") {
-                row.subject.clone()
-            } else {
-                format!("Fwd: {}", row.subject)
-            };
-            draft.subject = rune::TextEdit::new(subj);
-        }
+        let draft = if let Some((account_id, thread_key, subject)) = target {
+            let acct = self.accounts.iter().find(|a| a.id == account_id);
+            let mine: Vec<Address> = acct
+                .map(|a| {
+                    a.effective_identities()
+                        .into_iter()
+                        .map(|i| i.to_address())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let with_attachments = kind == ReplyKind::Forward;
+            let original = self
+                .store
+                .latest_thread_original(&account_id, &thread_key, with_attachments)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Original {
+                    subject,
+                    ..Original::default()
+                });
+            let plan = plan_reply(kind, &original, &mine);
+            ComposerState::from_reply_plan(kind, acct, plan, &self.accounts)
+        } else {
+            let mut blank = ComposerState::new_blank(&self.accounts);
+            blank.title = match kind {
+                ReplyKind::Reply => "Reply",
+                ReplyKind::ReplyAll => "Reply All",
+                ReplyKind::Forward => "Forward",
+            }
+            .to_string();
+            blank
+        };
+
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.key_help_open = false;
@@ -1676,6 +1841,12 @@ impl NormieApp {
             }
             if self.composer.is_some() {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                if let Some(c) = self.composer.as_mut()
+                    && c.identity_picker_open
+                {
+                    c.identity_picker_open = false;
+                    return true;
+                }
                 self.close_composer(tx);
                 return true;
             }
@@ -1687,6 +1858,10 @@ impl NormieApp {
         }
 
         if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                if self.identity_editor.is_some() {
+                    self.identity_editor = None;
+                    return true;
+                }
                 self.close_settings();
                 return true;
             }
@@ -1709,6 +1884,12 @@ impl NormieApp {
 
         if self.composer.is_some() {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                if let Some(c) = self.composer.as_mut()
+                    && c.identity_picker_open
+                {
+                    c.identity_picker_open = false;
+                    return true;
+                }
                 self.close_composer(tx);
                 return true;
             }

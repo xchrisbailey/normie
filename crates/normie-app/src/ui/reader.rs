@@ -67,6 +67,34 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                         .child(text("Reply · r").font(mono_style).color(palette.fg2)),
                 )
                 .child(
+                    el().key("reader-reply-all")
+                        .role("button")
+                        .label("Reply All")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            dispatch_command(app, "compose.replyAll", Some(tx));
+                        })
+                        .child(text("Reply All · a").font(mono_style).color(palette.fg2)),
+                )
+                .child(
+                    el().key("reader-forward")
+                        .role("button")
+                        .label("Forward")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            dispatch_command(app, "compose.forward", Some(tx));
+                        })
+                        .child(text("Forward · f").font(mono_style).color(palette.fg2)),
+                )
+                .child(
                     el().key("reader-done")
                         .role("button")
                         .label("Done")
