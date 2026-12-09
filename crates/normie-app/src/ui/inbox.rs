@@ -131,11 +131,64 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             .child(list)
     };
 
-    col()
+    let mut root = col()
         .key("root")
         .w_full()
         .h_full()
         .fill(palette.ground)
         .child(header)
-        .child(content)
+        .child(content);
+    if let Some(banner) = needs_sign_in_banner(state, palette, label_style, bold_style) {
+        root = root.child(banner);
+    }
+    root
+}
+
+fn needs_sign_in_banner(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    label_style: TextStyle,
+    bold_style: TextStyle,
+) -> Option<El> {
+    let accounts: Vec<_> = state.accounts_needing_sign_in().collect();
+    if accounts.is_empty() {
+        return None;
+    }
+
+    let mut banner = row()
+        .key("needs-sign-in-banner")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(palette.paper)
+        .border(1.0, palette.line2);
+
+    for acct in accounts {
+        let acct_id = acct.id.clone();
+        let button_label = format!("{} · Sign in again", acct.email);
+        let mut button = row()
+            .key(format!("retry-sign-in-{}", acct.id))
+            .role("button")
+            .label(button_label.clone())
+            .focusable(true)
+            .px(12.0)
+            .py(6.0)
+            .radius(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(palette.sel)
+            .border(1.0, palette.accent)
+            .on_press(move |app: &mut NormieApp| {
+                app.retry_sign_in(&acct_id);
+            })
+            .child(text(button_label).font(bold_style).color(palette.accent));
+        if let Some(reason) = state.sign_in_errors.get(&acct.id) {
+            button = button.child(text(reason.clone()).font(label_style).color(palette.fg3));
+        }
+        banner = banner.child(button);
+    }
+
+    Some(banner)
 }

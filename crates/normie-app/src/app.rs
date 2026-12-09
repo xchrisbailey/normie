@@ -3,10 +3,13 @@
 use crate::ui::inbox;
 use crate::ui::theme::ThemePalette;
 use normie_core::config::{Appearance, ColorMode};
-use normie_core::domain::ThreadRow;
+use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::domain::{Account, AccountId, AccountKind, AccountStatus, ThreadRow};
 use normie_core::store::{Store, StoreError};
 use normie_sync::provider::MailProvider;
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Default `Unified Inbox` query limit.
 pub const INBOX_LIMIT: usize = 5000;
@@ -34,6 +37,9 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
 pub struct NormieApp {
     pub store: Store,
     pub providers: Vec<Box<dyn MailProvider>>,
+    pub accounts: Vec<Account>,
+    pub sign_in_errors: BTreeMap<AccountId, String>,
+    pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub rows: Vec<ThreadRow>,
     pub selected: usize,
     pub version: u64,
@@ -62,12 +68,73 @@ impl NormieApp {
         Ok(Self {
             store,
             providers,
+            accounts: Vec::new(),
+            sign_in_errors: BTreeMap::new(),
+            credential_store: None,
             rows,
             selected: 0,
             version: 1,
             color_mode,
             appearance,
         })
+    }
+
+    /// Attaches [`Account`] records to [`NormieApp`].
+    pub fn with_accounts(mut self, accounts: Vec<Account>) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// Attaches per-`Account` sign-in or migration error messages.
+    pub fn with_sign_in_errors(mut self, sign_in_errors: BTreeMap<AccountId, String>) -> Self {
+        self.sign_in_errors = sign_in_errors;
+        self
+    }
+
+    /// Attaches a [`CredentialStore`] used when retrying sign-in.
+    pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.credential_store = Some(store);
+        self
+    }
+
+    /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
+    pub fn accounts_needing_sign_in(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|a| a.status == AccountStatus::NeedsSignIn)
+    }
+
+    /// Retries sign-in for `account_id`.
+    ///
+    /// Fake [`Account`]s re-authenticate immediately (persisting a fake credential if a
+    /// [`CredentialStore`] is attached) and transition back to [`AccountStatus::Connected`].
+    pub fn retry_sign_in(&mut self, account_id: &str) -> bool {
+        let Some(acct) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return false;
+        };
+        match acct.kind {
+            AccountKind::Fake => {
+                if let Some(store) = &self.credential_store {
+                    let _ = store.write(
+                        &account_service_name(&acct.id),
+                        &acct.id,
+                        br#"{"password":"fake"}"#,
+                    );
+                }
+                acct.status = AccountStatus::Connected;
+                self.sign_in_errors.remove(account_id);
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            AccountKind::Gmail | AccountKind::Imap => {
+                self.sign_in_errors.insert(
+                    account_id.to_string(),
+                    "Interactive OAuth/IMAP re-authentication is not yet wired".to_string(),
+                );
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
     }
 
     /// Returns the currently selected [`ThreadRow`], if any.
