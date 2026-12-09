@@ -9,6 +9,7 @@ base64.workspace = true
 cbc.workspace = true
 cipher.workspace = true
 hmac.workspace = true
+notify = "9"
 pbkdf2.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

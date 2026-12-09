@@ -1,16 +1,17 @@
 //! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
-//! `j`/`k` navigation, `Done` persistence, and headless `--tree` tooling.
+//! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
-use normie_core::config::{Appearance, ColorMode};
+use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
+use normie_core::themes::ThemeType;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -108,6 +109,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
+    let init_settings_path = settings_path.clone();
+    let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
     let cred_store = Arc::new(RuneCredentialStore::memory());
@@ -120,17 +126,25 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 fake_account_id.to_string(),
                 "Sign-in expired or migration failed".to_string(),
             );
-            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
-                .expect("load NormieApp from seeded store")
-                .with_accounts(vec![Account {
-                    id: fake_account_id.to_string(),
-                    kind: AccountKind::Fake,
-                    email: "me@example.com".to_string(),
-                    status: AccountStatus::NeedsSignIn,
-                    identities: Vec::new(),
-                }])
-                .with_sign_in_errors(errors)
-                .with_credential_store(cred_store)
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(init_settings_path),
+                init_themes_dir,
+            )
+            .expect("load NormieApp from seeded store")
+            .with_accounts(vec![Account {
+                id: fake_account_id.to_string(),
+                kind: AccountKind::Fake,
+                email: "me@example.com".to_string(),
+                status: AccountStatus::NeedsSignIn,
+                identities: Vec::new(),
+            }])
+            .with_sign_in_errors(errors)
+            .with_credential_store(cred_store)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -255,6 +269,41 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread still present in NormieApp state".to_string());
     }
 
+    // Verify Appearance settings, grouped Themes, diagonal split preview tiles, and 3-way Color Mode.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings button: {e}"))?;
+    if !rt.state.settings_open || rt.find("settings-panel").is_none() {
+        return Err("settings-panel did not open".to_string());
+    }
+    if rt.find("theme-preview-catppuccin").is_none() {
+        return Err("missing diagonal split theme-preview-catppuccin tile".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click settings-mode-light: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click theme-tile-catppuccin: {e}"))?;
+    if rt.state.active_theme(true).theme.id != "catppuccin-latte" {
+        return Err(format!(
+            "expected catppuccin-latte in Light mode, got {}",
+            rt.state.active_theme(true).theme.id
+        ));
+    }
+    // Single-look dark theme renders dark while preserving saved ColorMode::Light
+    rt.try_click("theme-tile-dracula")
+        .map_err(|e| format!("click theme-tile-dracula: {e}"))?;
+    if rt.state.color_mode != ColorMode::Light
+        || rt.state.active_theme(false).theme.theme_type != ThemeType::Dark
+    {
+        return Err(
+            "single-look theme must render in its look without mutating saved ColorMode"
+                .to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.settings_open {
+        return Err("Escape must close Settings panel".to_string());
+    }
+
     // Verify Cmd+K Command Palette open, fuzzy filter, arrow & j/k selection, Escape, and Enter execution.
     send_cmd(&mut rt, 'k');
     if !rt.state.palette.open || rt.find("palette-modal").is_none() {
@@ -376,6 +425,13 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
 
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {
+        return Err(format!(
+            "settings.json did not persist theme/color_mode across restart: {persisted_settings:?}"
+        ));
+    }
+
     let reopened = Store::open(&tmp.db).map_err(|e| format!("reopen smoke store: {e}"))?;
     let persisted = reopened
         .unified_inbox(100)
@@ -412,9 +468,17 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let handle = app.handle();
     configure_app_menus(app, &actions)
         .init(move || {
-            NormieApp::from_store(reopened, Appearance::default(), ColorMode::System)
-                .expect("load NormieApp for --tree")
-                .with_app_handle(handle)
+            NormieApp::with_config(
+                reopened,
+                Vec::new(),
+                persisted_settings.appearance,
+                persisted_settings.color_mode,
+                persisted_settings.theme,
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("load NormieApp for --tree")
+            .with_app_handle(handle)
         })
         .args([
             "--script".to_string(),

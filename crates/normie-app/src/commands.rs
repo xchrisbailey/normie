@@ -1,6 +1,7 @@
 //! Central command dispatch, Rune key-event mapping, `keymap.json` reload, and native macOS menus.
 
 use crate::app::NormieApp;
+use crate::ui::settings::SettingsTab;
 use normie_core::config::ColorMode;
 use normie_core::keymap::{APP_SECTION, Context, ResolvedAction, is_action_id, menu_sections};
 use rune::{App, ColorScheme, Key, KeyEvent, MenuError, MenuItem, Shortcut, Tx};
@@ -249,6 +250,11 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         }
         "help.keys" => {
             app.toggle_key_help(tx);
+            true
+        }
+        "settings.open" => {
+            app.close_overlays(tx);
+            app.open_settings(SettingsTab::Appearance);
             true
         }
         "go.inbox" => {
