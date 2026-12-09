@@ -2,7 +2,7 @@
 
 use crate::app::NormieApp;
 use crate::ui::settings::SettingsTab;
-use crate::ui::splits;
+use crate::ui::{splits, sync_badge};
 use crate::ui::theme::ThemePalette;
 use rune::{Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -18,6 +18,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     let count = state.rows.len();
     let show_hints = cx.window_size().0 >= 980.0;
     let mut tools = row().gap(10.0).center_y();
+    tools = tools.child(sync_badge::view(state, palette, label_style));
     if show_hints {
         tools = tools.child(
             text("j/k move · Tab/] split · 0-9 acct · ⌘K")

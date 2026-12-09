@@ -3,5 +3,8 @@
 pub mod actor;
 pub mod migrations;
 
-pub use actor::{Store, StoreConfig, StoreError, StoreStats};
+pub use actor::{
+    ApplyChangesBatch, ApplyChangesResult, BodyInput, PutBodiesResult, Store, StoreConfig,
+    StoreError, StoreStats,
+};
 pub use migrations::{MIGRATIONS, SchemaError, apply_migrations};

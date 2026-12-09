@@ -4,4 +4,5 @@ pub mod palette;
 pub mod reader;
 pub mod settings;
 pub mod splits;
+pub mod sync_badge;
 pub mod theme;

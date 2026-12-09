@@ -1,0 +1,603 @@
+//! Per-`Account` background Tokio sync + `IDLE` loop (`src/core/sync-engine.ts` parity).
+
+use crate::mime::extract_text;
+use crate::provider::{AsyncMailProvider, ChangesOptions, SyncError};
+use normie_core::domain::{
+    AccountId, AccountKind, Caps, MailEvent, Mailbox, MailboxRole, RemoteHeader, SNOOZED_LABEL,
+};
+use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+
+const DAY_MS: i64 = 86_400_000;
+const CHUNK_SIZE: usize = 500;
+
+/// Current synchronization state for an `Account`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AccountSyncStatus {
+    #[default]
+    Idle,
+    Syncing,
+    Error(String),
+}
+
+/// Callback invoked when an `Account`'s sync status changes.
+pub type StatusCallback = Arc<dyn Fn(&str, AccountSyncStatus) + Send + Sync>;
+/// Callback invoked when synced changes alter the `Unified Inbox`.
+pub type InboxChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Observability callbacks emitted by [`SyncEngine`] to the UI layer.
+#[derive(Clone)]
+pub struct SyncObserver {
+    pub on_status: StatusCallback,
+    pub on_inbox_changed: InboxChangedCallback,
+}
+
+impl Default for SyncObserver {
+    fn default() -> Self {
+        Self {
+            on_status: Arc::new(|_, _| {}),
+            on_inbox_changed: Arc::new(|_| {}),
+        }
+    }
+}
+
+/// Configuration for a per-`Account` [`SyncEngine`].
+#[derive(Debug, Clone)]
+pub struct SyncEngineConfig {
+    pub account_id: AccountId,
+    pub kind: AccountKind,
+    pub email: String,
+    pub identities: Vec<String>,
+    pub window_days: i64,
+    pub body_batch: usize,
+    pub poll_interval: Duration,
+    pub debounce: Duration,
+    pub backoff_base: Duration,
+}
+
+impl SyncEngineConfig {
+    pub fn new(account_id: impl Into<String>, kind: AccountKind, email: impl Into<String>) -> Self {
+        let email = email.into();
+        Self {
+            account_id: account_id.into(),
+            kind,
+            identities: vec![email.clone()],
+            email,
+            window_days: 90,
+            body_batch: 25,
+            poll_interval: Duration::from_secs(120),
+            debounce: Duration::from_millis(250),
+            backoff_base: Duration::from_secs(1),
+        }
+    }
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(1_700_000_000_000)
+}
+
+/// Handle controlling a running background [`SyncEngine`] live loop.
+pub struct SyncEngineHandle {
+    stop_tx: watch::Sender<bool>,
+    wake: Arc<Notify>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl SyncEngineHandle {
+    /// Requests an immediate incremental sync pass.
+    pub fn trigger_sync(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Gracefully stops the background sync and `IDLE` watcher tasks.
+    pub async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        self.wake.notify_waiters();
+        if let Some(handle) = self.task.lock().await.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Coordinates initial sync, `CONDSTORE` incremental sync, UID deletion diffing,
+/// `mail-parser` body ingestion, and live `IDLE` updates for one [`Account`](normie_core::domain::Account).
+pub struct SyncEngine {
+    cfg: SyncEngineConfig,
+    provider: Mutex<Box<dyn AsyncMailProvider>>,
+    store: Store,
+    observer: SyncObserver,
+    state: Mutex<EngineMeta>,
+}
+
+#[derive(Default)]
+struct EngineMeta {
+    caps: Caps,
+    mailboxes: Vec<Mailbox>,
+    primary: Option<Mailbox>,
+    inbox: Option<Mailbox>,
+    started: bool,
+}
+
+impl SyncEngine {
+    pub fn new(
+        cfg: SyncEngineConfig,
+        provider: Box<dyn AsyncMailProvider>,
+        store: Store,
+        observer: SyncObserver,
+    ) -> Self {
+        Self {
+            cfg,
+            provider: Mutex::new(provider),
+            store,
+            observer,
+            state: Mutex::new(EngineMeta::default()),
+        }
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.cfg.account_id
+    }
+
+    pub fn provider_caps(&self) -> Caps {
+        self.state
+            .try_lock()
+            .map(|m| m.caps)
+            .unwrap_or_default()
+    }
+
+    fn window_start_ms(&self) -> i64 {
+        current_epoch_ms() - self.cfg.window_days * DAY_MS
+    }
+
+    fn emit_status(&self, status: AccountSyncStatus) {
+        (self.observer.on_status)(&self.cfg.account_id, status);
+    }
+
+    fn emit_inbox_changed(&self) {
+        (self.observer.on_inbox_changed)(&self.cfg.account_id);
+    }
+
+    async fn synced_mailboxes(&self) -> Vec<String> {
+        let meta = self.state.lock().await;
+        let Some(ref primary) = meta.primary else {
+            return Vec::new();
+        };
+        if meta.caps.labels {
+            return vec![primary.path.clone()];
+        }
+        let mut out = vec![primary.path.clone()];
+        for role in [
+            MailboxRole::Sent,
+            MailboxRole::Archive,
+            MailboxRole::Trash,
+        ] {
+            if let Some(path) = meta
+                .mailboxes
+                .iter()
+                .find(|m| m.role == Some(role))
+                .map(|m| m.path.clone())
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+        }
+        if let Some(snoozed) = meta
+            .mailboxes
+            .iter()
+            .find(|m| m.path == SNOOZED_LABEL)
+            .map(|m| m.path.clone())
+            && !out.contains(&snoozed)
+        {
+            out.push(snoozed);
+        }
+        out
+    }
+
+    /// Connects the provider, records the `Account`, identities, and mailboxes in SQLite,
+    /// and selects the primary mailbox (`All Mail` on Gmail, `Inbox` elsewhere).
+    pub async fn start(&self) -> Result<(), SyncError> {
+        self.emit_status(AccountSyncStatus::Syncing);
+        let result: Result<(), SyncError> = async {
+            let (caps, boxes) = {
+                let mut prov = self.provider.lock().await;
+                prov.connect().await?;
+                let caps = prov.caps();
+                let boxes = prov.list_mailboxes().await?;
+                (caps, boxes)
+            };
+
+            self.store
+                .upsert_account(&self.cfg.account_id, self.cfg.kind, &self.cfg.email)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            let idents = if self.cfg.identities.is_empty() {
+                vec![self.cfg.email.clone()]
+            } else {
+                self.cfg.identities.clone()
+            };
+            self.store
+                .set_identities(&self.cfg.account_id, &idents)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            self.store
+                .set_mailboxes(&self.cfg.account_id, &boxes)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+
+            let primary = if caps.labels {
+                boxes.iter().find(|m| m.role == Some(MailboxRole::All)).cloned()
+            } else {
+                boxes
+                    .iter()
+                    .find(|m| m.role == Some(MailboxRole::Inbox))
+                    .cloned()
+            };
+            let primary = primary.ok_or_else(|| {
+                SyncError::Other(format!(
+                    "no {} mailbox found by special-use flag",
+                    if caps.labels { "All Mail" } else { "Inbox" }
+                ))
+            })?;
+            let inbox = boxes
+                .iter()
+                .find(|m| m.role == Some(MailboxRole::Inbox))
+                .cloned();
+
+            let mut meta = self.state.lock().await;
+            meta.caps = caps;
+            meta.mailboxes = boxes;
+            meta.primary = Some(primary);
+            meta.inbox = inbox;
+            meta.started = true;
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                self.emit_status(AccountSyncStatus::Idle);
+                Ok(())
+            }
+            Err(err) => {
+                self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs one full sync pass (headers + `CONDSTORE` deltas + UID-diff deletions, then bodies).
+    /// Returns the number of newly arrived Inbox messages.
+    pub async fn sync_once(&self) -> Result<usize, SyncError> {
+        self.emit_status(AccountSyncStatus::Syncing);
+        let res = self.sync_all_mailboxes().await;
+        match res {
+            Ok(new_mail) => {
+                self.emit_status(AccountSyncStatus::Idle);
+                Ok(new_mail)
+            }
+            Err(err) => {
+                self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    async fn sync_all_mailboxes(&self) -> Result<usize, SyncError> {
+        let mailboxes = self.synced_mailboxes().await;
+        let mut new_mail = 0usize;
+        for m in &mailboxes {
+            new_mail += self.sync_headers(m).await?;
+        }
+        for m in &mailboxes {
+            self.sync_bodies(m).await?;
+        }
+        Ok(new_mail)
+    }
+
+    async fn sync_headers(&self, mailbox: &str) -> Result<usize, SyncError> {
+        let window_start = self.window_start_ms();
+        let since = self
+            .store
+            .mailbox_state(&self.cfg.account_id, mailbox)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+
+        let (cs, caps, server_uids_for_diff) = {
+            let mut prov = self.provider.lock().await;
+            let caps = prov.caps();
+            let cs = prov
+                .changes(mailbox, since.as_ref(), ChangesOptions { window_start })
+                .await?;
+            let server_uids = if since.is_some() && !cs.reset && !caps.qresync {
+                Some(
+                    prov.uids(mailbox, ChangesOptions { window_start })
+                        .await?,
+                )
+            } else {
+                None
+            };
+            (cs, caps, server_uids)
+        };
+
+        let inbox_path = {
+            let meta = self.state.lock().await;
+            meta.inbox.as_ref().map(|m| m.path.clone())
+        };
+        let is_inbox_header = |h: &RemoteHeader| -> bool {
+            if caps.labels {
+                h.labels.iter().any(|l| l == "\\Inbox")
+            } else {
+                inbox_path.as_deref() == Some(mailbox)
+            }
+        };
+        let new_mail = if since.is_some() && !cs.reset {
+            cs.headers.iter().filter(|h| is_inbox_header(h)).count()
+        } else {
+            0
+        };
+
+        let mut vanished = cs.vanished.clone();
+        if let Some(on_server) = server_uids_for_diff {
+            let server_set: HashSet<u32> = on_server.into_iter().collect();
+            let new_set: HashSet<u32> = cs.headers.iter().map(|h| h.uid).collect();
+            let known = self
+                .store
+                .known_uids(&self.cfg.account_id, mailbox, window_start)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            for uid in known {
+                if !server_set.contains(&uid) && !new_set.contains(&uid) {
+                    vanished.push(uid);
+                }
+            }
+        }
+
+        let now_ms = current_epoch_ms();
+        let mut any_inbox_changed = false;
+
+        if cs.headers.is_empty() {
+            let batch = ApplyChangesBatch {
+                state: Some(cs.state),
+                reset: cs.reset,
+                headers: Vec::new(),
+                flag_changes: cs.flag_changes,
+                vanished,
+            };
+            let res = self
+                .store
+                .apply_changes(&self.cfg.account_id, mailbox, &batch, now_ms)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            any_inbox_changed |= res.inbox_changed;
+        } else {
+            let total = cs.headers.len();
+            let mut flag_changes = Some(cs.flag_changes);
+            let mut vanished_opt = Some(vanished);
+            let mut state_opt = Some(cs.state);
+
+            for (idx, chunk) in cs.headers.chunks(CHUNK_SIZE).enumerate() {
+                let is_first = idx == 0;
+                let is_last = (idx + 1) * CHUNK_SIZE >= total;
+                let batch = ApplyChangesBatch {
+                    state: if is_last { state_opt.take() } else { None },
+                    reset: is_first && cs.reset,
+                    headers: chunk.to_vec(),
+                    flag_changes: if is_last {
+                        flag_changes.take().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    vanished: if is_last {
+                        vanished_opt.take().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                };
+                let res = self
+                    .store
+                    .apply_changes(&self.cfg.account_id, mailbox, &batch, now_ms)
+                    .map_err(|e| SyncError::Other(e.to_string()))?;
+                any_inbox_changed |= res.inbox_changed;
+            }
+        }
+
+        if any_inbox_changed {
+            self.emit_inbox_changed();
+        }
+        Ok(new_mail)
+    }
+
+    async fn sync_bodies(&self, mailbox: &str) -> Result<(), SyncError> {
+        let window_start = self.window_start_ms();
+        loop {
+            let uids = self
+                .store
+                .uids_needing_bodies(&self.cfg.account_id, mailbox, window_start, self.cfg.body_batch)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            if uids.is_empty() {
+                return Ok(());
+            }
+            let raws = {
+                let mut prov = self.provider.lock().await;
+                prov.fetch_bodies(mailbox, &uids).await?
+            };
+            let mut got = HashSet::new();
+            let mut inputs = Vec::with_capacity(uids.len());
+            for raw_msg in raws {
+                got.insert(raw_msg.uid);
+                let text = extract_text(&raw_msg.raw);
+                inputs.push(BodyInput {
+                    uid: raw_msg.uid,
+                    raw: raw_msg.raw,
+                    text,
+                });
+            }
+            for &uid in &uids {
+                if !got.contains(&uid) {
+                    inputs.push(BodyInput {
+                        uid,
+                        raw: Vec::new(),
+                        text: String::new(),
+                    });
+                }
+            }
+            let put_res = self
+                .store
+                .put_bodies(&self.cfg.account_id, mailbox, &inputs)
+                .map_err(|e| SyncError::Other(e.to_string()))?;
+            if put_res.inbox_changed {
+                self.emit_inbox_changed();
+            }
+        }
+    }
+
+    async fn reconnect(&self, cancel: &watch::Receiver<bool>) {
+        let mut attempt = 0u32;
+        while !*cancel.borrow() {
+            let res = {
+                let mut prov = self.provider.lock().await;
+                let _ = prov.close().await;
+                prov.connect().await
+            };
+            match res {
+                Ok(()) => return,
+                Err(err) => {
+                    self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                    let shift = attempt.min(6);
+                    attempt = attempt.saturating_add(1);
+                    let delay = self
+                        .cfg
+                        .backoff_base
+                        .saturating_mul(1u32 << shift)
+                        .min(Duration::from_secs(60));
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    /// Spawns the background Tokio sync + `IDLE` watch loop for this `Account`.
+    pub fn spawn_live(self: Arc<Self>) -> SyncEngineHandle {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let wake = Arc::new(Notify::new());
+        let wake_loop = Arc::clone(&wake);
+        let engine = Arc::clone(&self);
+
+        let task = tokio::spawn(async move {
+            // Ensure initial start() + sync_once() has completed if not yet started.
+            loop {
+                if *stop_rx.borrow() {
+                    return;
+                }
+                let started = engine.state.lock().await.started;
+                if started {
+                    break;
+                }
+                if engine.start().await.is_ok() {
+                    let _ = engine.sync_once().await;
+                    break;
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(engine.cfg.backoff_base) => {}
+                }
+            }
+
+            let watch_mailbox = {
+                let meta = engine.state.lock().await;
+                meta.inbox
+                    .as_ref()
+                    .or(meta.primary.as_ref())
+                    .map(|m| m.path.clone())
+                    .unwrap_or_else(|| "INBOX".to_string())
+            };
+
+            let watcher = {
+                let prov = engine.provider.lock().await;
+                prov.idle_watcher()
+            };
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<MailEvent>();
+            let idle_engine = Arc::clone(&engine);
+            let mut idle_cancel = stop_rx.clone();
+            let idle_handle = tokio::spawn(async move {
+                let mut attempt = 0u32;
+                while !*idle_cancel.borrow() {
+                    let res = watcher
+                        .watch_idle(&watch_mailbox, idle_cancel.clone(), ev_tx.clone())
+                        .await;
+                    if *idle_cancel.borrow() {
+                        break;
+                    }
+                    if res.is_ok() {
+                        attempt = 0;
+                        continue;
+                    }
+                    let shift = attempt.min(6);
+                    attempt = attempt.saturating_add(1);
+                    let delay = idle_engine
+                        .cfg
+                        .backoff_base
+                        .saturating_mul(1u32 << shift)
+                        .min(Duration::from_secs(60));
+                    tokio::select! {
+                        _ = idle_cancel.changed() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            });
+
+            let mut poll_interval = tokio::time::interval(engine.cfg.poll_interval);
+            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick since initial sync just ran or will run via IDLE/trigger.
+            poll_interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_ev = ev_rx.recv() => {
+                        let Some(_ev) = maybe_ev else {
+                            break;
+                        };
+                        // Debounce bursts of IDLE notifications into one sync pass.
+                        tokio::time::sleep(engine.cfg.debounce).await;
+                        while ev_rx.try_recv().is_ok() {}
+                        if engine.sync_once().await.is_err() {
+                            engine.reconnect(&stop_rx).await;
+                            let _ = engine.sync_once().await;
+                        }
+                    }
+                    _ = wake_loop.notified() => {
+                        if engine.sync_once().await.is_err() {
+                            engine.reconnect(&stop_rx).await;
+                            let _ = engine.sync_once().await;
+                        }
+                    }
+                    _ = poll_interval.tick() => {
+                        if engine.sync_once().await.is_err() {
+                            engine.reconnect(&stop_rx).await;
+                            let _ = engine.sync_once().await;
+                        }
+                    }
+                }
+            }
+
+            let _ = idle_handle.await;
+            let mut prov = engine.provider.lock().await;
+            let _ = prov.close().await;
+        });
+
+        SyncEngineHandle {
+            stop_tx,
+            wake,
+            task: Mutex::new(Some(task)),
+        }
+    }
+}
