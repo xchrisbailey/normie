@@ -6,6 +6,7 @@ use normie_core::config::load_settings_or_default;
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::paths::{PathInputs, resolve_db_path, resolve_user_data_dir};
 use normie_core::store::Store;
+use normie_core::watcher::ConfigWatcher;
 use normie_sync::provider::{FakeMailProvider, MailProvider};
 use rune::App;
 use std::process::ExitCode;
@@ -35,7 +36,9 @@ fn main() -> ExitCode {
         }
     };
     let db_path = resolve_db_path(&user_data_dir, &inputs);
-    let settings = load_settings_or_default(&user_data_dir.join("settings.json"));
+    let settings_path = user_data_dir.join("settings.json");
+    let user_themes_dir = user_data_dir.join("themes");
+    let settings = load_settings_or_default(&settings_path);
 
     let store = match Store::open(&db_path) {
         Ok(s) => s,
@@ -57,15 +60,33 @@ fn main() -> ExitCode {
     }
 
     let rune_args: Vec<String> = args.into_iter().filter(|a| a != "--fake").collect();
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let init_handle = handle.clone();
+    let initial_families = settings.appearance.font_families();
 
-    App::new(app_spec(placeholder_init))
-        .args(rune_args)
+    let _watcher = ConfigWatcher::start_default(&user_data_dir, move |events| {
+        let batch = events;
+        handle.update_if(move |state, tx| state.apply_watch_events(&batch, Some(tx)));
+    })
+    .ok();
+
+    let init_handle_for_state = init_handle.clone();
+    init_handle.update(move |state, tx| {
+        state.set_app_handle(init_handle_for_state);
+        tx.set_font_families(initial_families.0, initial_families.1);
+    });
+
+    app.args(rune_args)
         .init(move || {
-            NormieApp::from_store_with_providers(
+            NormieApp::with_config(
                 store,
                 providers,
                 settings.appearance,
                 settings.color_mode,
+                settings.theme,
+                Some(settings_path),
+                user_themes_dir,
             )
             .expect("failed to load Unified Inbox from SQLite")
         })

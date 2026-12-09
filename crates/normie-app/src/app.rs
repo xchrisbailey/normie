@@ -1,12 +1,16 @@
-//! Application state, bundled fonts, and keyboard/command routing.
+//! Application state, bundled fonts, theme resolution, and keyboard/command routing.
 
 use crate::ui::inbox;
+use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
-use normie_core::config::{Appearance, ColorMode};
+use normie_core::config::{Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic};
 use normie_core::domain::ThreadRow;
 use normie_core::store::{Store, StoreError};
+use normie_core::themes::{ActiveTheme, DEFAULT_THEME, ThemeChoice, ThemeList, ThemeStore, ThemeType};
+use normie_core::watcher::WatchEvent;
 use normie_sync::provider::MailProvider;
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx};
+use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, Tx};
+use std::path::PathBuf;
 
 /// Default `Unified Inbox` query limit.
 pub const INBOX_LIMIT: usize = 5000;
@@ -39,6 +43,17 @@ pub struct NormieApp {
     pub version: u64,
     pub color_mode: ColorMode,
     pub appearance: Appearance,
+    pub theme_id: String,
+    pub theme_store: ThemeStore,
+    pub theme_list: ThemeList,
+    pub active_light: ActiveTheme,
+    pub active_dark: ActiveTheme,
+    pub palette_light: ThemePalette,
+    pub palette_dark: ThemePalette,
+    pub settings_path: Option<PathBuf>,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub app_handle: Option<AppHandle<NormieApp>>,
 }
 
 impl NormieApp {
@@ -58,7 +73,40 @@ impl NormieApp {
         appearance: Appearance,
         color_mode: ColorMode,
     ) -> Result<Self, StoreError> {
+        Self::with_config(
+            store,
+            providers,
+            appearance,
+            color_mode,
+            DEFAULT_THEME.to_string(),
+            None,
+            PathBuf::from("/nonexistent/normie-themes"),
+        )
+    }
+
+    /// Loads `Unified Inbox`, theme catalog, and persistence paths.
+    pub fn with_config(
+        store: Store,
+        providers: Vec<Box<dyn MailProvider>>,
+        appearance: Appearance,
+        color_mode: ColorMode,
+        theme_id: String,
+        settings_path: Option<PathBuf>,
+        user_themes_dir: PathBuf,
+    ) -> Result<Self, StoreError> {
         let rows = store.unified_inbox(INBOX_LIMIT)?;
+        let appearance = appearance.normalize();
+        let theme_store = ThemeStore::new(user_themes_dir);
+        let theme_list = theme_store.list();
+        let choice = ThemeChoice {
+            theme: theme_id.clone(),
+            mode: color_mode,
+        };
+        let active_light = theme_store.active(&choice, false);
+        let active_dark = theme_store.active(&choice, true);
+        let palette_light = ThemePalette::from_active(&active_light);
+        let palette_dark = ThemePalette::from_active(&active_dark);
+
         Ok(Self {
             store,
             providers,
@@ -67,7 +115,187 @@ impl NormieApp {
             version: 1,
             color_mode,
             appearance,
+            theme_id,
+            theme_store,
+            theme_list,
+            active_light,
+            active_dark,
+            palette_light,
+            palette_dark,
+            settings_path,
+            settings_open: false,
+            settings_tab: SettingsTab::Appearance,
+            app_handle: None,
         })
+    }
+
+    /// Attaches an [`AppHandle`] for syncing native macOS appearance when `ColorMode` changes.
+    pub fn set_app_handle(&mut self, handle: AppHandle<NormieApp>) {
+        self.app_handle = Some(handle);
+        self.sync_native_color_scheme();
+    }
+
+    /// Returns the resolved [`ActiveTheme`] for the current `system_dark` state.
+    pub fn active_theme(&self, system_dark: bool) -> &ActiveTheme {
+        if system_dark {
+            &self.active_dark
+        } else {
+            &self.active_light
+        }
+    }
+
+    /// Returns the resolved [`ThemePalette`] for the current `system_dark` state.
+    pub fn active_palette(&self, system_dark: bool) -> &ThemePalette {
+        if system_dark {
+            &self.palette_dark
+        } else {
+            &self.palette_light
+        }
+    }
+
+    /// Re-resolves the theme catalog and cached light/dark palettes from `ThemeStore`.
+    pub fn refresh_themes(&mut self) {
+        self.theme_list = self.theme_store.list();
+        let choice = ThemeChoice {
+            theme: self.theme_id.clone(),
+            mode: self.color_mode,
+        };
+        self.active_light = self.theme_store.active(&choice, false);
+        self.active_dark = self.theme_store.active(&choice, true);
+        self.palette_light = ThemePalette::from_active(&self.active_light);
+        self.palette_dark = ThemePalette::from_active(&self.active_dark);
+        self.version = self.version.wrapping_add(1);
+        self.sync_native_color_scheme();
+    }
+
+    fn sync_native_color_scheme(&self) {
+        if let Some(ref handle) = self.app_handle {
+            let scheme = match self.color_mode {
+                ColorMode::System => ColorScheme::System,
+                ColorMode::Light => {
+                    if self.active_light.theme.theme_type == ThemeType::Dark {
+                        ColorScheme::Dark
+                    } else {
+                        ColorScheme::Light
+                    }
+                }
+                ColorMode::Dark => {
+                    if self.active_dark.theme.theme_type == ThemeType::Light {
+                        ColorScheme::Light
+                    } else {
+                        ColorScheme::Dark
+                    }
+                }
+            };
+            handle.set_color_scheme(scheme);
+        }
+    }
+
+    /// Updates `Theme` and `Color Mode`, refreshes palettes, and persists to `settings.json` atomically.
+    pub fn choose_theme(
+        &mut self,
+        theme_id: &str,
+        mode: ColorMode,
+        _system_dark: bool,
+        _tx: Option<&mut Tx>,
+    ) {
+        if !self.theme_store.has_theme(theme_id) {
+            return;
+        }
+        self.theme_id = theme_id.to_string();
+        self.color_mode = mode;
+        self.refresh_themes();
+        self.persist_settings();
+    }
+
+    /// Updates `Color Mode` while keeping the selected `Theme`, persisting atomically.
+    pub fn set_color_mode(&mut self, mode: ColorMode, system_dark: bool, tx: Option<&mut Tx>) {
+        let id = self.theme_id.clone();
+        self.choose_theme(&id, mode, system_dark, tx);
+    }
+
+    /// Updates `Appearance` (typeface, font, size, density, width, reduce motion), syncs Rune font
+    /// families, and persists atomically.
+    pub fn set_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) {
+        let normalized = appearance.normalize();
+        let (sans, mono) = normalized.font_families();
+        if let Some(tx) = tx {
+            tx.set_font_families(sans, mono);
+        }
+        self.appearance = normalized;
+        self.version = self.version.wrapping_add(1);
+        self.persist_settings();
+    }
+
+    /// Opens the Settings panel on `tab`.
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
+    /// Closes the Settings panel.
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+    }
+
+    /// Toggles the Settings panel open/closed.
+    pub fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+    }
+
+    /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
+    /// Returns `true` if UI-visible state changed.
+    pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
+        let mut changed = false;
+        let mut reload_themes = false;
+
+        for ev in events {
+            match ev {
+                WatchEvent::SettingsChanged => {
+                    if let Some(ref path) = self.settings_path {
+                        let next = load_settings_or_default(path);
+                        let next_app = next.appearance.normalize();
+                        if next.theme != self.theme_id
+                            || next.color_mode != self.color_mode
+                            || next_app != self.appearance
+                        {
+                            self.theme_id = next.theme;
+                            self.color_mode = next.color_mode;
+                            self.appearance = next_app;
+                            reload_themes = true;
+                            changed = true;
+                        }
+                    }
+                }
+                WatchEvent::ThemesChanged => {
+                    reload_themes = true;
+                    changed = true;
+                }
+                WatchEvent::SplitsChanged
+                | WatchEvent::KeymapChanged
+                | WatchEvent::SnippetsChanged => {}
+            }
+        }
+
+        if changed && let Some(tx_ref) = tx {
+            let (sans, mono) = self.appearance.font_families();
+            tx_ref.set_font_families(sans, mono);
+        }
+        if reload_themes {
+            self.refresh_themes();
+        }
+        changed
+    }
+
+    fn persist_settings(&self) {
+        if let Some(ref path) = self.settings_path {
+            let settings = Settings {
+                theme: self.theme_id.clone(),
+                color_mode: self.color_mode,
+                appearance: self.appearance.clone(),
+            };
+            let _ = save_settings_atomic(path, &settings);
+        }
     }
 
     /// Returns the currently selected [`ThreadRow`], if any.
@@ -121,12 +349,32 @@ impl NormieApp {
         true
     }
 
-    /// Routes keyboard events (`j`/`k`, `Down`/`Up`, `e`).
+    /// Routes keyboard events (`Cmd+,` / `,` for Settings, `Escape` to close Settings,
+    /// `j`/`k`/`Up`/`Down`/`e` in `Unified Inbox`).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
+        if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(&ev.key, Key::Text(t) if t == ",")
+        {
+            self.toggle_settings();
+            return true;
+        }
+
         if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
             return false;
         }
+
+        if self.settings_open {
+            if matches!(ev.key, Key::Escape) {
+                self.close_settings();
+                return true;
+            }
+            return false;
+        }
+
         match &ev.key {
+            Key::Text(t) if t == "," => {
+                self.open_settings(SettingsTab::Appearance);
+                true
+            }
             Key::Down => {
                 self.move_selection(1, tx);
                 true
@@ -156,8 +404,13 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Top-level view builder passed to [`AppSpec`].
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
-    let palette = ThemePalette::resolve(state.color_mode, cx.system_dark());
-    inbox::view(state, &palette)
+    let system_dark = cx.system_dark();
+    let palette = state.active_palette(system_dark);
+    if state.settings_open {
+        settings::view(state, palette, system_dark)
+    } else {
+        inbox::view(state, palette)
+    }
 }
 
 /// Builds the [`AppSpec`] configured with Normie's bundled Geist & Katagami fonts.

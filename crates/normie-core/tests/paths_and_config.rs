@@ -1,5 +1,6 @@
 use normie_core::config::{
-    Appearance, ColorMode, Density, FontChoice, FontFamily, Settings, load_settings_or_default,
+    Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily, Settings,
+    load_settings_or_default, save_settings_atomic,
 };
 use normie_core::domain::{parse_thread_key, thread_row_key};
 use normie_core::paths::{
@@ -101,4 +102,56 @@ fn settings_loader_uses_defaults_for_missing_or_partial_json() {
     assert_eq!(partial.appearance.density, Density::Compact);
     assert_eq!(partial.appearance.row_height_px(), 36.0);
     std::fs::remove_file(&tmp).ok();
+}
+
+#[test]
+fn saves_settings_atomically_and_preserves_extra_fields_and_electron_migration() {
+    let dir = std::env::temp_dir().join(format!("normie-cfg-atomic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    // Electron v0.1.3 nested theme object + openAtLogin field
+    std::fs::write(
+        &settings_path,
+        r#"{"openAtLogin":false,"theme":{"theme":"catppuccin","mode":"dark"},"appearance":{"family":"geist","font":"round","size":99}}"#,
+    )
+    .unwrap();
+
+    let loaded = load_settings_or_default(&settings_path);
+    assert_eq!(loaded.theme, "catppuccin");
+    assert_eq!(loaded.color_mode, ColorMode::Dark);
+    // Invalid font for Geist ("round") falls back to Sans; out-of-range size clamps/falls back
+    assert_eq!(loaded.appearance.font, FontChoice::Sans);
+    assert_eq!(loaded.appearance.size, 13);
+
+    let updated = Settings {
+        theme: "dracula".to_string(),
+        color_mode: ColorMode::Light,
+        appearance: Appearance {
+            family: FontFamily::Katagami,
+            font: FontChoice::Round,
+            size: 15,
+            density: Density::Roomy,
+            width: ColumnWidth::Wide,
+            reduce_motion: true,
+        },
+    };
+    save_settings_atomic(&settings_path, &updated).expect("atomic save succeeds");
+
+    let reloaded = load_settings_or_default(&settings_path);
+    assert_eq!(reloaded, updated);
+
+    // Preserved unrelated keys and left no temp files behind
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(raw.get("openAtLogin").and_then(|v| v.as_bool()), Some(false));
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["settings.json".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

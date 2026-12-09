@@ -1,8 +1,9 @@
 //! Virtualized `Unified Inbox` view.
 
 use crate::app::NormieApp;
+use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
-use rune::{Color, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
 /// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
 pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
@@ -38,10 +39,31 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             ),
         )
         .child(
-            text("j/k move · e done")
-                .key("key-hints")
-                .font(mono_style)
-                .color(palette.fg3),
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("j/k move · e done · , settings")
+                        .key("key-hints")
+                        .font(mono_style)
+                        .color(palette.fg3),
+                )
+                .child(
+                    el().key("settings-open-btn")
+                        .role("button")
+                        .label("Settings")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press(|app: &mut NormieApp| {
+                            app.open_settings(SettingsTab::Appearance);
+                        })
+                        .child(text("Settings").font(label_style).color(palette.fg)),
+                ),
         );
 
     let content = if count == 0 {
