@@ -18,8 +18,20 @@ type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 
 /// macOS `login.keychain-db` service name used by Electron `safeStorage` for Normie.
 pub const ELECTRON_SAFE_STORAGE_SERVICE: &str = "normie Safe Storage";
-/// macOS `login.keychain-db` account name used by Electron `safeStorage` for Normie.
+/// Packaged-product variant of the macOS `safeStorage` service name.
+pub const ELECTRON_SAFE_STORAGE_ALT_SERVICE: &str = "Normie Safe Storage";
+/// Legacy/short macOS `login.keychain-db` account name for Normie `safeStorage`.
 pub const ELECTRON_SAFE_STORAGE_ACCOUNT: &str = "normie";
+/// Standard Chromium/Electron `os_crypt` macOS Keychain account name (`<app> Key`).
+pub const ELECTRON_SAFE_STORAGE_KEY_ACCOUNT: &str = "normie Key";
+
+/// Returns whether `account` matches Electron's `os_crypt` Keychain account name on macOS
+/// (`"normie Key"`, `"Normie Key"`, or `"normie"`).
+pub fn is_valid_electron_safe_storage_account(account: &str) -> bool {
+    let trimmed = account.trim();
+    trimmed.eq_ignore_ascii_case(ELECTRON_SAFE_STORAGE_KEY_ACCOUNT)
+        || trimmed.eq_ignore_ascii_case(ELECTRON_SAFE_STORAGE_ACCOUNT)
+}
 /// Ciphertext version prefix produced by Chromium/Electron `os_crypt` on macOS.
 pub const V10_PREFIX: &[u8] = b"v10";
 /// Fixed PBKDF2 salt used by Chromium `os_crypt` on macOS.

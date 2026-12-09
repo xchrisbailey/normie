@@ -323,14 +323,13 @@ fn needs_sign_in_banner(
         return None;
     }
 
-    let mut banner = row()
+    let mut banner = col()
         .key("needs-sign-in-banner")
         .w_full()
         .max_w(state.appearance.column_width_px())
-        .px(14.0)
+        .px(12.0)
         .py(10.0)
         .gap(8.0)
-        .center_y()
         .radius(8.0)
         .fill(palette.paper)
         .border(1.0, palette.line2);
@@ -338,27 +337,50 @@ fn needs_sign_in_banner(
     for acct in accounts {
         let acct_id = acct.id.clone();
         let button_label = format!("{} · Sign in again", acct.email);
-        let mut button = row()
+        let mut left = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(&acct.email)
+                .font(bold_style)
+                .color(palette.fg)
+                .min_w(0.0)
+                .wrap(),
+        );
+        if let Some(reason) = state.sign_in_errors.get(&acct.id) {
+            left = left.child(
+                text(reason.clone())
+                    .font(label_style)
+                    .color(palette.fg3)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+        let button = row()
             .key(format!("retry-sign-in-{}", acct.id))
             .role("button")
-            .label(button_label.clone())
+            .label(button_label)
             .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
             .px(12.0)
-            .py(6.0)
+            .py(8.0)
             .radius(6.0)
-            .gap(8.0)
+            .gap(12.0)
             .center_y()
+            .justify_between()
             .fill(palette.sel)
             .border(1.0, palette.accent)
             .on_press_tx(move |app: &mut NormieApp, tx| {
                 app.retry_sign_in(&acct_id, Some(tx));
             })
-            .child(text(button_label).font(bold_style).color(palette.accent));
-        if let Some(reason) = state.sign_in_errors.get(&acct.id) {
-            button = button.child(text(reason.clone()).font(label_style).color(palette.fg3));
-        }
+            .child(left)
+            .child(text("Sign in again").font(bold_style).color(palette.accent));
         banner = banner.child(button);
     }
 
-    Some(banner)
+    Some(
+        col()
+            .w_full()
+            .max_w(state.appearance.column_width_px())
+            .pb(12.0)
+            .child(banner),
+    )
 }

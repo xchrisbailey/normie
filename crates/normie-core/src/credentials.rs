@@ -2,10 +2,10 @@
 
 use crate::domain::{AccountId, AccountKind};
 use crate::safe_storage::{
-    AccountRecord, AccountSecretPayload, ELECTRON_SAFE_STORAGE_ACCOUNT,
+    AccountRecord, AccountSecretPayload, ELECTRON_SAFE_STORAGE_ALT_SERVICE,
     ELECTRON_SAFE_STORAGE_SERVICE, ElectronAccountStatus, SafeStorageError, accounts_file_path,
-    decrypt_v10_string, parse_account_secret, read_accounts_file, secret_file_path, secrets_dir,
-    write_accounts_file,
+    decrypt_v10_string, is_valid_electron_safe_storage_account, parse_account_secret,
+    read_accounts_file, secret_file_path, secrets_dir, write_accounts_file,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -192,16 +192,26 @@ fn read_electron_master_password(
         return result.clone();
     }
     let result = match store.read(ELECTRON_SAFE_STORAGE_SERVICE) {
-        Ok(Some(cred)) if cred.account == ELECTRON_SAFE_STORAGE_ACCOUNT => {
+        Ok(Some(cred)) if is_valid_electron_safe_storage_account(&cred.account) => {
             Ok(Zeroizing::new(cred.secret().to_vec()))
         }
         Ok(Some(cred)) => Err(format!(
             "unexpected Keychain account `{}` for `{ELECTRON_SAFE_STORAGE_SERVICE}`",
             cred.account
         )),
-        Ok(None) => Err(format!(
-            "missing `{ELECTRON_SAFE_STORAGE_SERVICE}` Keychain item"
-        )),
+        Ok(None) => match store.read(ELECTRON_SAFE_STORAGE_ALT_SERVICE) {
+            Ok(Some(cred)) if is_valid_electron_safe_storage_account(&cred.account) => {
+                Ok(Zeroizing::new(cred.secret().to_vec()))
+            }
+            Ok(Some(cred)) => Err(format!(
+                "unexpected Keychain account `{}` for `{ELECTRON_SAFE_STORAGE_ALT_SERVICE}`",
+                cred.account
+            )),
+            Ok(None) => Err(format!(
+                "missing `{ELECTRON_SAFE_STORAGE_SERVICE}` Keychain item"
+            )),
+            Err(err) => Err(err.to_string()),
+        },
         Err(err) => Err(err.to_string()),
     };
     *cached = Some(result.clone());

@@ -404,3 +404,94 @@ fn gmail_oauth_sign_in_and_reauth_flow_against_local_mock_server() {
             .is_some()
     );
 }
+
+#[test]
+fn needs_sign_in_banner_stacks_multiple_accounts_within_column_bounds() {
+    use normie_core::config::ColumnWidth;
+    use normie_core::domain::Account;
+    use std::collections::BTreeMap;
+
+    let tmp = TempAppDir::new("banner-geom");
+    let store = Store::open(&tmp.db).unwrap();
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+
+    let accounts = vec![
+        Account {
+            id: "gmail:chris@ghostly.io".to_string(),
+            kind: AccountKind::Gmail,
+            email: "chris@ghostly.io".to_string(),
+            status: AccountStatus::NeedsSignIn,
+            identities: vec![],
+        },
+        Account {
+            id: "imap:chrisxbailey@icloud.com".to_string(),
+            kind: AccountKind::Imap,
+            email: "chrisxbailey@icloud.com".to_string(),
+            status: AccountStatus::NeedsSignIn,
+            identities: vec![],
+        },
+    ];
+    let mut errors = BTreeMap::new();
+    errors.insert(
+        "gmail:chris@ghostly.io".to_string(),
+        "unexpected Keychain account `normie Key` for `normie Safe Storage` with extra explanation"
+            .to_string(),
+    );
+    errors.insert(
+        "imap:chrisxbailey@icloud.com".to_string(),
+        "unexpected Keychain account `normie Key` for `normie Safe Storage` with extra explanation"
+            .to_string(),
+    );
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .unwrap()
+            .with_accounts(accounts)
+            .with_sign_in_errors(errors)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    for (expected_w, col_width) in [
+        (720.0_f32, ColumnWidth::Standard),
+        (600.0_f32, ColumnWidth::Narrow),
+    ] {
+        rt.state.appearance.width = col_width;
+        rt.invalidate();
+        rt.frame(0.05);
+
+        let (banner, _) = rt
+            .presented("needs-sign-in-banner")
+            .expect("needs-sign-in-banner");
+        assert!(
+            (banner[2] - expected_w).abs() < 1.0,
+            "{col_width:?}: expected banner width {expected_w}, got {}",
+            banner[2]
+        );
+        let (b1, _) = rt
+            .presented("retry-sign-in-gmail:chris@ghostly.io")
+            .expect("first sign-in button");
+        let (b2, _) = rt
+            .presented("retry-sign-in-imap:chrisxbailey@icloud.com")
+            .expect("second sign-in button");
+        for (name, r) in [("b1", b1), ("b2", b2)] {
+            assert!(
+                r[0] >= banner[0] && r[0] + r[2] <= banner[0] + banner[2] + 0.5,
+                "{col_width:?} {name} overflowed banner: {r:?} vs {banner:?}"
+            );
+        }
+        assert!(
+            b1[1] + b1[3] <= b2[1] + 0.5,
+            "{col_width:?} sign-in rows must stack vertically without overlapping: {b1:?} vs {b2:?}"
+        );
+    }
+}

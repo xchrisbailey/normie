@@ -251,12 +251,37 @@ pub fn view(
     let blocked_count = open.blocked_message_count();
     if blocked_count > 0 {
         let always_label = if blocked_count == 1 {
-            "Always from this sender · ⇧I"
+            "Always from this sender"
         } else {
-            "Always from these senders · ⇧I"
+            "Always from these senders"
+        };
+        let img_btn = |key: &'static str,
+                       a11y_label: &'static str,
+                       caption: &'static str,
+                       shortcut: &'static str,
+                       cmd_id: &'static str| {
+            row()
+                .key(key)
+                .role("button")
+                .label(a11y_label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(4.0)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .fill(palette.sel)
+                .border(1.0, palette.line2)
+                .on_press_tx(move |app: &mut NormieApp, tx| {
+                    dispatch_command(app, cmd_id, Some(tx));
+                })
+                .child(text(caption).font(label_style).color(palette.fg))
+                .child(text(shortcut).font(mono_style).color(palette.fg2))
         };
         let images_bar = row()
             .key("images-bar")
+            .role("note")
             .w_full()
             .max_w(col_w)
             .px(12.0)
@@ -270,33 +295,28 @@ pub fn view(
                 text("Remote images are hidden. Loading them tells the sender you opened this.")
                     .font(label_style)
                     .color(palette.fg2)
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
             )
             .child(
-                el().key("load-images-btn")
-                    .role("button")
-                    .label("Load images")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(palette.sel)
-                    .on_press_tx(|app: &mut NormieApp, tx| {
-                        dispatch_command(app, "reader.images", Some(tx));
-                    })
-                    .child(text("Load images · i").font(mono_style).color(palette.fg)),
-            )
-            .child(
-                el().key("always-images-btn")
-                    .role("button")
-                    .label(always_label)
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(palette.sel)
-                    .on_press_tx(|app: &mut NormieApp, tx| {
-                        dispatch_command(app, "reader.imagesAlways", Some(tx));
-                    })
-                    .child(text(always_label).font(mono_style).color(palette.fg)),
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(img_btn(
+                        "load-images-btn",
+                        "Load images",
+                        "Load images",
+                        "i",
+                        "reader.images",
+                    ))
+                    .child(img_btn(
+                        "always-images-btn",
+                        always_label,
+                        always_label,
+                        "⇧I",
+                        "reader.imagesAlways",
+                    )),
             );
         root = root.child(images_bar);
     }
@@ -306,9 +326,17 @@ pub fn view(
             el().key("reader-status")
                 .w_full()
                 .max_w(col_w)
+                .px(12.0)
                 .py(6.0)
+                .radius(8.0)
                 .fill(palette.paper)
-                .child(text(note).font(label_style).color(palette.fg2)),
+                .child(
+                    text(note)
+                        .font(label_style)
+                        .color(palette.fg2)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     }
 
@@ -333,11 +361,14 @@ pub fn view(
                         palette.line2
                     },
                 )
-                .child(text(&latest_toast.text).font(label_style).color(if is_err {
-                    palette.accent
-                } else {
-                    palette.fg
-                })),
+                .child(
+                    text(&latest_toast.text)
+                        .font(label_style)
+                        .color(if is_err { palette.accent } else { palette.fg })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     }
 

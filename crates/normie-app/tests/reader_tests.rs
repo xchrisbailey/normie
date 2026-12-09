@@ -5,7 +5,7 @@ use normie_app::reader::{
 };
 use normie_app::ui::palette::filtered_items;
 use normie_app::ui::theme::ThemePalette;
-use normie_core::config::{Appearance, ColorMode};
+use normie_core::config::{Appearance, ColorMode, ColumnWidth};
 use normie_core::domain::{Address, AttachmentInfo, ThreadMessage};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::Context;
@@ -324,6 +324,76 @@ fn open_thread_row_tracks_system_dark_for_initial_reader_snapshot() {
         rt_html.contains("color-scheme: dark;"),
         "expected dark palette in open_thread_row after render with system_dark=true"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reader_images_bar_fits_buttons_within_standard_and_narrow_columns() {
+    use normie_app::app::app_spec;
+    use rune::{App, Env};
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("normie-reader-imgbar-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("reader-imgbar.sqlite");
+    let store = Store::open(&db).expect("open store");
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .expect("seed fake store");
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark).expect("init app")
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    let newsletter_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.subject.contains("Weekly"))
+        .cloned()
+        .expect("seeded newsletter with remote image");
+    assert!(rt.state.open_thread_row(newsletter_row, None));
+
+    for (expected_w, col_width) in [
+        (720.0_f32, ColumnWidth::Standard),
+        (600.0_f32, ColumnWidth::Narrow),
+    ] {
+        rt.state.appearance.width = col_width;
+        rt.invalidate();
+        rt.frame(0.05);
+
+        let (bar, _) = rt.presented("images-bar").expect("images-bar");
+        let (load_btn, _) = rt.presented("load-images-btn").expect("load-images-btn");
+        let (always_btn, _) = rt
+            .presented("always-images-btn")
+            .expect("always-images-btn");
+
+        assert!(
+            (bar[2] - expected_w).abs() < 1.0,
+            "{col_width:?}: expected images-bar width {expected_w}, got {}",
+            bar[2]
+        );
+        assert!(
+            load_btn[0] >= bar[0] && always_btn[0] >= load_btn[0] + load_btn[2] - 0.5,
+            "{col_width:?}: buttons overlapped or left bar ({load_btn:?} vs {always_btn:?} in {bar:?})"
+        );
+        assert!(
+            always_btn[0] + always_btn[2] <= bar[0] + bar[2] + 0.5,
+            "{col_width:?}: always-images-btn overflowed images-bar: btn_right={} > bar_right={}",
+            always_btn[0] + always_btn[2],
+            bar[0] + bar[2]
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

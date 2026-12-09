@@ -4,9 +4,9 @@ use normie_core::credentials::{
 };
 use normie_core::domain::AccountKind;
 use normie_core::safe_storage::{
-    AccountRecord, ELECTRON_SAFE_STORAGE_ACCOUNT, ELECTRON_SAFE_STORAGE_SERVICE,
-    ElectronAccountStatus, encrypt_v10, read_accounts_file, secret_file_path, secrets_dir,
-    write_accounts_file,
+    AccountRecord, ELECTRON_SAFE_STORAGE_ACCOUNT, ELECTRON_SAFE_STORAGE_ALT_SERVICE,
+    ELECTRON_SAFE_STORAGE_KEY_ACCOUNT, ELECTRON_SAFE_STORAGE_SERVICE, ElectronAccountStatus,
+    encrypt_v10, read_accounts_file, secret_file_path, secrets_dir, write_accounts_file,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -267,4 +267,73 @@ fn missing_or_wrong_master_key_marks_accounts_needs_sign_in_and_skips_fake() {
     let report2 = migrate_electron_credentials(&dir.0, &mut accounts, &wrong_key_store);
     assert_eq!(accounts[1].status, ElectronAccountStatus::NeedsSignIn);
     assert!(report2.error_for(gmail_id).is_some());
+}
+
+#[test]
+fn migrates_electron_credentials_with_real_os_crypt_normie_key_account_and_alt_service() {
+    let dir = TempDir::new("normie-key");
+    let secrets = secrets_dir(&dir.0);
+    std::fs::create_dir_all(&secrets).unwrap();
+    let master_pw = b"real-electron-keychain-secret";
+    let gmail_id = "gmail:chris@ghostly.io";
+    let gmail_secret =
+        br#"{"accessToken":"tok-real","refreshToken":"ref-real","expiresAt":1800000000000}"#;
+    std::fs::write(
+        secret_file_path(&secrets, gmail_id),
+        encrypt_v10(master_pw, gmail_secret),
+    )
+    .unwrap();
+
+    // 1. Primary macOS Keychain format: service "normie Safe Storage", account "normie Key"
+    let mut accounts = vec![AccountRecord {
+        id: gmail_id.to_string(),
+        kind: AccountKind::Gmail,
+        email: "chris@ghostly.io".to_string(),
+        status: ElectronAccountStatus::Ok,
+        identities: None,
+        settings: None,
+    }];
+    let store = InMemoryCredentialStore::new();
+    store
+        .write(
+            ELECTRON_SAFE_STORAGE_SERVICE,
+            ELECTRON_SAFE_STORAGE_KEY_ACCOUNT,
+            master_pw,
+        )
+        .unwrap();
+    let report = migrate_electron_credentials(&dir.0, &mut accounts, &store);
+    assert_eq!(report.migrated_count(), 1);
+    assert_eq!(report.needs_sign_in_count(), 0);
+    assert_eq!(
+        store
+            .read(&account_service_name(gmail_id))
+            .unwrap()
+            .unwrap()
+            .secret(),
+        gmail_secret
+    );
+
+    // 2. Fallback packaged service "Normie Safe Storage" + "Normie Key"
+    let alt_store = InMemoryCredentialStore::new();
+    alt_store
+        .write(ELECTRON_SAFE_STORAGE_ALT_SERVICE, "Normie Key", master_pw)
+        .unwrap();
+    let alt_report = migrate_electron_credentials(&dir.0, &mut accounts, &alt_store);
+    assert_eq!(alt_report.migrated_count(), 1);
+    assert_eq!(alt_report.needs_sign_in_count(), 0);
+
+    // 3. Unrelated account name still rejected
+    let bad_store = InMemoryCredentialStore::new();
+    bad_store
+        .write(ELECTRON_SAFE_STORAGE_SERVICE, "other-app", master_pw)
+        .unwrap();
+    let bad_report = migrate_electron_credentials(&dir.0, &mut accounts, &bad_store);
+    assert_eq!(bad_report.migrated_count(), 0);
+    assert_eq!(bad_report.needs_sign_in_count(), 1);
+    assert!(
+        bad_report
+            .error_for(gmail_id)
+            .unwrap()
+            .contains("unexpected Keychain account `other-app`")
+    );
 }
