@@ -3,7 +3,9 @@
 use crate::app::NormieApp;
 use crate::commands::dispatch_command;
 use crate::reader::OpenReader;
+use crate::ui::sync_badge;
 use crate::ui::theme::ThemePalette;
+use crate::ui::toasts::ToastKind;
 use rune::{El, Family, TextStyle, col, el, row, text};
 
 /// Builds the Reader element tree when a `Thread` is open.
@@ -18,6 +20,34 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
     state
         .reader_host
         .sync_document(open, palette, state.has_modal_overlay());
+
+    let selected_row = state.selected_row();
+    let is_starred = selected_row.is_some_and(|r| r.starred);
+    let is_unread = selected_row.is_some_and(|r| r.unread);
+    let is_muted = selected_row.is_some_and(|r| r.tags.muted);
+
+    let toolbar_btn = |key: &'static str,
+                       a11y_label: &'static str,
+                       caption: String,
+                       cmd_id: &'static str,
+                       active: bool| {
+        el().key(key)
+            .role("button")
+            .label(a11y_label)
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(if active { palette.sel } else { palette.well })
+            .border(1.0, if active { palette.accent } else { palette.line })
+            .on_press_tx(move |app: &mut NormieApp, tx| {
+                dispatch_command(app, cmd_id, Some(tx));
+            })
+            .child(text(caption).font(mono_style).color(if active {
+                palette.accent
+            } else {
+                palette.fg2
+            }))
+    };
 
     let toolbar = row()
         .key("reader-bar")
@@ -52,34 +82,65 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
             row()
                 .gap(8.0)
                 .center_y()
-                .child(
-                    el().key("reader-reply")
-                        .role("button")
-                        .label("Reply")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
-                        .on_press_tx(|app: &mut NormieApp, tx| {
-                            dispatch_command(app, "compose.reply", Some(tx));
-                        })
-                        .child(text("Reply · r").font(mono_style).color(palette.fg2)),
-                )
-                .child(
-                    el().key("reader-done")
-                        .role("button")
-                        .label("Done")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
-                        .on_press_tx(|app: &mut NormieApp, tx| {
-                            dispatch_command(app, "thread.done", Some(tx));
-                        })
-                        .child(text("Done · e").font(mono_style).color(palette.fg2)),
-                ),
+                .child(sync_badge::view(state, palette, label_style))
+                .child(toolbar_btn(
+                    "reader-reply",
+                    "Reply",
+                    "Reply · r".to_string(),
+                    "compose.reply",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-star",
+                    if is_starred { "Unstar" } else { "Star" },
+                    if is_starred {
+                        "★ Starred · s".to_string()
+                    } else {
+                        "Star · s".to_string()
+                    },
+                    "thread.star",
+                    is_starred,
+                ))
+                .child(toolbar_btn(
+                    "reader-read",
+                    if is_unread {
+                        "Mark Read"
+                    } else {
+                        "Mark Unread"
+                    },
+                    if is_unread {
+                        "Mark read · u".to_string()
+                    } else {
+                        "Unread · u".to_string()
+                    },
+                    "thread.toggleRead",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-mute",
+                    if is_muted { "Unmute" } else { "Mute" },
+                    if is_muted {
+                        "Unmute · m".to_string()
+                    } else {
+                        "Mute · m".to_string()
+                    },
+                    "thread.mute",
+                    is_muted,
+                ))
+                .child(toolbar_btn(
+                    "reader-delete",
+                    "Delete",
+                    "Delete · #".to_string(),
+                    "thread.delete",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-done",
+                    "Done",
+                    "Done · e".to_string(),
+                    "thread.done",
+                    false,
+                )),
         );
 
     let subject_text = if open.subject.is_empty() {
@@ -168,6 +229,33 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                 .py(6.0)
                 .fill(palette.paper)
                 .child(text(note).font(label_style).color(palette.fg2)),
+        );
+    }
+
+    if let Some(latest_toast) = state.toasts.last() {
+        let is_err = latest_toast.kind == ToastKind::Error;
+        root = root.child(
+            row()
+                .key("reader-toast-banner")
+                .role(if is_err { "alert" } else { "status" })
+                .label(latest_toast.text.clone())
+                .w_full()
+                .px(28.0)
+                .py(8.0)
+                .fill(palette.paper)
+                .border(
+                    1.0,
+                    if is_err {
+                        palette.accent
+                    } else {
+                        palette.line2
+                    },
+                )
+                .child(text(&latest_toast.text).font(label_style).color(if is_err {
+                    palette.accent
+                } else {
+                    palette.fg
+                })),
         );
     }
 

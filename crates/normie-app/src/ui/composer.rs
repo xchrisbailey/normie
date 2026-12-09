@@ -69,10 +69,15 @@ impl ComposerState {
     /// Starts a blank Compose message using the first available [`Account`]/[`Identity`].
     pub fn new_blank(accounts: &[Account]) -> Self {
         let identities = available_identities(accounts);
-        let (account_id, from) = identities
-            .first()
-            .cloned()
-            .unwrap_or_else(|| (String::new(), Address { name: None, address: String::new() }));
+        let (account_id, from) = identities.first().cloned().unwrap_or_else(|| {
+            (
+                String::new(),
+                Address {
+                    name: None,
+                    address: String::new(),
+                },
+            )
+        });
         Self {
             title: "New Message".to_string(),
             account_id,
@@ -97,8 +102,7 @@ impl ComposerState {
         let identity_index = identities
             .iter()
             .position(|(aid, addr)| {
-                aid == &msg.account_id
-                    && addr.address.eq_ignore_ascii_case(&msg.from.address)
+                aid == &msg.account_id && addr.address.eq_ignore_ascii_case(&msg.from.address)
             })
             .unwrap_or(0);
         let show_copies = !msg.cc.is_empty() || !msg.bcc.is_empty();
@@ -180,7 +184,12 @@ fn format_identity(from: &Address) -> String {
     }
 }
 
-fn header_field_row(label: &'static str, palette: &ThemePalette, label_style: TextStyle, input: El) -> El {
+fn header_field_row(
+    label: &'static str,
+    palette: &ThemePalette,
+    label_style: TextStyle,
+    input: El,
+) -> El {
     row()
         .w_full()
         .px(16.0)
@@ -188,12 +197,7 @@ fn header_field_row(label: &'static str, palette: &ThemePalette, label_style: Te
         .gap(12.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
-        .child(
-            text(label)
-                .font(label_style)
-                .color(palette.fg3)
-                .w(60.0),
-        )
+        .child(text(label).font(label_style).color(palette.fg3).w(60.0))
         .child(input)
 }
 
@@ -353,7 +357,12 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .on_submit(|_app: &mut NormieApp, tx| {
             tx.focus("composer-body", false);
         });
-    fields = fields.child(header_field_row("Subject", palette, label_style, subject_input));
+    fields = fields.child(header_field_row(
+        "Subject",
+        palette,
+        label_style,
+        subject_input,
+    ));
 
     let mut body_input = text_input(&composer.body, body_style)
         .key("composer-body")
