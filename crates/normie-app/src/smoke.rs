@@ -11,6 +11,7 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
+use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -160,9 +161,38 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
 
     // Verify virtualized Unified Inbox elements and accessibility tree rendered.
-    if rt.find("top-bar").is_none() || rt.find("inbox-scroll").is_none() {
-        return Err("missing top-bar or inbox-scroll in rendered element tree".to_string());
+    if rt.find("top-bar").is_none()
+        || rt.find("inbox-scroll").is_none()
+        || rt.find("sync-badge").is_none()
+    {
+        return Err("missing top-bar, sync-badge, or inbox-scroll in rendered element tree".to_string());
     }
+
+    // Verify quiet sync-badge reflects Syncing, Error, and Idle states cleanly.
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Syncing);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt.accessibility_json().to_string().contains("Sync status: Syncing") {
+        return Err("sync-badge did not reflect Syncing state".to_string());
+    }
+    rt.state.set_sync_status(
+        fake_account_id,
+        AccountSyncStatus::Error("network timeout".to_string()),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Error (network timeout)")
+    {
+        return Err("sync-badge did not reflect Error state".to_string());
+    }
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Idle);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     let first_row_key = format!(
         "row-{}-{}",
         rt.state.rows[0].account_id, rt.state.rows[0].thread_key

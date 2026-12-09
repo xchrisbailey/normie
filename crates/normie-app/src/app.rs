@@ -14,6 +14,7 @@ use normie_core::keymap::{
 };
 use normie_core::store::{Store, StoreError};
 use normie_sync::provider::MailProvider;
+use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{AppHandle, AppSpec, Cx, El, KeyEvent, Tx};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +50,7 @@ pub struct NormieApp {
     pub providers: Vec<Box<dyn MailProvider>>,
     pub accounts: Vec<Account>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
+    pub sync_states: BTreeMap<AccountId, AccountSyncStatus>,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub rows: Vec<ThreadRow>,
     pub selected: usize,
@@ -90,6 +92,7 @@ impl NormieApp {
             providers,
             accounts: Vec::new(),
             sign_in_errors: BTreeMap::new(),
+            sync_states: BTreeMap::new(),
             credential_store: None,
             rows,
             selected: 0,
@@ -123,6 +126,53 @@ impl NormieApp {
     pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
         self.credential_store = Some(store);
         self
+    }
+
+    /// Updates sync status for `account_id` and bumps `version` to refresh UI badges.
+    pub fn set_sync_status(&mut self, account_id: &str, status: AccountSyncStatus) {
+        self.sync_states.insert(account_id.to_string(), status);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Returns the aggregate sync status across configured [`Account`]s.
+    ///
+    /// Priority: `Syncing` if any account is actively syncing, else the first `Error`, else `Idle`.
+    pub fn sync_status(&self) -> AccountSyncStatus {
+        if self
+            .sync_states
+            .values()
+            .any(|s| matches!(s, AccountSyncStatus::Syncing))
+        {
+            return AccountSyncStatus::Syncing;
+        }
+        if let Some(err) = self
+            .sync_states
+            .values()
+            .find(|s| matches!(s, AccountSyncStatus::Error(_)))
+        {
+            return err.clone();
+        }
+        AccountSyncStatus::Idle
+    }
+
+    /// Re-queries `Unified Inbox` rows from SQLite after background sync persists updates.
+    pub fn refresh_inbox(&mut self) -> Result<usize, StoreError> {
+        let selected_key = self.selected_row().map(|r| r.key.clone());
+        let rows = self.store.unified_inbox(INBOX_LIMIT)?;
+        self.rows = rows;
+        if let Some(key) = selected_key {
+            if let Some(idx) = self.rows.iter().position(|r| r.key == key) {
+                self.selected = idx;
+            } else if !self.rows.is_empty() {
+                self.selected = self.selected.min(self.rows.len() - 1);
+            } else {
+                self.selected = 0;
+            }
+        } else {
+            self.selected = 0;
+        }
+        self.version = self.version.wrapping_add(1);
+        Ok(self.rows.len())
     }
 
     /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].

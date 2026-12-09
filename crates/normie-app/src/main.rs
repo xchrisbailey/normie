@@ -5,16 +5,22 @@ use normie_app::commands::{color_scheme_of, configure_app_menus};
 use normie_app::credentials::{RuneCredentialStore, StartupAccounts, load_startup_accounts};
 use normie_app::smoke;
 use normie_core::config::load_settings_or_default;
-use normie_core::credentials::CredentialStore;
+use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::load_keymap_or_default;
 use normie_core::paths::{PathInputs, resolve_db_path, resolve_user_data_dir};
+use normie_core::safe_storage::{AccountRecord, AccountSecretPayload, parse_account_secret};
 use normie_core::store::Store;
+use normie_sync::imap_provider::{
+    ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider,
+};
 use normie_sync::provider::{FakeMailProvider, MailProvider};
-use rune::App;
+use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
+use rune::{App, AppHandle};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn placeholder_init() -> NormieApp {
     unreachable!("App::init supplies runtime state")
@@ -94,6 +100,17 @@ fn main() -> ExitCode {
     let app = configure_app_menus(app, &keymap.actions);
     let init_handle = handle.clone();
 
+    let _sync_rt = if !inputs.use_fake {
+        spawn_background_sync(
+            &startup_accounts.records,
+            &cred_store,
+            &store,
+            handle.clone(),
+        )
+    } else {
+        None
+    };
+
     app.init(move || {
         let mut normie = NormieApp::from_store_with_providers(
             store,
@@ -112,4 +129,121 @@ fn main() -> ExitCode {
     .run();
 
     ExitCode::SUCCESS
+}
+
+fn imap_config_for_record(
+    record: &AccountRecord,
+    cred_store: &dyn CredentialStore,
+) -> Option<ImapConfig> {
+    let account = record.to_account();
+    if account.status != AccountStatus::Connected || account.kind == AccountKind::Fake {
+        return None;
+    }
+    let cred = cred_store.read(&account_service_name(&record.id)).ok()??;
+    let payload = parse_account_secret(cred.secret()).ok()?;
+
+    match (record.kind, payload) {
+        (AccountKind::Gmail, AccountSecretPayload::OAuthTokenSet { access_token, .. }) => {
+            Some(ImapConfig::gmail(
+                record.email.clone(),
+                Arc::new(StaticTokenProvider(access_token)),
+            ))
+        }
+        (AccountKind::Imap, AccountSecretPayload::Password { password }) => {
+            let settings = record.settings.as_ref()?;
+            let imap = settings.get("imap")?;
+            let host = imap.get("host")?.as_str()?.to_string();
+            let port = imap.get("port")?.as_u64()? as u16;
+            let security = match imap.get("security").and_then(|v| v.as_str()) {
+                Some("starttls") => ImapSecurity::StartTls,
+                Some("none") => ImapSecurity::Plaintext,
+                _ => ImapSecurity::Tls,
+            };
+            let user = settings
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&record.email)
+                .to_string();
+            let saves_sent = settings
+                .get("savesSent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(ImapConfig {
+                host,
+                port,
+                security,
+                user,
+                auth: ImapAuth::Password(password),
+                saves_sent,
+                tls_config: None,
+                idle_timeout: Duration::from_secs(29 * 60),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn spawn_background_sync(
+    records: &[AccountRecord],
+    cred_store: &Arc<dyn CredentialStore>,
+    store: &Store,
+    app_handle: AppHandle<NormieApp>,
+) -> Option<tokio::runtime::Runtime> {
+    let mut configs = Vec::new();
+    for rec in records {
+        if let Some(imap_cfg) = imap_config_for_record(rec, cred_store.as_ref()) {
+            configs.push((rec.clone(), imap_cfg));
+        }
+    }
+    if configs.is_empty() {
+        return None;
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .thread_name("normie-sync")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("normie: failed to start sync runtime: {err}");
+            return None;
+        }
+    };
+
+    for (rec, imap_cfg) in configs {
+        let acct = rec.to_account();
+        let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
+        if !acct.identities.is_empty() {
+            eng_cfg.identities = acct.identities.into_iter().map(|i| i.address).collect();
+        }
+        let status_handle = app_handle.clone();
+        let inbox_handle = app_handle.clone();
+        let observer = SyncObserver {
+            on_status: Arc::new(move |account_id, status| {
+                let id = account_id.to_string();
+                status_handle.update(move |app, _| {
+                    app.set_sync_status(&id, status);
+                });
+            }),
+            on_inbox_changed: Arc::new(move |_| {
+                inbox_handle.update(|app, _| {
+                    let _ = app.refresh_inbox();
+                });
+            }),
+        };
+
+        let store_clone = store.clone();
+        let _guard = rt.enter();
+        let engine = Arc::new(SyncEngine::new(
+            eng_cfg,
+            Box::new(ImapProvider::new(imap_cfg)),
+            store_clone,
+            observer,
+        ));
+        let _handle = engine.spawn_live();
+    }
+
+    Some(rt)
 }

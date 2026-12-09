@@ -1,6 +1,7 @@
 //! Virtualized `Unified Inbox` view.
 
 use crate::app::NormieApp;
+use crate::ui::sync_badge;
 use crate::ui::theme::ThemePalette;
 use rune::{Color, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -38,10 +39,16 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             ),
         )
         .child(
-            text("j/k move · e done · ⌘K commands · ? keys")
-                .key("key-hints")
-                .font(mono_style)
-                .color(palette.fg3),
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(sync_badge::view(state, palette, label_style))
+                .child(
+                    text("j/k move · e done · ⌘K commands · ? keys")
+                        .key("key-hints")
+                        .font(mono_style)
+                        .color(palette.fg3),
+                ),
         );
 
     let content = if count == 0 {
