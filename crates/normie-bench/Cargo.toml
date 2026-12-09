@@ -1,0 +1,20 @@
+[package]
+name = "normie-bench"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "normie-bench"
+path = "src/main.rs"
+
+[dependencies]
+normie-app = { path = "../normie-app" }
+normie-core.workspace = true
+rune.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

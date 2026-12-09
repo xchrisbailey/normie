@@ -2325,6 +2325,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "normie-bench"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "normie-app",
+ "normie-core",
+ "rune",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "normie-bundle"
 version = "0.2.0"
 dependencies = [
