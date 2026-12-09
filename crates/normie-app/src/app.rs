@@ -1,5 +1,6 @@
 //! Application state, bundled fonts, theme resolution, Reader lifecycle, and command routing.
 
+use crate::attachments::{AttachmentError, AttachmentService, safe_filename};
 use crate::commands::{
     active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
     token_of_key_event,
@@ -8,7 +9,11 @@ use crate::reader::{OpenReader, ReaderHost};
 use crate::ui::palette::{self, PaletteState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
-use crate::ui::{composer::{self, ComposerFocus, ComposerState}, inbox, key_help, reader};
+use crate::ui::{
+    composer::{self, ComposerFocus, ComposerState},
+    inbox, key_help, reader,
+};
+use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
 use normie_core::config::{
     Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
 };
@@ -285,7 +290,13 @@ pub struct NormieApp {
     pub outbox_clock_ms: i64,
     pub outbox_seq: u64,
     pub outbox_notifier: Option<Arc<Notify>>,
+    pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    pub updater: Updater,
+    pub update_state: UpdateState,
+    pub update_note: Option<String>,
+    pub update_history: Vec<UpdateState>,
+    pub last_opened_url: Option<String>,
     started_at: Instant,
 }
 
@@ -392,7 +403,13 @@ impl NormieApp {
             outbox_clock_ms: current_epoch_ms(),
             outbox_seq: 1,
             outbox_notifier: None,
+            attachments: AttachmentService::default(),
             app_handle: None,
+            updater: Updater::new(UpdaterConfig::from_env()),
+            update_state: UpdateState::Idle,
+            update_note: None,
+            update_history: Vec::new(),
+            last_opened_url: None,
             started_at: Instant::now(),
         };
         app.recompute_visible_rows();
@@ -444,6 +461,12 @@ impl NormieApp {
     /// Attaches the background `Scheduler` [`Notify`] handle so `Outbox` writes wake it immediately.
     pub fn with_outbox_notifier(mut self, notifier: Arc<Notify>) -> Self {
         self.outbox_notifier = Some(notifier);
+        self
+    }
+
+    /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
+    pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
+        self.attachments = service;
         self
     }
 
@@ -513,6 +536,108 @@ impl NormieApp {
             });
         }));
         self.sync_native_color_scheme();
+    }
+
+    /// Overrides the self-updater engine (used in tests and smoke harnesses).
+    pub fn with_updater(mut self, updater: Updater) -> Self {
+        self.update_state = updater.state();
+        self.updater = updater;
+        self
+    }
+
+    /// Applies an [`UpdateState`] transition to UI state and updates the quiet status note.
+    pub fn apply_update_state(&mut self, next: UpdateState, explicit: bool) {
+        let current_version = self.updater.config().current_version.clone();
+        self.update_note = match &next {
+            UpdateState::Idle => {
+                if explicit {
+                    Some(update_note(&next, &current_version))
+                } else {
+                    None
+                }
+            }
+            _ => Some(update_note(&next, &current_version)),
+        };
+        self.update_state = next.clone();
+        self.update_history.push(next);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Triggers an update check (async via `AppHandle` in GUI runs, synchronous in headless/test runs).
+    pub fn check_for_updates(&mut self, _tx: Option<&mut Tx>) {
+        if matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
+            let current_version = self.updater.config().current_version.clone();
+            self.update_note = Some(update_note(&self.update_state, &current_version));
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            self.update_note = Some("Checking for updates…".to_string());
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+
+        if let Some(handle) = self.app_handle.clone() {
+            self.apply_update_state(UpdateState::Checking, true);
+            self.updater.spawn_check(move |state| {
+                handle.update(move |app, _tx| {
+                    app.apply_update_state(state, true);
+                });
+            });
+        } else {
+            let mut states = Vec::new();
+            self.updater.check_now_blocking(|s| states.push(s));
+            for state in states {
+                self.apply_update_state(state, true);
+            }
+        }
+    }
+
+    /// Installs and relaunches when ready, or opens the browser download URL on `ManualDownload`.
+    pub fn install_or_download_update(&mut self, tx: Option<&mut Tx>) -> bool {
+        match self.update_state.clone() {
+            UpdateState::ReadyToRestart { .. } => match self.updater.install_and_relaunch() {
+                Ok(()) => {
+                    if let Some(tx) = tx {
+                        tx.quit();
+                    }
+                    if let Some(ref handle) = self.app_handle {
+                        handle.quit();
+                    }
+                    true
+                }
+                Err(err) => {
+                    self.apply_update_state(
+                        UpdateState::Error {
+                            message: err.to_string(),
+                        },
+                        true,
+                    );
+                    false
+                }
+            },
+            UpdateState::ManualDownload { url, .. } => {
+                self.last_opened_url = Some(url.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.open_url(&url);
+                } else {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg(&url)
+                        .spawn();
+                }
+                true
+            }
+            _ => {
+                self.update_note = Some(
+                    "No update is ready to install. Check for Updates looks for one.".to_string(),
+                );
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
     }
 
     /// Refreshes the open Reader if a background prefetch completed for its active `Thread`.
@@ -936,14 +1061,57 @@ impl NormieApp {
 
     /// Handles an attachment Open/Save click forwarded from Shadow DOM via `WKScriptMessageHandler`.
     pub fn handle_reader_attachment(&mut self, action: &str, message_id: i64, index: usize) {
-        if let Some(open) = self.reader.as_mut() {
-            let summary = format!("{action}:{message_id}:{index}");
-            open.last_attachment_event = Some(summary);
-            open.status_note = Some(format!(
-                "Attachment {action} requested for message {message_id} (part {index})"
-            ));
+        let Some(open) = self.reader.as_mut() else {
+            return;
+        };
+        open.last_attachment_event = Some(format!("{action}:{message_id}:{index}"));
+        if action != "open" && action != "save" {
+            open.status_note = Some(format!("Unsupported attachment action: {action}"));
             self.version = self.version.wrapping_add(1);
+            return;
         }
+
+        let content = match self.attachments.resolve_attachment(
+            &self.store,
+            &mut self.providers,
+            message_id,
+            index,
+        ) {
+            Ok(c) => c,
+            Err(AttachmentError::NotFound) => {
+                open.status_note = Some("That attachment is no longer available.".to_string());
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+            Err(err) => {
+                open.status_note = Some(format!("Couldn't load attachment: {err}"));
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        };
+
+        let display_name = safe_filename(&content.filename);
+        let note = match action {
+            "open" => match self.attachments.open_attachment(&content) {
+                Ok(_) => format!("Opened {display_name}"),
+                Err(AttachmentError::RiskyFile(name)) => format!(
+                    "\"{name}\" could run code, so Normie won't open it. Save it to look at it."
+                ),
+                Err(err) => format!("Couldn't open \"{display_name}\": {err}"),
+            },
+            "save" => match self.attachments.save_attachment(&content) {
+                Ok(Some(dest)) => format!("Saved {}", dest.display()),
+                Ok(None) => {
+                    self.version = self.version.wrapping_add(1);
+                    return;
+                }
+                Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+            },
+            _ => return,
+        };
+
+        open.status_note = Some(note);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Returns a mutable reference to the active [`ComposerState`] when mounted.

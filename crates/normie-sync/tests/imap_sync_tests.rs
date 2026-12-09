@@ -7,8 +7,8 @@ use normie_sync::mock_imap::MockImapServer;
 use normie_sync::provider::AsyncMailProvider;
 use normie_sync::sync_engine::{AccountSyncStatus, SyncEngine, SyncEngineConfig, SyncObserver};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -114,7 +114,9 @@ async fn end_to_end_gmail_initial_sync_condstore_uid_diff_and_live_idle() {
         port: server.port(),
         security: ImapSecurity::Plaintext,
         user: "me@gmail.com".to_string(),
-        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("test-oauth-token".to_string()))),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider(
+            "test-oauth-token".to_string(),
+        ))),
         saves_sent: true,
         tls_config: None,
         idle_timeout: Duration::from_secs(60),
@@ -239,7 +241,10 @@ async fn end_to_end_gmail_initial_sync_condstore_uid_diff_and_live_idle() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let current = store.unified_inbox(50).unwrap();
-        if current.iter().any(|r| r.thread_key == "9003" && r.snippet == "Arrived over IDLE.") {
+        if current
+            .iter()
+            .any(|r| r.thread_key == "9003" && r.snippet == "Arrived over IDLE.")
+        {
             break;
         }
         assert!(
@@ -350,11 +355,8 @@ async fn sync_engine_emits_error_status_on_server_rejection_and_recovers() {
     assert_eq!(store.unified_inbox(10).unwrap().len(), 1);
 
     let recorded = statuses.lock().unwrap();
-    assert!(
-        recorded
-            .iter()
-            .any(|s| matches!(s, AccountSyncStatus::Error(msg) if msg.contains("temporary mailbox busy")))
-    );
+    assert!(recorded.iter().any(
+        |s| matches!(s, AccountSyncStatus::Error(msg) if msg.contains("temporary mailbox busy"))
+    ));
     assert_eq!(recorded.last(), Some(&AccountSyncStatus::Idle));
 }
-

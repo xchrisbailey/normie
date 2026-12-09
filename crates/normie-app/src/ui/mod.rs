@@ -7,3 +7,4 @@ pub mod settings;
 pub mod splits;
 pub mod sync_badge;
 pub mod theme;
+pub mod update_badge;

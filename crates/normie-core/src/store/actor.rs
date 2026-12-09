@@ -5,6 +5,10 @@ use crate::domain::{
     OutboxItem, OutboxState, OutgoingMessage, RemoteHeader, RowTags, SyncState, ThreadMessage,
     ThreadRow, thread_row_key,
 };
+use crate::mime::{
+    AttachmentContent, ParsedBody, extract_attachment_content, parse_message_body,
+    resolve_cid_images,
+};
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{BTreeSet, HashSet};
@@ -36,6 +40,15 @@ impl Default for StoreConfig {
             idle_shrink_after: DEFAULT_IDLE_SHRINK,
         }
     }
+}
+
+/// Server coordinates (`account_id`, `mailbox`, `uid`) for a stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLocator {
+    pub id: i64,
+    pub account_id: String,
+    pub mailbox: String,
+    pub uid: u32,
 }
 
 /// Runtime PRAGMA and memory-shrink diagnostics for a [`Store`].
@@ -377,11 +390,7 @@ impl Store {
     }
 
     /// Replaces the known `Identity` addresses for `account_id`.
-    pub fn set_identities(
-        &self,
-        account_id: &str,
-        addresses: &[String],
-    ) -> Result<(), StoreError> {
+    pub fn set_identities(&self, account_id: &str, addresses: &[String]) -> Result<(), StoreError> {
         let account_id = account_id.to_string();
         let addresses: Vec<String> = addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
         self.with_writer(move |conn| {
@@ -395,10 +404,7 @@ impl Store {
                     "INSERT OR IGNORE INTO identities(account_id, address) VALUES (?1, ?2)",
                     params![account_id, addr],
                 )?;
-                tx.execute(
-                    "DELETE FROM contacts WHERE address = ?1",
-                    params![addr],
-                )?;
+                tx.execute("DELETE FROM contacts WHERE address = ?1", params![addr])?;
             }
             tx.commit()?;
             Ok(())
@@ -448,12 +454,90 @@ impl Store {
         })
     }
 
-    /// Upserts `mailboxes` for `account_id`, pruning any un-synced stale entries.
-    pub fn set_mailboxes(
+    /// Returns server coordinates (`account_id`, `mailbox`, `uid`) for `message_id`.
+    pub fn message_locator(&self, message_id: i64) -> Result<Option<MessageLocator>, StoreError> {
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT id, account_id, mailbox, uid FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| {
+                    let uid_i64: i64 = r.get(3)?;
+                    Ok(MessageLocator {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        mailbox: r.get(2)?,
+                        uid: u32::try_from(uid_i64).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Returns stored raw RFC 5322 bytes for `message_id`, if present in `bodies`.
+    pub fn message_raw_bytes(&self, message_id: i64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT raw FROM bodies WHERE message_id = ?1",
+                params![message_id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map(|opt| opt.filter(|b| !b.is_empty()))
+        })
+    }
+
+    /// Extracts decoded attachment bytes for `(message_id, index)` from local `bodies.raw`.
+    pub fn message_attachment(
         &self,
-        account_id: &str,
-        mailboxes: &[Mailbox],
-    ) -> Result<(), StoreError> {
+        message_id: i64,
+        index: usize,
+    ) -> Result<Option<AttachmentContent>, StoreError> {
+        let Some(raw) = self.message_raw_bytes(message_id)? else {
+            return Ok(None);
+        };
+        Ok(extract_attachment_content(&raw, index))
+    }
+
+    /// Persists fetched RFC 5322 raw bytes for `message_id`, extracting `text`, `html` (with
+    /// inline `cid:` images embedded as `data:` URIs), and `attachments_json`.
+    pub fn store_message_body_raw(
+        &self,
+        message_id: i64,
+        raw: &[u8],
+    ) -> Result<ParsedBody, StoreError> {
+        let parsed = parse_message_body(raw);
+        let raw_owned = raw.to_vec();
+        let text = parsed.text.clone().unwrap_or_default();
+        let html = parsed.html.clone().unwrap_or_default();
+        let attachments_json =
+            serde_json::to_string(&parsed.attachments).unwrap_or_else(|_| "[]".to_string());
+
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO bodies(message_id, raw, text, html, attachments_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(message_id) DO UPDATE SET
+                   raw = excluded.raw,
+                   text = excluded.text,
+                   html = excluded.html,
+                   attachments_json = excluded.attachments_json",
+                params![message_id, raw_owned, text, html, attachments_json],
+            )?;
+            tx.execute(
+                "UPDATE messages SET has_body = 1 WHERE id = ?1",
+                params![message_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        Ok(parsed)
+    }
+
+    /// Upserts `mailboxes` for `account_id`, pruning any un-synced stale entries.
+    pub fn set_mailboxes(&self, account_id: &str, mailboxes: &[Mailbox]) -> Result<(), StoreError> {
         let account_id = account_id.to_string();
         let mailboxes = mailboxes.to_vec();
         self.with_writer(move |conn| {
@@ -575,9 +659,10 @@ impl Store {
                  WHERE account_id = ?1 AND mailbox = ?2 AND has_body = 0 AND date >= ?3
                  ORDER BY date DESC LIMIT ?4",
             )?;
-            let rows = stmt.query_map(params![account_id, mailbox, window_start_ms, limit], |r| {
-                r.get::<_, i64>(0).map(|v| v as u32)
-            })?;
+            let rows = stmt
+                .query_map(params![account_id, mailbox, window_start_ms, limit], |r| {
+                    r.get::<_, i64>(0).map(|v| v as u32)
+                })?;
             rows.collect()
         })
     }
@@ -1093,9 +1178,8 @@ fn merge_threads(
     touched: &mut BTreeSet<String>,
 ) -> rusqlite::Result<()> {
     for table in ["messages", "thread_refs", "pending_changes"] {
-        let sql = format!(
-            "UPDATE {table} SET thread_key = ?1 WHERE account_id = ?2 AND thread_key = ?3"
-        );
+        let sql =
+            format!("UPDATE {table} SET thread_key = ?1 WHERE account_id = ?2 AND thread_key = ?3");
         conn.execute(&sql, params![into_key, account_id, from_key])?;
     }
     let deleted = conn.execute(
@@ -1418,10 +1502,7 @@ fn apply_changes_tx(
         }
         touched.insert(thread_key.clone());
 
-        let from_json = h
-            .from
-            .as_ref()
-            .and_then(|f| serde_json::to_string(f).ok());
+        let from_json = h.from.as_ref().and_then(|f| serde_json::to_string(f).ok());
         let to_json = serde_json::to_string(&h.to).unwrap_or_else(|_| "[]".to_string());
         let flags_json = serde_json::to_string(&h.flags).unwrap_or_else(|_| "[]".to_string());
         let labels_json = serde_json::to_string(&h.labels).unwrap_or_else(|_| "[]".to_string());
@@ -1657,7 +1738,13 @@ fn query_thread_messages(
                 EXISTS (
                     SELECT 1 FROM image_senders s
                     WHERE s.address = lower(json_extract(m.from_json, '$.address'))
-                ) AS images_allowed
+                ) AS images_allowed,
+                CASE
+                    WHEN b.raw IS NOT NULL AND length(b.raw) > 0
+                         AND (b.html IS NULL OR b.attachments_json IS NULL OR instr(lower(b.html), 'cid:') > 0)
+                    THEN b.raw
+                    ELSE NULL
+                END AS raw_needed
          FROM messages m
          LEFT JOIN bodies b ON b.message_id = m.id
          WHERE m.account_id = ?1 AND m.thread_key = ?2
@@ -1669,20 +1756,44 @@ fn query_thread_messages(
         let to_json: String = r.get(2)?;
         let date: i64 = r.get(3)?;
         let subject: String = r.get(4)?;
-        let text: Option<String> = r.get(5)?;
+        let mut text: Option<String> = r.get(5)?;
         let html_raw: Option<String> = r.get(6)?;
         let attachments_json: Option<String> = r.get(7)?;
         let images_allowed: i64 = r.get(8)?;
+        let raw_needed: Option<Vec<u8>> = r.get(9)?;
 
         let from: Option<Address> = from_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
         let to: Vec<Address> = serde_json::from_str(&to_json).unwrap_or_default();
-        let html = html_raw.filter(|h| !h.is_empty());
-        let attachments: Vec<AttachmentInfo> = attachments_json
+
+        let mut html = html_raw
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+        let mut attachments: Vec<AttachmentInfo> = attachments_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+
+        if let Some(raw) = raw_needed.as_deref().filter(|b| !b.is_empty()) {
+            if html_raw.is_none() || attachments_json.is_none() {
+                let parsed = parse_message_body(raw);
+                if html_raw.is_none() {
+                    html = parsed.html;
+                } else if let Some(existing) = html {
+                    html = Some(resolve_cid_images(&existing, raw));
+                }
+                if text.as_deref().is_none_or(|t| t.is_empty()) && parsed.text.is_some() {
+                    text = parsed.text;
+                }
+                if attachments_json.is_none() {
+                    attachments = parsed.attachments;
+                }
+            } else if let Some(existing) = html {
+                html = Some(resolve_cid_images(&existing, raw));
+            }
+        }
 
         Ok(ThreadMessage {
             id,

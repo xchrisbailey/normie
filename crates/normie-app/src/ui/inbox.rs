@@ -2,8 +2,9 @@
 
 use crate::app::NormieApp;
 use crate::ui::settings::SettingsTab;
-use crate::ui::{splits, sync_badge};
 use crate::ui::theme::ThemePalette;
+use crate::ui::update_badge;
+use crate::ui::{splits, sync_badge};
 use rune::{Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
 /// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
@@ -18,6 +19,9 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     let count = state.rows.len();
     let show_hints = cx.window_size().0 >= 980.0;
     let mut tools = row().gap(10.0).center_y();
+    if let Some(badge) = update_badge::view(state, palette) {
+        tools = tools.child(badge);
+    }
     tools = tools.child(sync_badge::view(state, palette, label_style));
     if show_hints {
         tools = tools.child(

@@ -5,6 +5,7 @@ use normie_app::commands::{color_scheme_of, configure_app_menus};
 use normie_app::credentials::{RuneCredentialStore, StartupAccounts, load_startup_accounts};
 use normie_app::reader::webview;
 use normie_app::smoke;
+use normie_app::updater::{Updater, UpdaterConfig, infer_current_app_bundle};
 use normie_core::config::load_settings_or_default;
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
@@ -92,7 +93,9 @@ fn main() -> ExitCode {
                 eprintln!("normie: failed to seed fake mailbox: {err}");
                 return ExitCode::FAILURE;
             }
-            providers.push(Box::new(FakeMailProvider::gmail("me@example.com")));
+            providers.push(Box::new(
+                FakeMailProvider::gmail("me@example.com").with_account_id("fake:me@example.com"),
+            ));
             let accounts = vec![Account {
                 id: "fake:me@example.com".to_string(),
                 kind: AccountKind::Fake,
@@ -121,6 +124,7 @@ fn main() -> ExitCode {
     let init_handle = handle.clone();
     let font_handle = handle.clone();
     let watch_handle = handle.clone();
+    let update_handle = handle.clone();
     let initial_families = settings.appearance.font_families();
 
     let _watcher = ConfigWatcher::start_default(&user_data_dir, move |events| {
@@ -132,6 +136,16 @@ fn main() -> ExitCode {
     font_handle.update(move |_state, tx| {
         tx.set_font_families(initial_families.0, initial_families.1);
     });
+
+    let updater_config = UpdaterConfig::from_env();
+    let updater = Updater::new(updater_config);
+    if !inputs.use_fake && infer_current_app_bundle().is_some() {
+        updater.start_background_loop(move |state| {
+            update_handle.update(move |app, _tx| {
+                app.apply_update_state(state, false);
+            });
+        });
+    }
 
     let (_sync_rt, outbox_notifier) = if !inputs.use_fake {
         spawn_background_sync(
@@ -160,7 +174,8 @@ fn main() -> ExitCode {
         .with_credential_store(cred_store)
         .with_app_handle(init_handle)
         .with_keymap_path(keymap_path.clone())
-        .with_splits_path(splits_path.clone());
+        .with_splits_path(splits_path.clone())
+        .with_updater(updater);
         if let Some(notifier) = outbox_notifier {
             normie = normie.with_outbox_notifier(notifier);
         }

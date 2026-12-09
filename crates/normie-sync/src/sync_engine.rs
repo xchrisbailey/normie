@@ -145,10 +145,7 @@ impl SyncEngine {
     }
 
     pub fn provider_caps(&self) -> Caps {
-        self.state
-            .try_lock()
-            .map(|m| m.caps)
-            .unwrap_or_default()
+        self.state.try_lock().map(|m| m.caps).unwrap_or_default()
     }
 
     fn window_start_ms(&self) -> i64 {
@@ -172,11 +169,7 @@ impl SyncEngine {
             return vec![primary.path.clone()];
         }
         let mut out = vec![primary.path.clone()];
-        for role in [
-            MailboxRole::Sent,
-            MailboxRole::Archive,
-            MailboxRole::Trash,
-        ] {
+        for role in [MailboxRole::Sent, MailboxRole::Archive, MailboxRole::Trash] {
             if let Some(path) = meta
                 .mailboxes
                 .iter()
@@ -228,7 +221,10 @@ impl SyncEngine {
                 .map_err(|e| SyncError::Other(e.to_string()))?;
 
             let primary = if caps.labels {
-                boxes.iter().find(|m| m.role == Some(MailboxRole::All)).cloned()
+                boxes
+                    .iter()
+                    .find(|m| m.role == Some(MailboxRole::All))
+                    .cloned()
             } else {
                 boxes
                     .iter()
@@ -311,10 +307,7 @@ impl SyncEngine {
                 .changes(mailbox, since.as_ref(), ChangesOptions { window_start })
                 .await?;
             let server_uids = if since.is_some() && !cs.reset && !caps.qresync {
-                Some(
-                    prov.uids(mailbox, ChangesOptions { window_start })
-                        .await?,
-                )
+                Some(prov.uids(mailbox, ChangesOptions { window_start }).await?)
             } else {
                 None
             };
@@ -412,7 +405,12 @@ impl SyncEngine {
         loop {
             let uids = self
                 .store
-                .uids_needing_bodies(&self.cfg.account_id, mailbox, window_start, self.cfg.body_batch)
+                .uids_needing_bodies(
+                    &self.cfg.account_id,
+                    mailbox,
+                    window_start,
+                    self.cfg.body_batch,
+                )
                 .map_err(|e| SyncError::Other(e.to_string()))?;
             if uids.is_empty() {
                 return Ok(());

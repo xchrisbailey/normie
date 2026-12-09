@@ -328,6 +328,15 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.set_color_mode(ColorMode::Dark);
             true
         }
+        "update.check" => {
+            app.close_overlays(tx.as_deref_mut());
+            app.check_for_updates(tx);
+            true
+        }
+        "update.install" => {
+            app.close_overlays(tx.as_deref_mut());
+            app.install_or_download_update(tx)
+        }
         _ => true,
     };
 
