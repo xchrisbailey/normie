@@ -5,11 +5,13 @@ use crate::domain::{
     RemoteHeader, RowTags, SyncState, ThreadMessage, ThreadRow, thread_row_key,
 };
 use crate::mime::{
-    AttachmentContent, ParsedBody, extract_attachment_content, parse_message_body,
-    resolve_cid_images,
+    AttachmentContent, ParsedBody, extract_attachment_content, extract_attachments,
+    parse_message_body, resolve_cid_images,
 };
+use crate::search::{ParsedSearchQuery, parse_search_query};
 use crate::store::migrations::{SchemaError, apply_migrations};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -364,6 +366,21 @@ impl Store {
     /// woken `Thread`s, `Snooze`d `Thread`s, and `Reminder` `Thread`s via indexed queries.
     pub fn unified_inbox(&self, limit: usize) -> Result<Vec<ThreadRow>, StoreError> {
         self.with_reader(move |conn| query_unified_inbox(conn, limit))
+    }
+
+    /// Searches synced `Thread`s (including archived/older mail) via SQLite FTS5 and structured operators.
+    pub fn search(
+        &self,
+        query: &str,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ThreadRow>, StoreError> {
+        let parsed = parse_search_query(query);
+        if parsed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let account_id = account_id.map(str::to_string);
+        self.with_reader(move |conn| query_search(conn, &parsed, account_id.as_deref(), limit))
     }
 
     /// Marks a `Thread` as [`Done`](crate::domain::ThreadAction::Done) locally (`in_inbox = 0`).
@@ -910,6 +927,146 @@ fn query_unified_inbox(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<
     all.sort_by_key(|r| std::cmp::Reverse(r.sort_key()));
     all.truncate(limit);
     Ok(all.into_iter().map(RawRowData::into_thread_row).collect())
+}
+
+fn push_thread_predicates(
+    where_clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+    parsed: &ParsedSearchQuery,
+    account_id: Option<&str>,
+    include_dates: bool,
+) {
+    if let Some(acct) = account_id {
+        params.push(SqlValue::Text(acct.to_string()));
+        where_clauses.push(format!("t.account_id = ?{}", params.len()));
+    }
+    if let Some(unread) = parsed.unread {
+        params.push(SqlValue::Integer(i64::from(unread)));
+        where_clauses.push(format!("t.unread = ?{}", params.len()));
+    }
+    if let Some(starred) = parsed.starred {
+        params.push(SqlValue::Integer(i64::from(starred)));
+        where_clauses.push(format!("t.starred = ?{}", params.len()));
+    }
+    if let Some(has_att) = parsed.has_attachment {
+        let exists_expr = "EXISTS (SELECT 1 FROM messages m2 JOIN bodies b ON b.message_id = m2.id \
+             WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key \
+             AND b.attachments_json IS NOT NULL AND json_array_length(b.attachments_json) > 0)";
+        if has_att {
+            where_clauses.push(exists_expr.to_string());
+        } else {
+            where_clauses.push(format!("NOT {exists_expr}"));
+        }
+    }
+    for label in &parsed.labels {
+        params.push(SqlValue::Text(label.clone()));
+        let p_thread = params.len();
+        params.push(SqlValue::Text(label.clone()));
+        let p_box = params.len();
+        params.push(SqlValue::Text(label.clone()));
+        let p_msg_lbl = params.len();
+        where_clauses.push(format!(
+            "(EXISTS (SELECT 1 FROM json_each(t.labels_json) j WHERE lower(j.value) = lower(?{p_thread})) \
+             OR EXISTS (SELECT 1 FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key \
+             AND (lower(m2.mailbox) = lower(?{p_box}) OR EXISTS (SELECT 1 FROM json_each(m2.labels_json) j2 WHERE lower(j2.value) = lower(?{p_msg_lbl})))))"
+        ));
+    }
+    if include_dates {
+        if let Some(after_ms) = parsed.after_ms {
+            params.push(SqlValue::Integer(after_ms));
+            let p1 = params.len();
+            params.push(SqlValue::Integer(after_ms));
+            let p2 = params.len();
+            where_clauses.push(format!(
+                "(EXISTS (SELECT 1 FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key AND m2.date >= ?{p1}) \
+                 OR (NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key) AND t.last_date >= ?{p2}))"
+            ));
+        }
+        if let Some(before_ms) = parsed.before_ms {
+            params.push(SqlValue::Integer(before_ms));
+            let p1 = params.len();
+            params.push(SqlValue::Integer(before_ms));
+            let p2 = params.len();
+            where_clauses.push(format!(
+                "(EXISTS (SELECT 1 FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key AND m2.date < ?{p1}) \
+                 OR (NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.account_id = t.account_id AND m2.thread_key = t.thread_key) AND t.last_date < ?{p2}))"
+            ));
+        }
+    }
+}
+
+fn query_search(
+    conn: &Connection,
+    parsed: &ParsedSearchQuery,
+    account_id: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<ThreadRow>> {
+    let mut params: Vec<SqlValue> = Vec::new();
+    let mut where_clauses: Vec<String> = Vec::new();
+
+    let sql = if let Some(fts_match) = parsed.to_fts_query() {
+        params.push(SqlValue::Text(fts_match));
+        let mut msg_clauses = vec![format!("search MATCH ?{}", params.len())];
+        if let Some(acct) = account_id {
+            params.push(SqlValue::Text(acct.to_string()));
+            msg_clauses.push(format!("m.account_id = ?{}", params.len()));
+        }
+        if let Some(after_ms) = parsed.after_ms {
+            params.push(SqlValue::Integer(after_ms));
+            msg_clauses.push(format!("m.date >= ?{}", params.len()));
+        }
+        if let Some(before_ms) = parsed.before_ms {
+            params.push(SqlValue::Integer(before_ms));
+            msg_clauses.push(format!("m.date < ?{}", params.len()));
+        }
+        push_thread_predicates(&mut where_clauses, &mut params, parsed, account_id, false);
+        params.push(SqlValue::Integer(limit as i64));
+        let limit_param = params.len();
+        let outer_where = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+        format!(
+            "SELECT {ROW_COLS}, (SELECT wake_at FROM snoozes s WHERE s.account_id = t.account_id AND s.thread_key = t.thread_key) AS wake_at \
+             FROM threads t \
+             JOIN ( \
+               SELECT m.account_id, m.thread_key, max(m.date) AS d \
+               FROM search s \
+               JOIN messages m ON m.id = s.rowid \
+               WHERE {} \
+               GROUP BY m.account_id, m.thread_key \
+             ) hit ON hit.account_id = t.account_id AND hit.thread_key = t.thread_key \
+             {outer_where} \
+             ORDER BY hit.d DESC \
+             LIMIT ?{limit_param}",
+            msg_clauses.join(" AND ")
+        )
+    } else {
+        push_thread_predicates(&mut where_clauses, &mut params, parsed, account_id, true);
+        params.push(SqlValue::Integer(limit as i64));
+        let limit_param = params.len();
+        let outer_where = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+        format!(
+            "SELECT {ROW_COLS}, (SELECT wake_at FROM snoozes s WHERE s.account_id = t.account_id AND s.thread_key = t.thread_key) AS wake_at \
+             FROM threads t \
+             {outer_where} \
+             ORDER BY t.last_date DESC \
+             LIMIT ?{limit_param}"
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |r| map_row(r, true, false))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?.into_thread_row());
+    }
+    Ok(out)
 }
 
 const NEWS_SLACK_MS: i64 = 10 * 60_000;
@@ -1523,10 +1680,13 @@ fn put_bodies_tx(
         let Some((msg_id, thread_key)) = row else {
             continue;
         };
+        let attachments = extract_attachments(&body.raw);
+        let attachments_json =
+            serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_string());
         tx.execute(
-            "INSERT INTO bodies(message_id, raw, text) VALUES (?1, ?2, ?3)
-             ON CONFLICT(message_id) DO UPDATE SET raw = excluded.raw, text = excluded.text, html = NULL",
-            params![msg_id, body.raw, body.text],
+            "INSERT INTO bodies(message_id, raw, text, attachments_json) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_id) DO UPDATE SET raw = excluded.raw, text = excluded.text, html = NULL, attachments_json = excluded.attachments_json",
+            params![msg_id, body.raw, body.text, attachments_json],
         )?;
         tx.execute(
             "UPDATE messages SET has_body = 1, snippet = ?1 WHERE id = ?2",

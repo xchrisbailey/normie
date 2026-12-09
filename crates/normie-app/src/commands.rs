@@ -275,6 +275,14 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.toggle_palette(tx);
             true
         }
+        "search.open" => {
+            app.open_search(tx);
+            true
+        }
+        "search.close" => {
+            app.close_search(tx);
+            true
+        }
         "help.keys" => {
             app.toggle_key_help(tx);
             true

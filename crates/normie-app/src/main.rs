@@ -144,7 +144,7 @@ fn main() -> ExitCode {
         });
     }
 
-    let _sync_rt = if !inputs.use_fake {
+    let sync_bundle = if !inputs.use_fake {
         spawn_background_sync(
             &startup_accounts.records,
             &cred_store,
@@ -154,6 +154,45 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let server_searcher = sync_bundle.as_ref().map(|(rt, engines)| {
+        let rt_handle = rt.handle().clone();
+        let engines = engines.clone();
+        let app_handle = handle.clone();
+        let cb: normie_app::app::ServerSearchCallback =
+            Arc::new(move |query, account_filter, generation| {
+                let engines = engines.clone();
+                let app_handle = app_handle.clone();
+                rt_handle.spawn(async move {
+                    let mut total = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for engine in &engines {
+                        if account_filter
+                            .as_deref()
+                            .is_some_and(|want| want != engine.account_id())
+                        {
+                            continue;
+                        }
+                        match engine.search_server(&query).await {
+                            Ok(n) => total += n,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    let result = match first_err {
+                        Some(err) if total == 0 => Err(err),
+                        _ => Ok(total),
+                    };
+                    app_handle.update(move |app, _| {
+                        app.finish_server_search(generation, result);
+                    });
+                });
+            });
+        cb
+    });
+    let _sync_rt = sync_bundle.map(|(rt, _)| rt);
 
     app.init(move || {
         let mut normie = NormieApp::with_config(
@@ -173,6 +212,9 @@ fn main() -> ExitCode {
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path.clone())
         .with_updater(updater);
+        if let Some(cb) = server_searcher {
+            normie = normie.with_server_searcher(cb);
+        }
         normie.reload_keymap_from_path(&keymap_path);
         normie
     })
@@ -238,7 +280,7 @@ fn spawn_background_sync(
     cred_store: &Arc<dyn CredentialStore>,
     store: &Store,
     app_handle: AppHandle<NormieApp>,
-) -> Option<tokio::runtime::Runtime> {
+) -> Option<(tokio::runtime::Runtime, Vec<Arc<SyncEngine>>)> {
     let mut configs = Vec::new();
     for rec in records {
         if let Some(imap_cfg) = imap_config_for_record(rec, cred_store.as_ref()) {
@@ -262,6 +304,7 @@ fn spawn_background_sync(
         }
     };
 
+    let mut engines = Vec::with_capacity(configs.len());
     for (rec, imap_cfg) in configs {
         let acct = rec.to_account();
         let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
@@ -292,8 +335,9 @@ fn spawn_background_sync(
             store_clone,
             observer,
         ));
-        let _handle = engine.spawn_live();
+        let _handle = Arc::clone(&engine).spawn_live();
+        engines.push(engine);
     }
 
-    Some(rt)
+    Some((rt, engines))
 }

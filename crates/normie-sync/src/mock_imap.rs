@@ -1,8 +1,10 @@
 //! Reusable in-process Tokio mock IMAP server harness for integration tests.
 
+use crate::provider::matches_raw_message;
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mail_parser::MessageParser;
+use normie_core::search::parse_search_query;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -825,7 +827,13 @@ async fn handle_uid_search(
     let mut since_ms: Option<i64> = None;
     let mut before_ms: Option<i64> = None;
     let mut header_msg_id: Option<String> = None;
-    let mut text_query: Option<String> = None;
+    let mut gm_raw_query: Option<String> = None;
+    let mut from_queries: Vec<String> = Vec::new();
+    let mut to_queries: Vec<String> = Vec::new();
+    let mut subject_queries: Vec<String> = Vec::new();
+    let mut text_queries: Vec<String> = Vec::new();
+    let mut want_seen: Option<bool> = None;
+    let mut want_flagged: Option<bool> = None;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -849,9 +857,44 @@ async fn handle_uid_search(
                 }
                 i += 3;
             }
-            "X-GM-RAW" | "TEXT" | "SUBJECT" if i + 1 < tokens.len() => {
-                text_query = Some(tokens[i + 1].to_ascii_lowercase());
+            "X-GM-RAW" if i + 1 < tokens.len() => {
+                gm_raw_query = Some(tokens[i + 1].clone());
                 i += 2;
+            }
+            "FROM" if i + 1 < tokens.len() => {
+                from_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "TO" if i + 1 < tokens.len() => {
+                to_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "SUBJECT" if i + 1 < tokens.len() => {
+                subject_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "TEXT" if i + 1 < tokens.len() => {
+                text_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "UNSEEN" => {
+                want_seen = Some(false);
+                i += 1;
+            }
+            "SEEN" => {
+                want_seen = Some(true);
+                i += 1;
+            }
+            "FLAGGED" => {
+                want_flagged = Some(true);
+                i += 1;
+            }
+            "UNFLAGGED" => {
+                want_flagged = Some(false);
+                i += 1;
+            }
+            "ALL" => {
+                i += 1;
             }
             _ => {
                 i += 1;
@@ -859,6 +902,7 @@ async fn handle_uid_search(
         }
     }
 
+    let gm_parsed = gm_raw_query.as_deref().map(parse_search_query);
     let mut hits = Vec::new();
     for (&uid, msg) in &mb.messages {
         if let Some(ref allowed) = uid_filter
@@ -876,18 +920,89 @@ async fn handle_uid_search(
         {
             continue;
         }
+        if let Some(seen) = want_seen {
+            let is_seen = msg.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+            if is_seen != seen {
+                continue;
+            }
+        }
+        if let Some(flagged) = want_flagged {
+            let is_flagged = msg
+                .flags
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("\\Flagged"));
+            if is_flagged != flagged {
+                continue;
+            }
+        }
         if let Some(ref mid) = header_msg_id {
             let raw_str = String::from_utf8_lossy(&msg.raw);
             if !raw_str.contains(mid.as_str()) {
                 continue;
             }
         }
-        if let Some(ref q) = text_query {
-            let raw_str = String::from_utf8_lossy(&msg.raw).to_ascii_lowercase();
-            if !raw_str.contains(q.as_str()) {
-                continue;
-            }
+        if let Some(ref parsed_gm) = gm_parsed
+            && !matches_raw_message(
+                mbox_name,
+                &msg.raw,
+                &msg.flags,
+                &msg.labels,
+                Some(msg.internal_date_ms),
+                parsed_gm,
+            )
+        {
+            continue;
         }
+
+        let raw_lower = String::from_utf8_lossy(&msg.raw).to_ascii_lowercase();
+        let parsed_headers = MessageParser::default().parse_headers(&msg.raw);
+        let from_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.from())
+            .map(|l| {
+                l.mailboxes()
+                    .map(|mb| format!("{} {}", mb.name().unwrap_or(""), mb.address().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let to_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.to())
+            .map(|l| {
+                l.mailboxes()
+                    .map(|mb| format!("{} {}", mb.name().unwrap_or(""), mb.address().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let subj_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.subject())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !from_queries
+            .iter()
+            .all(|q| from_header.contains(q.as_str()))
+        {
+            continue;
+        }
+        if !to_queries.iter().all(|q| to_header.contains(q.as_str())) {
+            continue;
+        }
+        if !subject_queries
+            .iter()
+            .all(|q| subj_header.contains(q.as_str()))
+        {
+            continue;
+        }
+        if !text_queries.iter().all(|q| raw_lower.contains(q.as_str())) {
+            continue;
+        }
+
         hits.push(uid.to_string());
     }
 

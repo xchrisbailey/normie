@@ -7,6 +7,7 @@ use crate::commands::{
 };
 use crate::reader::{OpenReader, ReaderHost};
 use crate::ui::palette::{self, PaletteState};
+use crate::ui::search::{self, SEARCH_LIMIT, SearchState, ServerSearchState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
 use crate::ui::{inbox, key_help, reader};
@@ -21,6 +22,7 @@ use normie_core::keymap::{
     merge_keymap,
 };
 use normie_core::reader_cache::ReaderPrefetcher;
+use normie_core::search::ServerQuery;
 use normie_core::splits::{
     AccountSummary, SplitAccount, SplitDef, SplitEntry, SplitSummary, StringOrList,
     account_summaries, filter_rows_by_account, is_valid_split_id, load_splits_file,
@@ -226,10 +228,14 @@ impl SplitEditorState {
     }
 }
 
+/// Async server-search hook invoked when the user triggers "Search older mail on server".
+pub type ServerSearchCallback = Arc<dyn Fn(ServerQuery, Option<AccountId>, u64) + Send + Sync>;
+
 /// Top-level Rune application state for Normie.
 pub struct NormieApp {
     pub store: Store,
     pub providers: Vec<Box<dyn MailProvider>>,
+    pub server_searcher: Option<ServerSearchCallback>,
     pub prefetcher: ReaderPrefetcher,
     pub accounts: Vec<Account>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
@@ -264,6 +270,7 @@ pub struct NormieApp {
     pub resolver: KeyResolver,
     pub keymap_problems: Vec<String>,
     pub palette: PaletteState,
+    pub search: SearchState,
     pub key_help_open: bool,
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
@@ -336,6 +343,7 @@ impl NormieApp {
         let mut app = Self {
             store,
             providers,
+            server_searcher: None,
             prefetcher,
             accounts: Vec::new(),
             sign_in_errors: BTreeMap::new(),
@@ -370,6 +378,7 @@ impl NormieApp {
             resolver,
             keymap_problems: merged.problems,
             palette: PaletteState::default(),
+            search: SearchState::default(),
             key_help_open: false,
             last_command: None,
             reader: None,
@@ -426,6 +435,12 @@ impl NormieApp {
     /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
     pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
         self.attachments = service;
+        self
+    }
+
+    /// Attaches an async callback for on-demand server search ("Search older mail on server").
+    pub fn with_server_searcher(mut self, cb: ServerSearchCallback) -> Self {
+        self.server_searcher = Some(cb);
         self
     }
 
@@ -614,9 +629,9 @@ impl NormieApp {
         }
     }
 
-    /// Whether any modal overlay (`Palette`, `KeyHelp`, or `Settings`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `Search`, `KeyHelp`, or `Settings`) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
-        self.palette.open || self.key_help_open || self.settings_open
+        self.palette.open || self.search.open || self.key_help_open || self.settings_open
     }
 
     /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
@@ -915,8 +930,16 @@ impl NormieApp {
         let Some(row) = self.rows.get(self.selected).cloned() else {
             return false;
         };
-        self.prefetcher
-            .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        self.open_thread_row(row, tx)
+    }
+
+    /// Opens `row` in the Reader (works both for Inbox rows and archived/server Search results).
+    pub fn open_thread_row(&mut self, row: ThreadRow, tx: Option<&mut Tx>) -> bool {
+        if let Some(pos) = self.rows.iter().position(|r| r.key == row.key) {
+            self.selected = pos;
+            self.prefetcher
+                .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        }
 
         let doc = if let Some(hit) = self.prefetcher.get(&row.key) {
             Some(hit)
@@ -1081,6 +1104,15 @@ impl NormieApp {
         }
     }
 
+    fn restore_reader_focus_if_needed(&self, tx: Option<&mut Tx>) {
+        if let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+    }
+
     /// Opens or closes the `Cmd+K` Command Palette overlay, resigning `WKWebView` focus on open.
     pub fn toggle_palette(&mut self, tx: Option<&mut Tx>) {
         self.palette.open = !self.palette.open;
@@ -1089,11 +1121,9 @@ impl NormieApp {
         if self.palette.open {
             self.reader_host.resign_focus();
             self.key_help_open = false;
-        } else if let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
-            }
+            self.search.open = false;
+        } else {
+            self.restore_reader_focus_if_needed(tx);
         }
         self.resolver.reset();
     }
@@ -1106,29 +1136,168 @@ impl NormieApp {
             self.palette.open = false;
             self.palette.query.clear();
             self.palette.selected = 0;
-        } else if let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
-            }
+            self.search.open = false;
+        } else {
+            self.restore_reader_focus_if_needed(tx);
         }
         self.resolver.reset();
     }
 
-    /// Dismisses any open modal overlay (`Palette` or `KeyHelp`).
+    /// Dismisses any open modal overlay (`Palette`, `Search`, or `KeyHelp`).
     pub fn close_overlays(&mut self, tx: Option<&mut Tx>) {
-        let was_open = self.palette.open || self.key_help_open;
+        let was_open = self.palette.open || self.key_help_open || self.search.open;
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.search.reset(false);
+        self.key_help_open = false;
+        self.resolver.reset();
+        if was_open {
+            self.restore_reader_focus_if_needed(tx);
+        }
+    }
+
+    /// Opens the `/` Search modal overlay, resigning `WKWebView` focus if Reader is active.
+    pub fn open_search(&mut self, _tx: Option<&mut Tx>) {
+        self.reader_host.resign_focus();
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected = 0;
         self.key_help_open = false;
+        self.settings_open = false;
+        self.search.reset(true);
         self.resolver.reset();
-        if was_open && let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Closes the `/` Search modal overlay and restores Reader `WKWebView` focus if open.
+    pub fn close_search(&mut self, tx: Option<&mut Tx>) {
+        if !self.search.open {
+            return;
+        }
+        self.search.reset(false);
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        self.restore_reader_focus_if_needed(tx);
+    }
+
+    /// Runs live local SQLite FTS5 search for the current `search.query`.
+    pub fn run_local_search(&mut self) {
+        self.search.selected = 0;
+        self.search.server = ServerSearchState::Idle;
+        self.search.generation = self.search.generation.wrapping_add(1);
+        self.search.results = self
+            .store
+            .search(
+                &self.search.query.text,
+                self.account_filter.as_deref(),
+                SEARCH_LIMIT,
+            )
+            .unwrap_or_default();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Triggers on-demand server search for older mail matching `search.query`.
+    pub fn trigger_server_search(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let Some(sq) = normie_core::search::server_query(&self.search.query.text) else {
+            return false;
+        };
+        if matches!(self.search.server, ServerSearchState::Searching) {
+            return false;
+        }
+        self.search.generation = self.search.generation.wrapping_add(1);
+        let generation = self.search.generation;
+        self.search.server = ServerSearchState::Searching;
+        self.version = self.version.wrapping_add(1);
+
+        if let Some(cb) = self.server_searcher.clone() {
+            cb(sq, self.account_filter.clone(), generation);
+            return true;
+        }
+
+        let mut total_fetched = 0usize;
+        let mut first_err: Option<String> = None;
+        let default_acct = self.accounts.first().map(|a| a.id.clone());
+        let acct_filter = self.account_filter.clone();
+
+        for prov in &mut self.providers {
+            let acct_id = prov
+                .account_id()
+                .map(str::to_string)
+                .or_else(|| default_acct.clone());
+            let Some(acct_id) = acct_id else {
+                continue;
+            };
+            if acct_filter
+                .as_deref()
+                .is_some_and(|want| want != acct_id.as_str())
+            {
+                continue;
+            }
+            match prov.search_server(&acct_id, &self.store, &sq) {
+                Ok(n) => total_fetched += n,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
             }
         }
+
+        let result = match first_err {
+            Some(err) if total_fetched == 0 => Err(err),
+            _ => Ok(total_fetched),
+        };
+        self.finish_server_search(generation, result);
+        true
+    }
+
+    /// Completes an async server search and merges newly fetched threads into `search.results`.
+    pub fn finish_server_search(&mut self, generation: u64, result: Result<usize, String>) {
+        if !self.search.open || self.search.generation != generation {
+            return;
+        }
+        let selected_key = self
+            .search
+            .results
+            .get(self.search.selected)
+            .map(|r| r.key.clone());
+        self.search.server = match result {
+            Ok(fetched) => ServerSearchState::Done { fetched },
+            Err(err) => ServerSearchState::Error(err),
+        };
+        self.search.results = self
+            .store
+            .search(
+                &self.search.query.text,
+                self.account_filter.as_deref(),
+                SEARCH_LIMIT,
+            )
+            .unwrap_or_default();
+        if let Some(key) = selected_key
+            && let Some(pos) = self.search.results.iter().position(|r| r.key == key)
+        {
+            self.search.selected = pos;
+        } else {
+            self.search.selected = 0;
+        }
+        let _ = self.refresh_inbox();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Opens the currently selected search result `Thread` in the Reader.
+    pub fn open_selected_search_result(&mut self, tx: Option<&mut Tx>) -> bool {
+        self.open_search_result_at(self.search.selected, tx)
+    }
+
+    /// Opens search result at `index` in the Reader, dismissing the Search overlay.
+    pub fn open_search_result_at(&mut self, index: usize, tx: Option<&mut Tx>) -> bool {
+        let Some(row) = self.search.results.get(index).cloned() else {
+            return false;
+        };
+        self.search.reset(false);
+        self.resolver.reset();
+        self.open_thread_row(row, tx)
     }
 
     /// Returns configured [`SplitAccount`] descriptors for rule resolution.
@@ -1417,7 +1586,7 @@ impl NormieApp {
             return false;
         }
 
-        if (self.palette.open || self.key_help_open)
+        if (self.palette.open || self.key_help_open || self.search.open)
             && !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt
@@ -1427,7 +1596,7 @@ impl NormieApp {
             return true;
         }
 
-        if self.palette.open || self.key_help_open {
+        if self.palette.open || self.key_help_open || self.search.open {
             return false;
         }
 
@@ -1471,6 +1640,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     };
     if state.palette.open {
         root = root.child(palette::view(state, palette));
+    } else if state.search.open {
+        root = root.child(search::view(state, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
     }

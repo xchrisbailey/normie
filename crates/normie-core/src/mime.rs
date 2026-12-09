@@ -199,6 +199,17 @@ pub fn extract_attachments_from_message(message: &Message<'_>) -> Vec<Attachment
         .collect()
 }
 
+/// Parses raw RFC 5322 message bytes into non-inline attachment metadata without HTML extraction.
+pub fn extract_attachments(raw: &[u8]) -> Vec<AttachmentInfo> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let Some(message) = MessageParser::default().parse(raw) else {
+        return Vec::new();
+    };
+    extract_attachments_from_message(&message)
+}
+
 /// Parses raw RFC 5322 message bytes into text, HTML (with `cid:` -> `data:` resolution),
 /// and non-inline attachment metadata.
 pub fn parse_message_body(raw: &[u8]) -> ParsedBody {

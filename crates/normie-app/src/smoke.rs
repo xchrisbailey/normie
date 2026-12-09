@@ -1103,6 +1103,58 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("newly created Split tab must appear live in header tab bar".to_string());
     }
 
+    // Verify `/` opens Search overlay, live FTS5 filtering works, j/k/Arrow selection works,
+    // Escape dismisses cleanly, and Enter opens matching Thread in Reader.
+    send_text(&mut rt, "/");
+    if !rt.state.search.open
+        || rt.find("search-modal").is_none()
+        || rt.find("search-input").is_none()
+    {
+        return Err("pressing '/' must open search-modal with search-input".to_string());
+    }
+    for ch in ["b", "u", "d", "g", "e", "t"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search results for 'budget'".to_string());
+    }
+    if rt.state.search.results.len() > 1 {
+        send_key(&mut rt, Key::Down);
+        if rt.state.search.selected != 1 {
+            return Err("Down arrow in Search must move selected result to 1".to_string());
+        }
+        send_key(&mut rt, Key::Up);
+        if rt.state.search.selected != 0 {
+            return Err("Up arrow in Search must move selected result back to 0".to_string());
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.search.open || rt.find("search-modal").is_some() {
+        return Err("Escape must dismiss Search overlay cleanly".to_string());
+    }
+
+    // Reopen `/`, filter for `from:ada` or `Weekly`, and press Enter to open in Reader.
+    send_text(&mut rt, "/");
+    for ch in ["W", "e", "e", "k", "l", "y"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search result for 'Weekly'".to_string());
+    }
+    let weekly_search_key = rt.state.search.results[0].key.clone();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.search.open
+        || rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(weekly_search_key.as_str())
+    {
+        return Err(
+            "Enter on Search result must close Search and open Thread in Reader".to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() {
+        return Err("Escape in Reader opened from Search must return to Inbox".to_string());
+    }
+
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
