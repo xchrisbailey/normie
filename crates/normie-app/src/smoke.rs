@@ -31,6 +31,7 @@ use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 use rune::login_item::LoginItemStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+#[cfg(any(debug_assertions, feature = "tooling"))]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1995,62 +1996,101 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread was not persisted as archived in SQLite".to_string());
     }
 
-    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus).
-    let tree_path = tmp.dir.join("tree.json");
-    let tree_arg = tree_path
-        .to_str()
-        .ok_or_else(|| "non-utf8 temp path".to_string())?
-        .to_string();
-    let script_path = tmp.dir.join("script.json");
-    std::fs::write(
-        &script_path,
-        serde_json::to_string(&json!([
-            {"t": 0.02, "menu": "palette.open"}
-        ]))
-        .map_err(|e| format!("serialize smoke script: {e}"))?,
-    )
-    .map_err(|e| format!("write smoke script: {e}"))?;
-    let script_arg = script_path
-        .to_str()
-        .ok_or_else(|| "non-utf8 script path".to_string())?
-        .to_string();
-
-    let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
-    let app = App::new(app_spec(placeholder_init));
-    let handle = app.handle();
-    configure_app_menus(app, &actions)
-        .init(move || {
-            NormieApp::with_config(
-                reopened,
-                Vec::new(),
-                persisted_settings.appearance,
-                persisted_settings.color_mode,
-                persisted_settings.theme,
-                Some(settings_path),
-                themes_dir,
-            )
-            .expect("load NormieApp for --tree")
-            .with_app_handle(handle)
-        })
-        .args([
-            "--script".to_string(),
-            script_arg,
-            "--tree".to_string(),
-            tree_arg,
-            "--scale".to_string(),
-            "1".to_string(),
-        ])
-        .try_run()?;
-
-    let tree_json =
-        std::fs::read_to_string(&tree_path).map_err(|e| format!("read tree.json: {e}"))?;
-    if !tree_json.contains("top-bar")
-        || !tree_json.contains("inbox-scroll")
-        || !tree_json.contains("palette-modal")
+    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus)
+    // in debug/tooling builds; release binaries intentionally omit Rune agent tooling (`--script`/`--tree`),
+    // so verify reopened UI + native menus directly via `headless_runtime`.
+    #[cfg(any(debug_assertions, feature = "tooling"))]
     {
-        return Err(
-            "tree.json missing expected Unified Inbox or Command Palette nodes".to_string(),
-        );
+        let tree_path = tmp.dir.join("tree.json");
+        let tree_arg = tree_path
+            .to_str()
+            .ok_or_else(|| "non-utf8 temp path".to_string())?
+            .to_string();
+        let script_path = tmp.dir.join("script.json");
+        std::fs::write(
+            &script_path,
+            serde_json::to_string(&json!([
+                {"t": 0.02, "menu": "palette.open"}
+            ]))
+            .map_err(|e| format!("serialize smoke script: {e}"))?,
+        )
+        .map_err(|e| format!("write smoke script: {e}"))?;
+        let script_arg = script_path
+            .to_str()
+            .ok_or_else(|| "non-utf8 script path".to_string())?
+            .to_string();
+
+        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+        let app = App::new(app_spec(placeholder_init));
+        let handle = app.handle();
+        configure_app_menus(app, &actions)
+            .init(move || {
+                NormieApp::with_config(
+                    reopened,
+                    Vec::new(),
+                    persisted_settings.appearance,
+                    persisted_settings.color_mode,
+                    persisted_settings.theme,
+                    Some(settings_path),
+                    themes_dir,
+                )
+                .expect("load NormieApp for --tree")
+                .with_app_handle(handle)
+            })
+            .args([
+                "--script".to_string(),
+                script_arg,
+                "--tree".to_string(),
+                tree_arg,
+                "--scale".to_string(),
+                "1".to_string(),
+            ])
+            .try_run()?;
+
+        let tree_json =
+            std::fs::read_to_string(&tree_path).map_err(|e| format!("read tree.json: {e}"))?;
+        if !tree_json.contains("top-bar")
+            || !tree_json.contains("inbox-scroll")
+            || !tree_json.contains("palette-modal")
+        {
+            return Err(
+                "tree.json missing expected Unified Inbox or Command Palette nodes".to_string(),
+            );
+        }
+    }
+
+    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    {
+        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+        let app = App::new(app_spec(placeholder_init));
+        let handle = app.handle();
+        let mut reopened_rt = configure_app_menus(app, &actions)
+            .init(move || {
+                NormieApp::with_config(
+                    reopened,
+                    Vec::new(),
+                    persisted_settings.appearance,
+                    persisted_settings.color_mode,
+                    persisted_settings.theme,
+                    Some(settings_path),
+                    themes_dir,
+                )
+                .expect("load NormieApp for release smoke")
+                .with_app_handle(handle)
+            })
+            .headless_runtime((1280.0, 820.0), Env::new(false, 1.0));
+
+        reopened_rt.frame(1.0 / 60.0);
+        if reopened_rt.find("top-bar").is_none() || reopened_rt.find("inbox-scroll").is_none() {
+            return Err(
+                "reopened release smoke runtime missing expected top-bar or inbox-scroll nodes"
+                    .to_string(),
+            );
+        }
+        send_cmd(&mut reopened_rt, 'k');
+        if !reopened_rt.state.palette.open || reopened_rt.find("palette-modal").is_none() {
+            return Err("reopened release smoke runtime failed to open Command Palette".to_string());
+        }
     }
 
     verify_account_onboarding_and_removal_smoke()?;
