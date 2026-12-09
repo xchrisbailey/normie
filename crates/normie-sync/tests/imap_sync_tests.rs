@@ -151,6 +151,7 @@ async fn end_to_end_gmail_initial_sync_condstore_uid_diff_and_live_idle() {
             body_batch: 25,
             poll_interval: Duration::from_secs(60),
             debounce: Duration::from_millis(40),
+            draft_debounce: Duration::from_millis(100),
             backoff_base: Duration::from_millis(50),
         },
         provider,

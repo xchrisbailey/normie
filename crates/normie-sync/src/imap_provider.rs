@@ -723,6 +723,22 @@ impl AsyncMailProvider for ImapProvider {
         Ok(res.and_then(|au| au.first_uid()))
     }
 
+    async fn delete_messages(&mut self, mailbox: &str, uids: &[u32]) -> Result<(), SyncError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.open_mailbox(mailbox, true).await?;
+        let uid_set = join_uids(uids);
+        let session = self.session_mut()?;
+        session
+            .run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+            .await
+            .map_err(map_imap_err)?;
+        let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
+        let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
+        Ok(())
+    }
+
     async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError> {
         let encoded = encode_utf7_imap(mailbox.to_string());
         let session = self.session_mut()?;

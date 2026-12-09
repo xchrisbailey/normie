@@ -1,5 +1,6 @@
 use normie_core::domain::{
-    AccountKind, Address, OutboxState, OutgoingMessage, format_addresses, parse_addresses,
+    AccountKind, Address, AttachmentPayload, DraftContent, OutboxState, OutgoingMessage,
+    format_addresses, parse_addresses,
 };
 use normie_core::store::migrations::{MIGRATIONS, SchemaError};
 use normie_core::store::{Store, StoreConfig, StoreError};
@@ -561,4 +562,135 @@ fn extracts_cid_inline_images_and_attachment_bytes_from_raw_and_stores_fetched_b
     assert_eq!(fetched_att.content, b"%PDF-1.4\nhello");
 
     store.close().unwrap();
+}
+
+#[test]
+fn drafts_crud_sync_tracking_and_deletions_round_trip() {
+    let db = TempDb::new("drafts");
+    let store = Store::open(db.path()).unwrap();
+    let acct = "gmail:me@example.com";
+
+    let mut draft1 = DraftContent {
+        account_id: acct.to_string(),
+        from: Some(Address {
+            name: Some("Me".to_string()),
+            address: "me@example.com".to_string(),
+        }),
+        to: "alice@example.com".to_string(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "First draft".to_string(),
+        body: "Hello".to_string(),
+        in_reply_to: None,
+        references: None,
+        attachments: vec![AttachmentPayload {
+            filename: "report.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            content_base64: "JVBERi0xLjQ=".to_string(),
+            path: Some("/tmp/report.pdf".to_string()),
+            size_bytes: Some(8),
+        }],
+    };
+
+    let id1 = store.save_draft(None, &draft1, 1_000).unwrap();
+    assert!(id1 > 0);
+    let loaded = store.get_draft(id1).unwrap().expect("saved draft");
+    assert_eq!(loaded, draft1);
+
+    // Second draft saved later appears first in list_drafts
+    let draft2 = DraftContent {
+        account_id: acct.to_string(),
+        from: None,
+        to: "bob@example.com".to_string(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Second draft".to_string(),
+        body: "Later".to_string(),
+        in_reply_to: None,
+        references: None,
+        attachments: Vec::new(),
+    };
+    let id2 = store.save_draft(None, &draft2, 2_000).unwrap();
+    let list = store.list_drafts().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].id, id2);
+    assert_eq!(list[0].subject, "Second draft");
+    assert_eq!(list[1].id, id1);
+
+    // Updating draft1 bumps updated_at and moves it to the top
+    draft1.body = "Hello updated".to_string();
+    let same_id = store.save_draft(Some(id1), &draft1, 3_000).unwrap();
+    assert_eq!(same_id, id1);
+    assert_eq!(store.list_drafts().unwrap()[0].id, id1);
+
+    // Both drafts need sync initially
+    let to_sync = store.drafts_to_sync(acct).unwrap();
+    assert_eq!(to_sync.len(), 2);
+
+    // Mark id1 synced at UID 10 -> no longer pending sync
+    store
+        .mark_draft_synced(id1, acct, 3_000, "[Gmail]/Drafts", Some(10))
+        .unwrap();
+    let to_sync = store.drafts_to_sync(acct).unwrap();
+    assert_eq!(to_sync.len(), 1);
+    assert_eq!(to_sync[0].id, id2);
+    assert!(store.draft_deletions(acct).unwrap().is_empty());
+
+    // Edit id1 again and mark synced at UID 11 -> UID 10 is queued for server deletion
+    draft1.subject = "First draft v2".to_string();
+    store.save_draft(Some(id1), &draft1, 4_000).unwrap();
+    store
+        .mark_draft_synced(id1, acct, 4_000, "[Gmail]/Drafts", Some(11))
+        .unwrap();
+    let deletions = store.draft_deletions(acct).unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert_eq!(deletions[0].mailbox, "[Gmail]/Drafts");
+    assert_eq!(deletions[0].uid, 10);
+    store.mark_draft_deleted(deletions[0].id).unwrap();
+    assert!(store.draft_deletions(acct).unwrap().is_empty());
+
+    // Deleting a synced draft deletes local row and queues UID 11 for deletion
+    let acct_to_tidy = store.delete_draft(id1).unwrap();
+    assert_eq!(acct_to_tidy.as_deref(), Some(acct));
+    assert_eq!(store.get_draft(id1).unwrap(), None);
+    let deletions = store.draft_deletions(acct).unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert_eq!(deletions[0].uid, 11);
+
+    // Deleting an unsynced draft deletes local row without queueing a server deletion
+    let unsynced_acct = store.delete_draft(id2).unwrap();
+    assert_eq!(unsynced_acct, None);
+    assert_eq!(store.draft_deletions(acct).unwrap().len(), 1);
+
+    // If a draft was deleted while an APPEND was in flight, mark_draft_synced queues the orphaned UID
+    store
+        .mark_draft_synced(9999, acct, 5_000, "[Gmail]/Drafts", Some(77))
+        .unwrap();
+    let deletions = store.draft_deletions(acct).unwrap();
+    assert_eq!(deletions.len(), 2);
+    assert_eq!(deletions[1].uid, 77);
+
+    store.close().unwrap();
+}
+
+#[test]
+fn outgoing_message_deserializes_legacy_attachment_json_without_path_or_size() {
+    let legacy_json = r#"{
+        "accountId":"gmail:me@example.com",
+        "from":{"address":"me@example.com"},
+        "to":[{"address":"alice@example.com"}],
+        "cc":[],
+        "bcc":[],
+        "subject":"Legacy",
+        "body":"Hi",
+        "attachments":[
+            {"filename":"a.txt","contentType":"text/plain","contentBase64":"aGk="},
+            {"filename":"b.txt","contentType":"text/plain","content":"aGk="}
+        ]
+    }"#;
+    let msg: OutgoingMessage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(msg.attachments.len(), 2);
+    assert_eq!(msg.attachments[0].path, None);
+    assert_eq!(msg.attachments[0].size_bytes, None);
+    assert_eq!(msg.attachments[1].content_base64, "aGk=");
 }

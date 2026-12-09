@@ -2339,6 +2339,7 @@ dependencies = [
 name = "normie-app"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "block2 0.6.2",
  "core-foundation 0.9.4",
  "hex",

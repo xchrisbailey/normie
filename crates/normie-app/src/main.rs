@@ -148,14 +148,15 @@ fn main() -> ExitCode {
         });
     }
 
-    let (_sync_rt, outbox_notifier, replay_requester) = if !inputs.use_fake {
+    let (_sync_rt, outbox_notifier, replay_requester, drafts_requester) = if !inputs.use_fake {
         let (rt, notifier, handles) = spawn_background_sync(
             &startup_accounts.records,
             &cred_store,
             &store,
             handle.clone(),
         );
-        let req = handles.map(|handles| {
+        let replay_req = handles.as_ref().map(|handles| {
+            let handles = Arc::clone(handles);
             Arc::new(move |account_id: &str| {
                 if let Ok(map) = handles.lock()
                     && let Some(h) = map.get(account_id)
@@ -164,9 +165,18 @@ fn main() -> ExitCode {
                 }
             }) as Arc<dyn Fn(&str) + Send + Sync>
         });
-        (rt, notifier, req)
+        let drafts_req = handles.map(|handles| {
+            Arc::new(move |account_id: &str| {
+                if let Ok(map) = handles.lock()
+                    && let Some(h) = map.get(account_id)
+                {
+                    h.trigger_drafts();
+                }
+            }) as Arc<dyn Fn(&str) + Send + Sync>
+        });
+        (rt, notifier, replay_req, drafts_req)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     app.init(move || {
@@ -192,6 +202,9 @@ fn main() -> ExitCode {
         }
         if let Some(req) = replay_requester {
             normie = normie.with_replay_requester(req);
+        }
+        if let Some(req) = drafts_requester {
+            normie = normie.with_drafts_requester(req);
         }
         normie.reload_keymap_from_path(&keymap_path);
         normie

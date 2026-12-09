@@ -2,7 +2,9 @@
 //! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
 use crate::app::{NormieApp, app_spec};
-use crate::attachments::{AttachmentOpener, AttachmentSaveChooser, AttachmentService};
+use crate::attachments::{
+    AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
+};
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
@@ -58,6 +60,16 @@ impl AttachmentSaveChooser for SmokeSaveChooser {
         _default_dir: Option<&Path>,
     ) -> Result<Option<PathBuf>, String> {
         Ok(Some(self.dest.clone()))
+    }
+}
+
+struct SmokeOpenChooser {
+    paths: Vec<PathBuf>,
+}
+
+impl AttachmentOpenChooser for SmokeOpenChooser {
+    fn choose_open_paths(&self, _default_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+        Ok(self.paths.clone())
     }
 }
 
@@ -358,7 +370,17 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let smoke_save_chooser = Arc::new(SmokeSaveChooser {
         dest: smoke_saved_path.clone(),
     });
+    let smoke_pick_path = tmp.dir.join("smoke-picked.txt");
+    let smoke_drop_path = tmp.dir.join("smoke-dropped.png");
+    std::fs::write(&smoke_pick_path, b"smoke attachment bytes")
+        .map_err(|e| format!("write smoke picked attachment: {e}"))?;
+    std::fs::write(&smoke_drop_path, b"\x89PNG\r\n\x1a\nsmoke-drop")
+        .map_err(|e| format!("write smoke dropped attachment: {e}"))?;
+    let smoke_open_chooser = Arc::new(SmokeOpenChooser {
+        paths: vec![smoke_pick_path.clone()],
+    });
     let smoke_att_service = AttachmentService::new(smoke_opener, smoke_save_chooser)
+        .with_open_chooser(smoke_open_chooser)
         .with_temp_root(tmp.dir.join("open-tmp"));
 
     // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
@@ -1296,6 +1318,98 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
     if rt.state.composer.is_some() {
         return Err("Escape must close Composer".to_string());
+    }
+
+    // Verify Escape saved the undone draft, Command Palette reopens it, attachments via picker +
+    // drag-and-drop + removal work, debounced autosave persists edits, and Discard removes draft.
+    let saved_drafts = rt
+        .state
+        .store
+        .list_drafts()
+        .map_err(|e| format!("list drafts in smoke: {e}"))?;
+    if saved_drafts.len() != 1 || saved_drafts[0].subject != "Smoke Subject" {
+        return Err(format!(
+            "expected 1 saved draft ('Smoke Subject') after Escape, got {saved_drafts:?}"
+        ));
+    }
+    let smoke_draft_id = saved_drafts[0].id;
+    send_cmd(&mut rt, 'p');
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click(&format!("palette-item-draft:{smoke_draft_id}"))
+        .map_err(|e| format!("click draft item in palette: {e}"))?;
+    if rt.state.composer.as_ref().and_then(|c| c.draft_id) != Some(smoke_draft_id) {
+        return Err("reopening draft from palette did not set composer.draft_id".to_string());
+    }
+
+    // Attach via picker button, then attach via Rune drag-and-drop, then remove first attachment.
+    rt.try_click("composer-attach-btn")
+        .map_err(|e| format!("click composer-attach-btn: {e}"))?;
+    let drop_pt = rt
+        .find("composer-modal")
+        .ok_or_else(|| "missing composer-modal for drop".to_string())?;
+    rt.drop_files(vec![smoke_drop_path.clone()], Some(drop_pt));
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.as_ref().map(|c| c.attachments.len()) != Some(2) {
+        return Err("expected 2 attachments after picker + drag-and-drop in smoke".to_string());
+    }
+    rt.try_click("composer-attachment-remove-0")
+        .map_err(|e| format!("remove first attachment: {e}"))?;
+
+    // Advance past 800ms debounce so attachment change autosaves to SQLite.
+    rt.frame(0.9);
+    let updated_draft = rt
+        .state
+        .store
+        .get_draft(smoke_draft_id)
+        .map_err(|e| format!("get autosaved draft: {e}"))?
+        .ok_or_else(|| "missing autosaved draft".to_string())?;
+    if updated_draft.attachments.len() != 1
+        || updated_draft.attachments[0].filename != "smoke-dropped.png"
+    {
+        return Err("debounced draft autosave did not persist remaining attachment".to_string());
+    }
+
+    // Send with attachment -> Outbox carries the attachment and draft is cleaned up.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let outbox_att = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox with attachment: {e}"))?;
+    if outbox_att.len() != 1 || outbox_att[0].message.attachments.len() != 1 {
+        return Err("Outbox item missing attachment after Composer send".to_string());
+    }
+    if !rt
+        .state
+        .store
+        .list_drafts()
+        .map_err(|e| format!("list drafts after send: {e}"))?
+        .is_empty()
+    {
+        return Err("sending draft must remove it from local drafts".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("undo outbox send in smoke: {e}"))?;
+    rt.try_click("composer-discard-btn")
+        .map_err(|e| format!("discard composer draft in smoke: {e}"))?;
+    if rt.state.composer.is_some()
+        || !rt
+            .state
+            .store
+            .list_drafts()
+            .map_err(|e| format!("list drafts after discard: {e}"))?
+            .is_empty()
+    {
+        return Err("Discard button must close Composer and delete local draft".to_string());
     }
 
     let persisted_split_accounts = rt.state.split_accounts();
