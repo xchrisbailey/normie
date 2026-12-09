@@ -9,6 +9,12 @@ pub type AccountId = String;
 pub const SNOOZED_LABEL: &str = "Snoozed";
 /// Gmail's Inbox system label.
 pub const INBOX_LABEL: &str = "\\Inbox";
+/// Gmail's Trash system label.
+pub const TRASH_LABEL: &str = "\\Trash";
+/// IMAP `\Seen` flag.
+pub const SEEN_FLAG: &str = "\\Seen";
+/// IMAP `\Flagged` flag.
+pub const FLAGGED_FLAG: &str = "\\Flagged";
 
 /// Provider kind for an [`Account`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,12 +214,45 @@ pub struct MessageEdit {
     pub move_to: Option<String>,
 }
 
+impl MessageEdit {
+    /// Returns the inverse edit for non-move flag/label mutations.
+    pub fn inverse(&self) -> Self {
+        Self {
+            add_flags: self.remove_flags.clone(),
+            remove_flags: self.add_flags.clone(),
+            add_labels: self.remove_labels.clone(),
+            remove_labels: self.add_labels.clone(),
+            move_to: None,
+        }
+    }
+}
+
 /// Server-assigned UIDs resulting from a replayed move.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_uids: Option<Vec<u32>>,
+}
+
+/// A queued local triage mutation waiting to be replayed to the mail server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    pub id: i64,
+    pub account_id: AccountId,
+    pub thread_key: String,
+    pub mailbox: String,
+    pub uids: Vec<u32>,
+    pub edit: MessageEdit,
+    pub attempts: i64,
+}
+
+/// Counts of pending triage/outbox operations and those waiting after at least one server error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PendingStatus {
+    pub count: usize,
+    pub waiting: usize,
 }
 
 /// Triage action taken by the user on a [`ThreadRow`].
@@ -305,6 +344,8 @@ pub struct RowTags {
     pub snoozed_until: Option<i64>,
     #[serde(default)]
     pub reminder: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// One row of a `Split` / `Unified Inbox`: a `Thread` inside a single [`Account`].

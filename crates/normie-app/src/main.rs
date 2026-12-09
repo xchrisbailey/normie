@@ -18,10 +18,11 @@ use normie_sync::imap_provider::{
     ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider,
 };
 use normie_sync::provider::{FakeMailProvider, MailProvider};
-use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
+use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncEngineHandle, SyncObserver};
 use rune::{App, AppHandle};
+use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn placeholder_init() -> NormieApp {
@@ -130,15 +131,27 @@ fn main() -> ExitCode {
         tx.set_font_families(initial_families.0, initial_families.1);
     });
 
-    let _sync_rt = if !inputs.use_fake {
-        spawn_background_sync(
+    let (_sync_rt, replay_requester) = if !inputs.use_fake {
+        match spawn_background_sync(
             &startup_accounts.records,
             &cred_store,
             &store,
             handle.clone(),
-        )
+        ) {
+            Some((rt, handles)) => {
+                let req: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |account_id: &str| {
+                    if let Ok(map) = handles.lock()
+                        && let Some(h) = map.get(account_id)
+                    {
+                        h.trigger_replay();
+                    }
+                });
+                (Some(rt), Some(req))
+            }
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     app.init(move || {
@@ -158,6 +171,9 @@ fn main() -> ExitCode {
         .with_app_handle(init_handle)
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path.clone());
+        if let Some(req) = replay_requester {
+            normie = normie.with_replay_requester(req);
+        }
         normie.reload_keymap_from_path(&keymap_path);
         normie
     })
@@ -218,12 +234,14 @@ fn imap_config_for_record(
     }
 }
 
+type SyncHandlesMap = Arc<Mutex<BTreeMap<String, SyncEngineHandle>>>;
+
 fn spawn_background_sync(
     records: &[AccountRecord],
     cred_store: &Arc<dyn CredentialStore>,
     store: &Store,
     app_handle: AppHandle<NormieApp>,
-) -> Option<tokio::runtime::Runtime> {
+) -> Option<(tokio::runtime::Runtime, SyncHandlesMap)> {
     let mut configs = Vec::new();
     for rec in records {
         if let Some(imap_cfg) = imap_config_for_record(rec, cred_store.as_ref()) {
@@ -247,6 +265,7 @@ fn spawn_background_sync(
         }
     };
 
+    let handles: SyncHandlesMap = Arc::new(Mutex::new(BTreeMap::new()));
     for (rec, imap_cfg) in configs {
         let acct = rec.to_account();
         let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
@@ -255,6 +274,8 @@ fn spawn_background_sync(
         }
         let status_handle = app_handle.clone();
         let inbox_handle = app_handle.clone();
+        let pending_handle = app_handle.clone();
+        let failed_handle = app_handle.clone();
         let observer = SyncObserver {
             on_status: Arc::new(move |account_id, status| {
                 let id = account_id.to_string();
@@ -267,6 +288,16 @@ fn spawn_background_sync(
                     let _ = app.refresh_inbox();
                 });
             }),
+            on_pending_changed: Arc::new(move |pending| {
+                pending_handle.update(move |app, _| {
+                    app.on_pending_status(pending);
+                });
+            }),
+            on_change_failed: Arc::new(move |notice| {
+                failed_handle.update(move |app, _| {
+                    app.on_change_failed(&notice);
+                });
+            }),
         };
 
         let store_clone = store.clone();
@@ -277,8 +308,11 @@ fn spawn_background_sync(
             store_clone,
             observer,
         ));
-        let _handle = engine.spawn_live();
+        let engine_handle = engine.spawn_live();
+        if let Ok(mut map) = handles.lock() {
+            map.insert(acct.id, engine_handle);
+        }
     }
 
-    Some(rt)
+    Some((rt, handles))
 }
