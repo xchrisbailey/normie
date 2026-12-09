@@ -1,0 +1,16 @@
+pub mod add_account;
+pub mod composer;
+pub mod icons;
+pub mod inbox;
+pub mod key_help;
+pub mod label_picker;
+pub mod palette;
+pub mod reader;
+pub mod search;
+pub mod settings;
+pub mod splits;
+pub mod sync_badge;
+pub mod theme;
+pub mod toasts;
+pub mod update_badge;
+pub mod when_picker;

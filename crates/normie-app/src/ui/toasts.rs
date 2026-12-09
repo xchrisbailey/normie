@@ -1,0 +1,88 @@
+//! Floating toast notifications for rollback alerts and short status notes.
+
+use crate::app::NormieApp;
+use crate::ui::theme::ThemePalette;
+use rune::{Cursor, El, Family, TextStyle, col, el, row, text};
+
+/// Kind of floating toast displayed at the bottom of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Note,
+    Error,
+}
+
+/// A visible toast notification in [`NormieApp::toasts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastMessage {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+/// Renders up to 3 active toasts centered at the foot of the window.
+pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
+    if state.toasts.is_empty() {
+        return None;
+    }
+
+    let base_size = f32::from(state.appearance.size);
+    let body_style = TextStyle::new((base_size - 1.0).max(12.0), 500.0).family(Family::Sans);
+    let close_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
+
+    let start = state.toasts.len().saturating_sub(3);
+    let mut stack = col().gap(8.0).max_w(520.0);
+
+    for toast in &state.toasts[start..] {
+        let toast_id = toast.id;
+        let is_error = toast.kind == ToastKind::Error;
+        let border_color = if is_error {
+            palette.accent
+        } else {
+            palette.line2
+        };
+        let role_str = if is_error { "alert" } else { "status" };
+
+        let card = row()
+            .key(format!("toast-{toast_id}"))
+            .role(role_str)
+            .label(toast.text.clone())
+            .px(14.0)
+            .py(10.0)
+            .gap(12.0)
+            .radius(8.0)
+            .center_y()
+            .justify_between()
+            .fill(palette.paper)
+            .border(1.0, border_color)
+            .child(
+                text(&toast.text)
+                    .font(body_style)
+                    .color(if is_error { palette.accent } else { palette.fg })
+                    .wrap()
+                    .grow(1.0),
+            )
+            .child(
+                el().key(format!("toast-close-{toast_id}"))
+                    .role("button")
+                    .label("Dismiss")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(palette.well)
+                    .on_press(move |app: &mut NormieApp| {
+                        app.dismiss_toast(toast_id);
+                    })
+                    .child(text("×").font(close_style).color(palette.fg2)),
+            );
+
+        stack = stack.child(card);
+    }
+
+    Some(
+        el().key("toasts-region")
+            .pin(Some(0.0), None, Some(0.0), Some(20.0))
+            .child(row().w_full().justify_center().child(stack)),
+    )
+}

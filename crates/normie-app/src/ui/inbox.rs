@@ -1,0 +1,386 @@
+//! Virtualized `Unified Inbox` view.
+
+use crate::app::NormieApp;
+use crate::commands::dispatch_command;
+use crate::ui::settings::SettingsTab;
+use crate::ui::theme::ThemePalette;
+use crate::ui::update_badge;
+use crate::ui::{icons, splits, sync_badge};
+use normie_core::when::describe_when_ms;
+use rune::{
+    Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, row, text,
+};
+
+/// Builds the root `Unified Inbox` element tree centered at the configured zen column width.
+pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -> El {
+    let base_size = f32::from(state.appearance.size);
+    let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
+    let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
+    let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
+    let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
+    let row_height = state.appearance.row_height_px();
+    let col_w = state.appearance.column_width_px();
+    let top_drag_h = if cx.titlebar_inset() > 0.0 {
+        40.0
+    } else {
+        16.0
+    };
+
+    let count = state.rows.len();
+    let tool_btn = |key: &'static str,
+                    a11y_label: &'static str,
+                    svg: &'static rune::Icon,
+                    cmd_id: &'static str| {
+        el().key(key)
+            .role("button")
+            .label(a11y_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(28.0, 28.0)
+            .center()
+            .radius(6.0)
+            .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                dispatch_command(app, cmd_id, Some(tx));
+            })
+            .child(icons::svg_icon(svg, 18.0, palette.fg3))
+    };
+
+    let mut tools = row().gap(6.0).center_y();
+    if let Some(badge) = update_badge::view(state, palette) {
+        tools = tools.child(badge);
+    }
+    tools = tools
+        .child(sync_badge::view(state, palette, label_style))
+        .child(
+            row()
+                .key("inbox-toolbar")
+                .role("toolbar")
+                .label("App")
+                .gap(2.0)
+                .center_y()
+                .child(tool_btn(
+                    "tool-inbox-btn",
+                    "Inbox",
+                    &icons::MAIL_ICON,
+                    "go.inbox",
+                ))
+                .child(tool_btn(
+                    "tool-search-btn",
+                    "Search",
+                    &icons::SEARCH_ICON,
+                    "search.open",
+                ))
+                .child(tool_btn(
+                    "tool-compose-btn",
+                    "Compose",
+                    &icons::COMPOSE_ICON,
+                    "compose.new",
+                ))
+                .child(
+                    el().key("settings-open-btn")
+                        .role("button")
+                        .label("Settings")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(6.0)
+                        .on_press(|app: &mut NormieApp| {
+                            app.open_settings(SettingsTab::Appearance);
+                        })
+                        .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
+                ),
+        );
+
+    // Full-width macOS drag band above/around the centered zen header row so traffic lights
+    // sit in the empty top band rather than colliding with Split tabs on narrow windows.
+    let header = col()
+        .key("top-bar")
+        .w_full()
+        .pt(top_drag_h)
+        .pb(12.0)
+        .window_drag()
+        .items_center()
+        .fill(palette.ground)
+        .child(
+            row()
+                .key("top-bar-inner")
+                .w_full()
+                .max_w(col_w)
+                .h(36.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(splits::tab_bar(state, cx, palette))
+                .child(tools),
+        );
+
+    let content = if count == 0 {
+        col()
+            .key("inbox-empty")
+            .w_full()
+            .max_w(col_w)
+            .grow(1.0)
+            .center()
+            .gap(12.0)
+            .child(icons::svg_icon(&icons::DONE_MARK, 48.0, palette.fg3))
+            .child(
+                text(format!("No Threads in {}", state.active_split().name))
+                    .font(body_style)
+                    .color(palette.fg3),
+            )
+    } else {
+        let ver = (
+            state.version,
+            state.selected,
+            count,
+            state.active_split_id.clone(),
+            state.account_filter.clone(),
+            state.appearance.width,
+        );
+        let p = *palette;
+        let list = col()
+            .key("inbox-rows")
+            .role("listbox")
+            .label("Unified Inbox")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                row_height,
+                |st: &NormieApp, i| {
+                    let r = &st.rows[i];
+                    format!("row-{}-{}", r.account_id, r.thread_key).into()
+                },
+                move |st: &NormieApp, i| {
+                    let r = &st.rows[i];
+                    let is_sel = i == st.selected;
+                    let dot_color = if r.unread {
+                        p.accent
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let count_badge = if r.count > 1 {
+                        format!("{}", r.count)
+                    } else {
+                        String::new()
+                    };
+                    let from_font = if r.unread { bold_style } else { body_style };
+                    let subj_font = if is_sel || r.unread {
+                        bold_style
+                    } else {
+                        body_style
+                    };
+                    let mut row_el = row()
+                        .key(format!("inner-{}-{}", r.account_id, r.thread_key))
+                        .w_full()
+                        .h(row_height)
+                        .px(12.0)
+                        .gap(10.0)
+                        .radius(8.0)
+                        .cursor(Cursor::Pointer)
+                        .center_y()
+                        .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
+                        .on_press_tx(move |app: &mut NormieApp, tx| {
+                            app.open_thread_at(i, Some(tx));
+                        })
+                        .child(
+                            el().key(format!("unread-{}-{}", r.account_id, r.thread_key))
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(dot_color),
+                        );
+
+                    if r.starred {
+                        row_el = row_el.child(
+                            el().key(format!("star-{}-{}", r.account_id, r.thread_key))
+                                .label("Starred")
+                                .center()
+                                .child(icons::svg_icon(&icons::STAR_FILLED_ICON, 13.0, p.ansi[3])),
+                        );
+                    }
+
+                    row_el = row_el
+                        .child(
+                            text(&r.from)
+                                .font(from_font)
+                                .color(if r.unread { p.fg } else { p.fg2 })
+                                .w(140.0)
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(&r.subject)
+                                        .font(subj_font)
+                                        .color(if is_sel || r.unread { p.fg } else { p.fg2 })
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(&r.snippet)
+                                        .font(label_style)
+                                        .color(p.fg3)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
+                        );
+
+                    for lbl in &r.tags.labels {
+                        row_el = row_el.child(
+                            el().key(format!("label-{}-{}-{}", r.account_id, r.thread_key, lbl))
+                                .label(format!("Label: {lbl}"))
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(1.0, p.line)
+                                .child(text(lbl).font(mono_style).color(p.fg2)),
+                        );
+                    }
+
+                    if r.tags.muted {
+                        row_el = row_el.child(
+                            text("Muted")
+                                .key(format!("muted-{}-{}", r.account_id, r.thread_key))
+                                .label("Muted")
+                                .font(mono_style)
+                                .color(p.fg3),
+                        );
+                    }
+                    if r.tags.reminder {
+                        row_el = row_el.child(
+                            row()
+                                .key(format!("reminder-{}-{}", r.account_id, r.thread_key))
+                                .label("Back because nobody replied")
+                                .gap(4.0)
+                                .center_y()
+                                .child(icons::svg_icon(&icons::SNOOZE_ICON, 13.0, p.accent))
+                                .child(text("Reminder").font(mono_style).color(p.accent)),
+                        );
+                    } else if let Some(wake_at) = r.tags.snoozed_until {
+                        let until = describe_when_ms(wake_at, st.outbox_clock_ms, true);
+                        row_el = row_el.child(
+                            row()
+                                .key(format!("snoozed-{}-{}", r.account_id, r.thread_key))
+                                .label(format!("Snoozed until {until}"))
+                                .gap(4.0)
+                                .center_y()
+                                .child(icons::svg_icon(&icons::SNOOZE_ICON, 13.0, p.accent))
+                                .child(text(until).font(mono_style).color(p.accent)),
+                        );
+                    }
+
+                    row_el.child(text(count_badge).font(mono_style).color(p.fg3))
+                },
+            )
+            .virtual_rows_version(ver);
+
+        col()
+            .key("inbox-scroll")
+            .w_full()
+            .max_w(col_w)
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list)
+    };
+
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .px(24.0)
+        .items_center()
+        .fill(palette.ground)
+        .child(header);
+    if let Some(acct_bar) = splits::account_filter_bar(state, palette) {
+        root = root.child(acct_bar);
+    }
+    root = root.child(content);
+    if let Some(banner) = needs_sign_in_banner(state, palette, label_style, bold_style) {
+        root = root.child(banner);
+    }
+    root = root.child(splits::measure_row(state, palette));
+    if let Some(more_menu) = splits::more_menu(state, cx, palette) {
+        root = root.child(more_menu);
+    }
+    root
+}
+
+fn needs_sign_in_banner(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    label_style: TextStyle,
+    bold_style: TextStyle,
+) -> Option<El> {
+    let accounts: Vec<_> = state.accounts_needing_sign_in().collect();
+    if accounts.is_empty() {
+        return None;
+    }
+
+    let mut banner = col()
+        .key("needs-sign-in-banner")
+        .w_full()
+        .max_w(state.appearance.column_width_px())
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line2);
+
+    for acct in accounts {
+        let acct_id = acct.id.clone();
+        let button_label = format!("{} · Sign in again", acct.email);
+        let mut left = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(&acct.email)
+                .font(bold_style)
+                .color(palette.fg)
+                .min_w(0.0)
+                .wrap(),
+        );
+        if let Some(reason) = state.sign_in_errors.get(&acct.id) {
+            left = left.child(
+                text(reason.clone())
+                    .font(label_style)
+                    .color(palette.fg3)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+        let button = row()
+            .key(format!("retry-sign-in-{}", acct.id))
+            .role("button")
+            .label(button_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(6.0)
+            .gap(12.0)
+            .center_y()
+            .justify_between()
+            .fill(palette.sel)
+            .border(1.0, palette.accent)
+            .on_press_tx(move |app: &mut NormieApp, tx| {
+                app.retry_sign_in(&acct_id, Some(tx));
+            })
+            .child(left)
+            .child(text("Sign in again").font(bold_style).color(palette.accent));
+        banner = banner.child(button);
+    }
+
+    Some(
+        col()
+            .w_full()
+            .max_w(state.appearance.column_width_px())
+            .pb(12.0)
+            .child(banner),
+    )
+}

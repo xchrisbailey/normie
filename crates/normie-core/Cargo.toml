@@ -1,0 +1,24 @@
+[package]
+name = "normie-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+cbc.workspace = true
+chrono.workspace = true
+cipher.workspace = true
+cssparser = "0.38"
+hmac.workspace = true
+html5ever = "0.40"
+mail-parser = "1.0.4"
+markup5ever_rcdom = "0.40.1"
+notify = "9"
+pbkdf2.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,610 @@
+use normie_app::app::{NormieApp, app_spec};
+use normie_app::shell::{
+    MemoryLoginItemBackend, NOTIFY_QUIET_MS, RecordingNotificationSink, RecordingTraySink,
+    build_tray_icon, format_tray_title,
+};
+use normie_app::ui::settings::SettingsTab;
+use normie_app::updater::UpdateState;
+use normie_core::config::{Appearance, ColorMode};
+use normie_core::domain::{AccountKind, Address, Mailbox, MailboxRole, RemoteHeader, SyncState};
+use normie_core::splits::SplitEntry;
+use normie_core::store::{ApplyChangesBatch, Store};
+use rune::login_item::{LoginItemError, LoginItemStatus};
+use rune::{App, Env, TrayEvent, TrayItem};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+struct TempDir {
+    dir: PathBuf,
+    db: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("normie-shell-test-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("normie.sqlite");
+        Self { dir, db }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn seed_inbox_thread(
+    store: &Store,
+    acct_id: &str,
+    uid: u32,
+    thread_id: &str,
+    from_addr: &str,
+    subject: &str,
+    unread: bool,
+) -> String {
+    let flags = if unread {
+        vec![]
+    } else {
+        vec!["\\Seen".to_string()]
+    };
+    let batch = ApplyChangesBatch {
+        state: Some(SyncState {
+            uid_validity: "1".to_string(),
+            uid_next: uid + 1,
+            highest_modseq: Some(uid.to_string()),
+        }),
+        reset: false,
+        headers: vec![RemoteHeader {
+            uid,
+            remote_id: format!("gm-{uid}"),
+            thread_id: Some(thread_id.to_string()),
+            message_id: Some(format!("<m-{uid}@example.com>")),
+            in_reply_to: None,
+            references: None,
+            subject: subject.to_string(),
+            from: Some(Address {
+                name: Some("Sender".to_string()),
+                address: from_addr.to_string(),
+            }),
+            to: vec![Address {
+                name: None,
+                address: "me@example.com".to_string(),
+            }],
+            date: 1_700_000_000_000 + i64::from(uid) * 1000,
+            flags,
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        }],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    store
+        .apply_changes(acct_id, "[Gmail]/All Mail", &batch, 1_700_000_100_000)
+        .unwrap();
+    normie_core::domain::thread_row_key(acct_id, thread_id)
+}
+
+#[test]
+fn tray_badge_counts_unread_threads_and_updates_menu_on_triage_and_window_lifecycle() {
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:me@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    seed_inbox_thread(&store, acct, 1, "t1", "a@example.com", "One", false);
+    seed_inbox_thread(&store, acct, 2, "t2", "b@example.com", "Two", true);
+    seed_inbox_thread(&store, acct, 3, "t3", "c@example.com", "Three", true);
+
+    // Bundled template icon decodes cleanly at both 1x and 2x scales.
+    build_tray_icon().expect("bundled trayTemplate PNGs should decode cleanly");
+    assert_eq!(format_tray_title(0), "");
+    assert_eq!(format_tray_title(2), "2");
+
+    let tray_sink = Arc::new(RecordingTraySink::default());
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::System)
+        .unwrap()
+        .with_tray_sink(tray_sink.clone());
+
+    assert_eq!(app.tray_unread_count(), 2);
+    assert_eq!(tray_sink.latest_title(), "2");
+    let menu = tray_sink.latest_menu();
+    assert!(menu.iter().any(|i| matches!(i, TrayItem::Action { id, label, .. } if id == "tray.show" && label == "Show Normie")));
+    assert!(menu.iter().any(|i| matches!(i, TrayItem::Action { id, label, .. } if id == "tray.update.check" && label == "Check for Updates")));
+    assert!(menu.iter().any(|i| matches!(i, TrayItem::KeyEquivalent { item, .. } if matches!(&**item, TrayItem::Action { id, .. } if id == "tray.quit"))));
+
+    // Closing the main window marks it hidden without clearing state, and reopen restores it.
+    app.on_window_closed();
+    assert!(app.window_hidden);
+    app.reopen_main_window(None);
+    assert!(!app.window_hidden);
+
+    // Marking one unread thread Done drops unread count to 1 and updates the tray title.
+    assert!(app.mark_selected_done(None));
+    assert_eq!(app.tray_unread_count(), 1);
+    assert_eq!(tray_sink.latest_title(), "1");
+
+    // Marking the remaining unread thread Done drops unread count to 0 -> empty tray title.
+    assert!(app.mark_selected_done(None));
+    assert_eq!(app.tray_unread_count(), 0);
+    assert_eq!(tray_sink.latest_title(), "");
+
+    // Applying a ReadyToRestart update switches tray menu item to Restart to Update.
+    app.apply_update_state(
+        UpdateState::ReadyToRestart {
+            version: "0.3.0".to_string(),
+            notes: "New release".to_string(),
+            target_app: PathBuf::from("/Applications/Normie.app"),
+        },
+        false,
+    );
+    let updated_menu = tray_sink.latest_menu();
+    assert!(updated_menu.iter().any(|i| matches!(i, TrayItem::Action { id, label, .. } if id == "tray.update.install" && label == "Restart to Update")));
+}
+
+#[test]
+fn notifications_filter_by_notifying_split_dedup_and_click_opens_thread() {
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:me@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let key_alert = seed_inbox_thread(
+        &store,
+        acct,
+        10,
+        "t-alert",
+        "alerts@example.com",
+        "Server Alert",
+        true,
+    );
+    let key_other = seed_inbox_thread(
+        &store,
+        acct,
+        11,
+        "t-other",
+        "stranger@example.com",
+        "Cold Outreach",
+        true,
+    );
+
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+    let mut app = NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+        .unwrap()
+        .with_splits_path(tmp.dir.join("splits.json"))
+        .with_notification_sink(notify_sink.clone());
+
+    app.create_split(SplitEntry {
+        id: "alerts".to_string(),
+        name: Some("Alerts".to_string()),
+        notify: Some(true),
+        from: Some(normie_core::splits::StringOrList::One(
+            "alerts@example.com".to_string(),
+        )),
+        account: None,
+        label: None,
+        newsletter: None,
+        vip: None,
+    })
+    .unwrap();
+
+    let t0 = 1_700_000_000_000i64;
+    let emitted = app.on_arrived_threads_at(&[key_alert.clone(), key_other], t0);
+    assert_eq!(emitted, 1);
+    let posted = notify_sink.posted();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].thread_key, key_alert);
+    assert_eq!(posted[0].body, "Server Alert");
+
+    // Duplicate arrival inside NOTIFY_QUIET_MS is suppressed.
+    assert_eq!(
+        app.on_arrived_threads_at(std::slice::from_ref(&key_alert), t0 + 60_000),
+        0
+    );
+    assert_eq!(notify_sink.posted().len(), 1);
+
+    // Arrival after NOTIFY_QUIET_MS emits again.
+    assert_eq!(
+        app.on_arrived_threads_at(std::slice::from_ref(&key_alert), t0 + NOTIFY_QUIET_MS + 1),
+        1
+    );
+    assert_eq!(notify_sink.posted().len(), 2);
+
+    // Clicking the notification brings Normie back from hidden/Settings and opens the target Thread.
+    app.on_window_closed();
+    app.settings_open = true;
+    assert!(app.open_split("other", None));
+    assert!(app.window_hidden);
+
+    assert!(app.on_notification_clicked(&key_alert, None));
+    assert!(!app.window_hidden);
+    assert!(!app.settings_open);
+    assert_eq!(app.active_split_id, "inbox");
+    assert_eq!(
+        app.reader.as_ref().map(|r| r.key.as_str()),
+        Some(key_alert.as_str())
+    );
+}
+
+#[test]
+fn settings_general_launch_at_login_toggles_and_surfaces_approval_state() {
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let backend_init = Arc::clone(&backend);
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::System,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .unwrap()
+            .with_login_item_backend(backend_init)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    rt.try_click("settings-open-btn").unwrap();
+    rt.try_click("settings-tab-general").unwrap();
+    assert_eq!(rt.state.settings_tab, SettingsTab::General);
+    assert!(rt.find("settings-launch-at-login").is_some());
+    assert_eq!(rt.state.login_item_status, LoginItemStatus::Disabled);
+
+    // Toggle ON -> Enabled
+    rt.try_click("settings-launch-at-login").unwrap();
+    assert_eq!(rt.state.login_item_status, LoginItemStatus::Enabled);
+    assert_eq!(backend.current_status(), LoginItemStatus::Enabled);
+
+    // Toggle OFF -> Disabled
+    rt.try_click("settings-launch-at-login").unwrap();
+    assert_eq!(rt.state.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(backend.current_status(), LoginItemStatus::Disabled);
+
+    // RequiresApproval surfaces the System Settings button and invokes open_settings()
+    backend.set_next_enable_result(Ok(LoginItemStatus::RequiresApproval));
+    rt.try_click("settings-launch-at-login").unwrap();
+    assert_eq!(
+        rt.state.login_item_status,
+        LoginItemStatus::RequiresApproval
+    );
+    assert!(rt.find("settings-login-open-system").is_some());
+    rt.try_click("settings-login-open-system").unwrap();
+    assert_eq!(backend.open_settings_calls(), 1);
+
+    // Unsupported/error surfaces a note without panicking
+    backend.set_next_enable_result(Err(LoginItemError::Unsupported(
+        "needs Normie.app bundle".to_string(),
+    )));
+    rt.state.login_item_status = LoginItemStatus::NotFound;
+    rt.try_click("settings-launch-at-login").unwrap();
+    assert!(
+        rt.state
+            .login_item_note
+            .as_deref()
+            .is_some_and(|n| n.contains("Normie.app")),
+        "expected explanatory note on Unsupported error, got {:?}",
+        rt.state.login_item_note
+    );
+}
+
+#[test]
+fn startup_enables_launch_at_login_by_default_when_packaged_and_preserves_explicit_disable() {
+    use normie_core::config::load_settings_or_default;
+
+    let tmp = TempDir::new();
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+
+    // 1. Unpackaged launch leaves login item disabled.
+    let unpackaged_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let mut unpackaged_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::System,
+        "normie".to_string(),
+        Some(settings_path.clone()),
+        themes_dir.clone(),
+    )
+    .unwrap()
+    .with_login_item_backend(
+        Arc::clone(&unpackaged_backend) as Arc<dyn normie_app::shell::LoginItemBackend>
+    );
+    unpackaged_app.sync_launch_at_login_on_startup(false);
+    assert_eq!(unpackaged_app.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(
+        unpackaged_backend.current_status(),
+        LoginItemStatus::Disabled
+    );
+
+    // 2. First packaged launch with no launchAtLogin preference enables launch at login by default.
+    let first_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let first_backend_init = Arc::clone(&first_backend);
+    let store1 = Store::open(&tmp.db).unwrap();
+    let sp1 = settings_path.clone();
+    let td1 = themes_dir.clone();
+    let mut rt1 = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            let mut app = NormieApp::with_config(
+                store1,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::System,
+                "normie".to_string(),
+                Some(sp1),
+                td1,
+            )
+            .unwrap()
+            .with_login_item_backend(first_backend_init);
+            app.sync_launch_at_login_on_startup(true);
+            app
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt1.frame(0.0);
+    assert_eq!(rt1.state.login_item_status, LoginItemStatus::Enabled);
+    assert_eq!(first_backend.current_status(), LoginItemStatus::Enabled);
+
+    // 3. User disables Launch at Login in Settings -> persisted to settings.json.
+    rt1.try_click("settings-open-btn").unwrap();
+    rt1.try_click("settings-tab-general").unwrap();
+    rt1.try_click("settings-launch-at-login").unwrap();
+    assert_eq!(rt1.state.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(first_backend.current_status(), LoginItemStatus::Disabled);
+    let persisted = load_settings_or_default(&settings_path);
+    assert_eq!(persisted.launch_at_login, Some(false));
+
+    // 4. Subsequent packaged launch honors persisted launchAtLogin = false and stays Disabled.
+    let second_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let loaded = load_settings_or_default(&settings_path);
+    let mut second_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        loaded.appearance,
+        loaded.color_mode,
+        loaded.theme,
+        Some(settings_path.clone()),
+        themes_dir.clone(),
+    )
+    .unwrap()
+    .with_launch_at_login(loaded.launch_at_login)
+    .with_login_item_backend(
+        Arc::clone(&second_backend) as Arc<dyn normie_app::shell::LoginItemBackend>
+    );
+    second_app.sync_launch_at_login_on_startup(true);
+    assert_eq!(second_app.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(second_backend.current_status(), LoginItemStatus::Disabled);
+
+    // 5. Benign error on packaged startup does not fail or surface an error banner.
+    let err_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    err_backend.set_next_enable_result(Err(LoginItemError::Unsupported(
+        "benign startup refusal".to_string(),
+    )));
+    let mut err_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::System,
+        "normie".to_string(),
+        None,
+        themes_dir,
+    )
+    .unwrap()
+    .with_login_item_backend(err_backend);
+    err_app.sync_launch_at_login_on_startup(true);
+    assert_eq!(err_app.login_item_status, LoginItemStatus::Disabled);
+    assert!(err_app.login_item_note.is_none());
+}
+
+#[test]
+fn tray_events_reopen_window_refresh_menu_and_background_scheduler_runs_while_window_closed() {
+    use normie_core::domain::{Address, OutgoingMessage};
+    use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};
+    use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent};
+    use normie_sync::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
+
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:me@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let snooze_key = seed_inbox_thread(
+        &store,
+        acct,
+        20,
+        "t-snooze",
+        "friend@example.com",
+        "Wake while hidden",
+        true,
+    );
+
+    let tray_sink = Arc::new(RecordingTraySink::default());
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::System)
+        .unwrap()
+        .with_tray_sink(tray_sink.clone());
+
+    // Snooze the Thread so it leaves the active Unified Inbox (tray unread count drops to 0).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(app.snooze_thread(&snooze_key, now_ms + 150, None));
+    assert_eq!(app.tray_unread_count(), 0);
+    assert_eq!(tray_sink.latest_title(), "");
+
+    // Close the main window (keep_running hides it without stopping background work).
+    app.on_window_closed();
+    assert!(app.window_hidden);
+
+    // Queue an Outbox Send Later job due immediately while window is closed.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let _guard = rt.enter();
+    let smtp_srv = rt
+        .block_on(MockSmtpServer::start(MockSmtpConfig {
+            auth: MockSmtpAuthMode::None,
+        }))
+        .unwrap();
+
+    store
+        .enqueue_outbox(
+            &OutgoingMessage {
+                account_id: acct.to_string(),
+                from: Address {
+                    name: Some("Me".to_string()),
+                    address: "me@example.com".to_string(),
+                },
+                to: vec![Address {
+                    name: None,
+                    address: "peer@example.com".to_string(),
+                }],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Sent while hidden".to_string(),
+                body: "Hello from background".to_string(),
+                in_reply_to: None,
+                references: None,
+                attachments: Vec::new(),
+                remind_at: None,
+            },
+            "<bg-outbox@example.com>",
+            now_ms + 80,
+            now_ms,
+        )
+        .unwrap();
+
+    let router = Arc::new(MapSmtpRouter::new());
+    router.insert(
+        acct,
+        Arc::new(MailSendTransport::new(SmtpConfig {
+            host: "127.0.0.1".to_string(),
+            port: smtp_srv.port(),
+            security: SmtpSecurity::Plaintext,
+            auth: SmtpAuth::None,
+            tls_config: None,
+            timeout: std::time::Duration::from_secs(5),
+        })),
+    );
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<SchedulerEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    let sched = Arc::new(
+        Scheduler::new(store.clone(), router, SchedulerConfig::default()).with_event_callback(
+            Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            }),
+        ),
+    );
+    let sched_handle = sched.spawn();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let woke = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SchedulerEvent::SnoozeWoke { .. }));
+        let sent = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SchedulerEvent::OutboxSent { .. }));
+        if woke && sent {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SchedulerEvent::SnoozeWoke { .. })),
+        "Snooze job must wake while main window is closed"
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SchedulerEvent::OutboxSent { .. })),
+        "Outbox job must send while main window is closed"
+    );
+    let received_len = rt.block_on(async { smtp_srv.state().lock().await.received.len() });
+    assert_eq!(received_len, 1);
+    assert!(store.list_outbox().unwrap().is_empty());
+
+    // Refreshing inbox updates the live tray unread badge to 1 while window is still hidden.
+    app.refresh_inbox().unwrap();
+    assert!(app.window_hidden);
+    assert_eq!(app.tray_unread_count(), 1);
+    assert_eq!(tray_sink.latest_title(), "1");
+
+    // Clicking "Show Normie" or activating the tray reopens the main window.
+    app.handle_tray_event(TrayEvent::Menu("tray.show".to_string()), None);
+    assert!(!app.window_hidden);
+
+    rt.block_on(sched_handle.stop());
+}

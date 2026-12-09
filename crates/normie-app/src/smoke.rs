@@ -1,0 +1,2492 @@
+//! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
+//! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
+
+use crate::app::{NormieApp, app_spec};
+use crate::attachments::{
+    AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
+};
+use crate::commands::configure_app_menus;
+use crate::credentials::RuneCredentialStore;
+use crate::shell::{
+    MemoryLoginItemBackend, RecordingNotificationSink, RecordingTraySink, build_tray_icon,
+};
+use crate::ui::palette;
+use crate::updater::{
+    CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
+    sha256_file_hex,
+};
+use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
+use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::domain::{Account, AccountKind, AccountStatus};
+use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
+use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
+use normie_core::snippets::load_snippets_file;
+use normie_core::splits::load_splits_file;
+use normie_core::store::{MAX_REJECTIONS, Store};
+use normie_core::themes::ThemeType;
+use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
+use normie_sync::accounts::AccountManager;
+use normie_sync::mock_imap::{MockImapServer, MockImapState};
+use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
+use rune::login_item::LoginItemStatus;
+use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+#[cfg(any(debug_assertions, feature = "tooling"))]
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Default)]
+struct SmokeAttachmentOpener {
+    opened: Mutex<Vec<(PathBuf, Vec<u8>)>>,
+}
+
+impl AttachmentOpener for SmokeAttachmentOpener {
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read opened smoke file: {e}"))?;
+        if let Ok(mut g) = self.opened.lock() {
+            g.push((path.to_path_buf(), bytes));
+        }
+        Ok(())
+    }
+}
+
+struct SmokeSaveChooser {
+    dest: PathBuf,
+}
+
+impl AttachmentSaveChooser for SmokeSaveChooser {
+    fn choose_save_path(
+        &self,
+        _suggested_filename: &str,
+        _default_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.dest.clone()))
+    }
+}
+
+struct SmokeOpenChooser {
+    paths: Vec<PathBuf>,
+}
+
+impl AttachmentOpenChooser for SmokeOpenChooser {
+    fn choose_open_paths(&self, _default_dir: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+        Ok(self.paths.clone())
+    }
+}
+
+struct TempSmokeDir {
+    dir: PathBuf,
+    db: PathBuf,
+}
+
+impl TempSmokeDir {
+    fn new() -> Result<Self, String> {
+        let id = SMOKE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("normie-rune-smoke-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create smoke dir: {e}"))?;
+        let db = dir.join("normie-smoke.sqlite");
+        Ok(Self { dir, db })
+    }
+}
+
+impl Drop for TempSmokeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn send_text(rt: &mut rune::Runtime<NormieApp>, ch: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(ch.to_string()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_key(rt: &mut rune::Runtime<NormieApp>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_cmd(rt: &mut rune::Runtime<NormieApp>, ch: char) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_shift_text(rt: &mut rune::Runtime<NormieApp>, ch: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(ch.to_string()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn placeholder_init() -> NormieApp {
+    unreachable!("App::init overrides AppSpec::init")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StubFeedMode {
+    Current,
+    Broken,
+    Valid,
+}
+
+struct StubUpdateFeed {
+    url: String,
+    mode: Arc<Mutex<StubFeedMode>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StubUpdateFeed {
+    fn start(zip_bytes: Vec<u8>, zip_sha256: String) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind stub update feed: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set nonblocking on stub feed: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("stub feed local_addr: {e}"))?
+            .port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let feed_url = format!("{base_url}/latest-mac.json");
+        let mode = Arc::new(Mutex::new(StubFeedMode::Current));
+        let mode_srv = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let zip_size = zip_bytes.len() as u64;
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let cur = *mode_srv.lock().unwrap();
+                        let (status, ct, body) = if path == "/latest-mac.json" {
+                            match cur {
+                                StubFeedMode::Current => (204, "text/plain", Vec::new()),
+                                StubFeedMode::Broken => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/missing.zip","sha256":"{}","size":128,"notes":"Broken smoke release"}}"#,
+                                        "f".repeat(64)
+                                    )
+                                    .into_bytes(),
+                                ),
+                                StubFeedMode::Valid => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/Normie-99.0.0-arm64-mac.zip","sha256":"{zip_sha256}","size":{zip_size},"notes":"Valid smoke release"}}"#
+                                    )
+                                    .into_bytes(),
+                                ),
+                            }
+                        } else if path == "/Normie-99.0.0-arm64-mac.zip" {
+                            (200, "application/zip", zip_bytes.clone())
+                        } else {
+                            (404, "text/plain", b"not found".to_vec())
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            url: feed_url,
+            mode,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn serve(&self, mode: StubFeedMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+impl Drop for StubUpdateFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn build_smoke_app_bundle(parent: &Path, version: &str) -> Result<PathBuf, String> {
+    let app = parent.join("Normie.app");
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    std::fs::create_dir_all(&macos).map_err(|e| format!("create smoke app MacOS: {e}"))?;
+    std::fs::create_dir_all(&resources).map_err(|e| format!("create smoke app Resources: {e}"))?;
+    std::fs::copy("/usr/bin/true", macos.join("Normie"))
+        .map_err(|e| format!("copy smoke bundle binary: {e}"))?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>Normie</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.normie.app</string>
+  <key>CFBundleName</key>
+  <string>Normie</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(contents.join("Info.plist"), plist)
+        .map_err(|e| format!("write smoke Info.plist: {e}"))?;
+    std::fs::write(contents.join("PkgInfo"), b"APPL????")
+        .map_err(|e| format!("write smoke PkgInfo: {e}"))?;
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app)
+        .status()
+        .map_err(|e| format!("codesign smoke bundle: {e}"))?;
+    if !status.success() {
+        return Err(format!("codesign smoke bundle failed ({status})"));
+    }
+    Ok(app)
+}
+
+/// Runs the `rune-headless` smoke suite against a seeded fake SQLite store.
+pub fn run_smoke_suite() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed smoke store: {e}"))?;
+
+    // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
+    const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
+    let work_account_id = WORK_ACCOUNT_ID;
+    let w1_raw = concat!(
+        "From: CEO <ceo@acme.com>\r\n",
+        "Reply-To: CEO Office <ceo-replies@acme.com>\r\n",
+        "To: Alias <alias@acme.com>, Partner <partner@acme.com>\r\n",
+        "Cc: Work <work@acme.com>, Legal <legal@acme.com>\r\n",
+        "Subject: Board update\r\n",
+        "Message-ID: <board-1@acme.com>\r\n",
+        "References: <board-0@acme.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Please review the Q4 board deck.\r\n"
+    );
+    let w1_msg_id = store
+        .with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO accounts(id, kind, email) VALUES (?1, 'fake', 'work@acme.com')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO vip(address) VALUES ('ceo@acme.com')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-1', 'Board update', 'CEO', 1699990000000, 'Please review', 1, 1, 1, 0, 0, 'ceo@acme.com', '[]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
+                 VALUES (?1, 'INBOX', 1, 'w-m1', 'w-1', '<board-1@acme.com>', 'Board update', '{\"name\":\"CEO\",\"address\":\"ceo@acme.com\"}', '[{\"name\":\"Alias\",\"address\":\"alias@acme.com\"},{\"name\":\"Partner\",\"address\":\"partner@acme.com\"}]', 1699990000000, '[]', '[\"\\\\Inbox\"]', 1, 1, 'Please review', 1, 0, 0)",
+                [WORK_ACCOUNT_ID],
+            )?;
+            let w1_msg_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.commit()?;
+            Ok(w1_msg_id)
+        })
+        .map_err(|e| format!("seed second smoke account: {e}"))?;
+    store
+        .store_message_body_raw(w1_msg_id, w1_raw.as_bytes())
+        .map_err(|e| format!("store smoke w1 body: {e}"))?;
+
+    let expected_rows = store
+        .unified_inbox(100)
+        .map_err(|e| format!("query smoke inbox: {e}"))?;
+    if expected_rows.len() < 10 {
+        return Err(format!(
+            "expected >= 10 seeded threads, found {}",
+            expected_rows.len()
+        ));
+    }
+    let second_thread_key = expected_rows[1].thread_key.clone();
+    let second_account_id = expected_rows[1].account_id.clone();
+    let settings_path = tmp.dir.join("settings.json");
+    let accounts_path = tmp.dir.join("accounts.json");
+    let splits_path = tmp.dir.join("splits.json");
+    let snippets_path = tmp.dir.join("snippets.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
+    let init_settings_path = settings_path.clone();
+    let init_accounts_path = accounts_path.clone();
+    let init_splits_path = splits_path.clone();
+    let init_snippets_path = snippets_path.clone();
+    let init_themes_dir = themes_dir.clone();
+
+    let fake_account_id = "fake:me@example.com";
+    let cred_store = Arc::new(RuneCredentialStore::memory());
+    let cred_store_check = Arc::clone(&cred_store);
+
+    let smoke_opener = Arc::new(SmokeAttachmentOpener::default());
+    let smoke_opener_check = Arc::clone(&smoke_opener);
+    let smoke_saved_path = tmp.dir.join("saved-agenda.txt");
+    let smoke_save_chooser = Arc::new(SmokeSaveChooser {
+        dest: smoke_saved_path.clone(),
+    });
+    let smoke_pick_path = tmp.dir.join("smoke-picked.txt");
+    let smoke_drop_path = tmp.dir.join("smoke-dropped.png");
+    std::fs::write(&smoke_pick_path, b"smoke attachment bytes")
+        .map_err(|e| format!("write smoke picked attachment: {e}"))?;
+    std::fs::write(&smoke_drop_path, b"\x89PNG\r\n\x1a\nsmoke-drop")
+        .map_err(|e| format!("write smoke dropped attachment: {e}"))?;
+    let smoke_open_chooser = Arc::new(SmokeOpenChooser {
+        paths: vec![smoke_pick_path.clone()],
+    });
+    let smoke_att_service = AttachmentService::new(smoke_opener, smoke_save_chooser)
+        .with_open_chooser(smoke_open_chooser)
+        .with_temp_root(tmp.dir.join("open-tmp"));
+
+    // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
+    let apps_dir = tmp.dir.join("Applications");
+    let build_dir = tmp.dir.join("build-update");
+    std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
+    std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
+    let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
+    let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
+    let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
+    let zip_status = Command::new("/usr/bin/ditto")
+        .args(["-ck", "--keepParent"])
+        .arg(&smoke_new_app)
+        .arg(&smoke_zip)
+        .status()
+        .map_err(|e| format!("ditto smoke zip: {e}"))?;
+    if !zip_status.success() {
+        return Err(format!("ditto smoke zip failed ({zip_status})"));
+    }
+    let zip_bytes = std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
+    let zip_sha =
+        sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
+    let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
+    let env_feed = std::env::var(UPDATE_FEED_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
+    if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
+        return Err("default updater feed URL mismatch".to_string());
+    }
+    let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
+    updater_cfg.target_app = smoke_target_app;
+    updater_cfg.code_sign_policy =
+        CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
+    updater_cfg.background_enabled = false;
+    let smoke_updater = Updater::new(updater_cfg);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            let mut errors = BTreeMap::new();
+            errors.insert(
+                fake_account_id.to_string(),
+                "Sign-in expired or migration failed".to_string(),
+            );
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(init_settings_path),
+                init_themes_dir,
+            )
+            .expect("load NormieApp from seeded store")
+            .with_accounts(vec![
+                Account {
+                    id: fake_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::NeedsSignIn,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: work_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "work@acme.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_accounts_path(init_accounts_path)
+            .with_splits_path(init_splits_path)
+            .with_snippets_path(init_snippets_path)
+            .with_sign_in_errors(errors)
+            .with_credential_store(cred_store)
+            .with_attachment_service(smoke_att_service)
+            .with_updater(smoke_updater)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    // Verify bundled Geist & Katagami font families measure cleanly without error.
+    for family in [
+        Family::Sans,
+        Family::Mono,
+        Family::Named("Geist"),
+        Family::Named("Geist Mono"),
+        Family::Named("Geist Serif"),
+        Family::Named("Katagami Sans"),
+        Family::Named("Katagami Round"),
+        Family::Named("Katagami Text"),
+        Family::Named("Katagami Serif"),
+        Family::Named("Katagami Mono"),
+    ] {
+        let (w, h) = rt.text.measure(
+            "Unified Inbox",
+            TextStyle::new(13.0, 400.0).family(family),
+            2.0,
+        );
+        if w <= 0.0 || h <= 0.0 {
+            return Err(format!("bundled font family {family:?} failed to shape"));
+        }
+    }
+
+    // Verify virtualized Unified Inbox elements and accessibility tree rendered.
+    if rt.find("top-bar").is_none()
+        || rt.find("inbox-scroll").is_none()
+        || rt.find("sync-badge").is_none()
+    {
+        return Err(
+            "missing top-bar, sync-badge, or inbox-scroll in rendered element tree".to_string(),
+        );
+    }
+
+    // Verify quiet sync-badge reflects Syncing, Error, and Idle states cleanly.
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Syncing);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Syncing")
+    {
+        return Err("sync-badge did not reflect Syncing state".to_string());
+    }
+    rt.state.set_sync_status(
+        fake_account_id,
+        AccountSyncStatus::Error("network timeout".to_string()),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Error (network timeout)")
+    {
+        return Err("sync-badge did not reflect Error state".to_string());
+    }
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Idle);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let first_row_key = format!(
+        "row-{}-{}",
+        rt.state.rows[0].account_id, rt.state.rows[0].thread_key
+    );
+    if rt.find(&first_row_key).is_none() {
+        return Err(format!(
+            "first virtualized row {first_row_key} not rendered"
+        ));
+    }
+    let a11y = rt.accessibility_json().to_string();
+    if !a11y.contains("Unified Inbox") {
+        return Err("accessibility tree missing 'Unified Inbox'".to_string());
+    }
+
+    // Verify fake-Account needs-sign-in banner and retry affordance in rune-headless.
+    let retry_key = format!("retry-sign-in-{fake_account_id}");
+    if rt.find("needs-sign-in-banner").is_none() || rt.find(&retry_key).is_none() {
+        return Err("missing needs-sign-in-banner or retry button for fake Account".to_string());
+    }
+    if !a11y.contains("Sign in again") {
+        return Err("accessibility tree missing 'Sign in again' retry affordance".to_string());
+    }
+    rt.click(&retry_key);
+    if rt.state.accounts[0].status != AccountStatus::Connected {
+        return Err("clicking fake-Account retry must transition status to Connected".to_string());
+    }
+    if rt.find("needs-sign-in-banner").is_some() {
+        return Err("needs-sign-in-banner should disappear after successful retry".to_string());
+    }
+    if cred_store_check
+        .read(&account_service_name(fake_account_id))
+        .map_err(|e| format!("read retried credential: {e}"))?
+        .is_none()
+    {
+        return Err("retried fake Account did not persist credential".to_string());
+    }
+
+    // Verify Reader open (Enter on The Normie Weekly), Shadow DOM + CSP default blocking,
+    // `i` session unlock, `Shift+I` permanent sender allowlist, `Cmd+K` Palette + `?` KeyHelp
+    // overlays unmounting NativeView cleanly above Reader, and `Escape` close.
+    if rt.state.rows[0].subject != "The Normie Weekly" {
+        return Err(format!(
+            "expected first seeded thread to be 'The Normie Weekly', got '{}'",
+            rt.state.rows[0].subject
+        ));
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("pressing Enter on selected Thread must open Reader".to_string());
+    }
+    if rt.find("reader-bar").is_none()
+        || rt.find("reader-subject").is_none()
+        || rt.find("images-bar").is_none()
+        || rt.find("reader-webview").is_none()
+    {
+        return Err(
+            "Reader view missing expected chrome, images-bar, or reader-webview".to_string(),
+        );
+    }
+    if rt.native_views().len() != 1 {
+        return Err(format!(
+            "expected 1 NativeView when Reader is open, got {}",
+            rt.native_views().len()
+        ));
+    }
+    let snapshot_blocked = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot on open".to_string())?;
+    if !snapshot_blocked.contains("img-src data:; font-src data:")
+        || !snapshot_blocked.contains(r#"<template class="msg-html-template">"#)
+        || !snapshot_blocked.contains("data:image/png;base64,")
+        || !snapshot_blocked.contains("agenda.txt")
+        || !snapshot_blocked.contains(r#"data-mime-type="text/plain""#)
+        || snapshot_blocked.contains("cid:weekly-logo@normie.test")
+        || snapshot_blocked.contains("<script")
+        || snapshot_blocked.contains("tracker.example")
+        || snapshot_blocked.contains("javascript:")
+    {
+        return Err(
+            "Reader HTML snapshot failed default CSP / inline cid: / attachment / sanitization check"
+                .to_string(),
+        );
+    }
+
+    // Verify Open & Save attachment actions decode real MIME bytes from seeded Thread.
+    let (weekly_msg_id, weekly_att_idx) = rt
+        .state
+        .reader
+        .as_ref()
+        .and_then(|r| r.doc.as_ref())
+        .and_then(|d| d.messages.first())
+        .and_then(|m| m.attachments.first().map(|a| (m.id, a.index)))
+        .ok_or_else(|| "missing seeded attachment metadata on The Normie Weekly".to_string())?;
+    rt.state
+        .handle_reader_attachment("open", weekly_msg_id, weekly_att_idx);
+    let opened_ok = smoke_opener_check
+        .opened
+        .lock()
+        .map(|g| {
+            g.len() == 1
+                && g[0].0.file_name().and_then(|s| s.to_str()) == Some("agenda.txt")
+                && g[0].1 == b"1. Review M4\n2. Ship #159\n"
+        })
+        .unwrap_or(false);
+    if !opened_ok {
+        return Err("Reader attachment open did not write and open decoded agenda.txt".to_string());
+    }
+    rt.state
+        .handle_reader_attachment("save", weekly_msg_id, weekly_att_idx);
+    let saved_bytes = std::fs::read(&smoke_saved_path)
+        .map_err(|e| format!("read saved smoke attachment: {e}"))?;
+    if saved_bytes != b"1. Review M4\n2. Ship #159\n" {
+        return Err("Reader attachment save wrote unexpected bytes".to_string());
+    }
+
+    // `i` unlocks remote images for active Thread and reloads CSP.
+    send_text(&mut rt, "i");
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after pressing 'i'".to_string());
+    }
+    let snapshot_after_i = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot after 'i'".to_string())?;
+    if !snapshot_after_i.contains("img-src data: https: http:")
+        || !snapshot_after_i.contains("tracker.example")
+    {
+        return Err("Reader HTML snapshot did not unlock remote images on 'i'".to_string());
+    }
+
+    // Move to next Thread with `j` and back to `The Normie Weekly` with `k`, then `Shift+I`.
+    send_text(&mut rt, "j");
+    if rt.state.selected != 1 {
+        return Err("pressing 'j' inside Reader must advance to next Thread".to_string());
+    }
+    send_text(&mut rt, "k");
+    if rt.state.selected != 0 || rt.find("images-bar").is_none() {
+        return Err(
+            "pressing 'k' back to The Normie Weekly must restore blocked images-bar".to_string(),
+        );
+    }
+    send_shift_text(&mut rt, "I");
+    if !rt
+        .state
+        .store
+        .is_image_sender_allowed("weekly@example.com")
+        .map_err(|e| format!("query image_senders: {e}"))?
+    {
+        return Err("Shift+I must persist sender in image_senders SQLite table".to_string());
+    }
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after Shift+I permanent sender allow".to_string());
+    }
+
+    // `Cmd+K` opens central Command Palette modal above Reader, unmounting NativeView so typing works cleanly.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open
+        || rt.find("palette-modal").is_none()
+        || rt.find("palette-input").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("Cmd+K above Reader must open palette and unmount NativeView".to_string());
+    }
+    send_text(&mut rt, "b");
+    send_text(&mut rt, "a");
+    if rt.state.palette.query.text != "ba" {
+        return Err(format!(
+            "typing into central palette above Reader failed, got '{}'",
+            rt.state.palette.query.text
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.native_views().len() != 1 {
+        return Err("Escape must close palette and restore Reader NativeView".to_string());
+    }
+
+    // `?` Key Help overlay above Reader also unmounts NativeView and restores it on Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open
+        || rt.find("key-help-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'?' above Reader must open Key Help and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.native_views().len() != 1 {
+        return Err("Escape must close Key Help and restore Reader NativeView".to_string());
+    }
+
+    // `l` Label picker above Reader also unmounts NativeView and restores it on Escape.
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open
+        || rt.find("label-picker-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'l' above Reader must open Label picker and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.label_picker.open || rt.native_views().len() != 1 {
+        return Err("Escape must close Label picker and restore Reader NativeView".to_string());
+    }
+
+    // Escape closes Reader back to Unified Inbox.
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
+        return Err("Escape inside Reader must return to Unified Inbox".to_string());
+    }
+
+    // Verify j / k / Up / Down navigation.
+    if rt.state.selected != 0 {
+        return Err("initial selection must be 0".to_string());
+    }
+    send_text(&mut rt, "j");
+    if rt.state.selected != 1 {
+        return Err(format!(
+            "expected selected=1 after 'j', got {}",
+            rt.state.selected
+        ));
+    }
+    send_text(&mut rt, "j");
+    if rt.state.selected != 2 {
+        return Err(format!(
+            "expected selected=2 after second 'j', got {}",
+            rt.state.selected
+        ));
+    }
+    send_text(&mut rt, "k");
+    if rt.state.selected != 1 {
+        return Err(format!(
+            "expected selected=1 after 'k', got {}",
+            rt.state.selected
+        ));
+    }
+    send_key(&mut rt, Key::Down);
+    if rt.state.selected != 2 {
+        return Err(format!(
+            "expected selected=2 after Down, got {}",
+            rt.state.selected
+        ));
+    }
+    send_key(&mut rt, Key::Up);
+    if rt.state.selected != 1 {
+        return Err(format!(
+            "expected selected=1 after Up, got {}",
+            rt.state.selected
+        ));
+    }
+
+    // Verify marking selected Thread Done removes it from UI and persists in SQLite.
+    let count_before = rt.state.rows.len();
+    send_text(&mut rt, "e");
+    if rt.state.rows.len() != count_before - 1 {
+        return Err("pressing 'e' must remove the Done thread from Unified Inbox".to_string());
+    }
+    if rt
+        .state
+        .rows
+        .iter()
+        .any(|r| r.account_id == second_account_id && r.thread_key == second_thread_key)
+    {
+        return Err("Done thread still present in NormieApp state".to_string());
+    }
+
+    // Verify Star (`s`), Read/Unread (`u`), Mute (`m`), Delete (`#`), Undo (`z`), and rollback toast visibility.
+    let triage_row = rt.state.rows[rt.state.selected].clone();
+    let star_el_key = format!("star-{}-{}", triage_row.account_id, triage_row.thread_key);
+    let was_starred = triage_row.starred;
+    send_text(&mut rt, "s");
+    if rt.state.rows[rt.state.selected].starred == was_starred {
+        return Err("pressing 's' must toggle Starred state".to_string());
+    }
+    if !was_starred && rt.find(&star_el_key).is_none() {
+        return Err("starring a Thread must render its Starred indicator".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].starred != was_starred {
+        return Err("pressing 'z' must undo Star toggle".to_string());
+    }
+
+    let was_unread = rt.state.rows[rt.state.selected].unread;
+    send_text(&mut rt, "u");
+    if rt.state.rows[rt.state.selected].unread == was_unread {
+        return Err("pressing 'u' must toggle Read/Unread state".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].unread != was_unread {
+        return Err("pressing 'z' must undo Read/Unread toggle".to_string());
+    }
+
+    let rows_before_mute = rt.state.rows.len();
+    send_text(&mut rt, "m");
+    if rt.state.rows.len() != rows_before_mute - 1 {
+        return Err("pressing 'm' must mute and remove Thread from Unified Inbox".to_string());
+    }
+    if !rt
+        .state
+        .store
+        .is_thread_muted(&triage_row.account_id, &triage_row.thread_key)
+        .map_err(|e| format!("query muted_threads: {e}"))?
+    {
+        return Err("pressing 'm' must persist muted_threads in SQLite".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows.len() != rows_before_mute
+        || rt
+            .state
+            .store
+            .is_thread_muted(&triage_row.account_id, &triage_row.thread_key)
+            .map_err(|e| format!("query muted_threads after undo: {e}"))?
+    {
+        return Err("pressing 'z' must undo Mute locally and in SQLite".to_string());
+    }
+
+    send_shift_text(&mut rt, "#");
+    if rt.state.rows.len() != rows_before_mute - 1 {
+        return Err("pressing '#' must delete and remove Thread from Unified Inbox".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows.len() != rows_before_mute {
+        return Err("pressing 'z' must undo held Delete and restore Thread".to_string());
+    }
+
+    // Verify Label picker (`l`), fuzzy filtering, creating/applying Labels, badges, and Undo (`z`).
+    let labels_before = rt.state.rows[rt.state.selected].tags.labels.clone();
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open || rt.find("label-picker-modal").is_none() {
+        return Err("pressing 'l' must open Label picker modal".to_string());
+    }
+    for ch in "rece".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-item-Receipts").is_none()
+        || rt.find("label-picker-item-Travel").is_some()
+    {
+        return Err("typing in Label picker must fuzzy-filter Labels".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.label_picker.open
+        || !rt.state.rows[rt.state.selected]
+            .tags
+            .labels
+            .contains(&"Receipts".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-Receipts",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err("applying Label from picker must update Thread and render chip".to_string());
+    }
+
+    send_text(&mut rt, "l");
+    for ch in "SmokeUrgent".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-create").is_none() {
+        return Err("typing an unknown Label must offer a Create option".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt.state.rows[rt.state.selected]
+        .tags
+        .labels
+        .contains(&"SmokeUrgent".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-SmokeUrgent",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err(
+            "creating and applying a new Label must update Thread and render chip".to_string(),
+        );
+    }
+    send_text(&mut rt, "z");
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].tags.labels != labels_before {
+        return Err("pressing 'z' must undo newly created/applied Labels".to_string());
+    }
+
+    // Exercise permanent server rejection rollback + visible toast notification.
+    let rb_row = rt.state.rows[rt.state.selected].clone();
+    send_text(&mut rt, "e");
+    let pending_for_rb = rt
+        .state
+        .store
+        .pending_changes(&rb_row.account_id, 1_800_000_000_000)
+        .map_err(|e| format!("query pending_changes for rollback: {e}"))?;
+    let rb_change_id = pending_for_rb
+        .iter()
+        .rfind(|c| c.thread_key == rb_row.thread_key)
+        .map(|c| c.id)
+        .ok_or_else(|| "missing pending change for rollback smoke step".to_string())?;
+    for _ in 0..MAX_REJECTIONS {
+        rt.state
+            .store
+            .change_failed(rb_change_id, "NO permanent rejection", true)
+            .map_err(|e| format!("record change_failed: {e}"))?;
+    }
+    let rb = rt
+        .state
+        .store
+        .rollback_change(rb_change_id)
+        .map_err(|e| format!("rollback_change: {e}"))?
+        .ok_or_else(|| "expected RollbackResult".to_string())?;
+    rt.state.on_change_failed(&ChangeRollbackNotice {
+        account_id: rb.account_id,
+        thread_key: rb.thread_key,
+        subject: rb.subject.clone(),
+        error: "NO permanent rejection".to_string(),
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != rows_before_mute || rt.find("toasts-region").is_none() {
+        return Err("permanent rejection rollback must restore Thread and show toast".to_string());
+    }
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains(&rb_row.subject)
+    {
+        return Err("rollback toast accessibility label missing Thread subject".to_string());
+    }
+    let close_toast_key = format!("toast-close-{}", rt.state.toasts[0].id);
+    rt.try_click(&close_toast_key)
+        .map_err(|e| format!("dismiss rollback toast: {e}"))?;
+    if rt.find("toasts-region").is_some() {
+        return Err("dismissing rollback toast must clear toasts-region".to_string());
+    }
+    // Restore selection back to index 1 so subsequent Done checks target fake:me@example.com rows.
+    send_text(&mut rt, "k");
+
+    // Verify Appearance settings, grouped Themes, diagonal split preview tiles, and 3-way Color Mode.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings button: {e}"))?;
+    if !rt.state.settings_open || rt.find("settings-panel").is_none() {
+        return Err("settings-panel did not open".to_string());
+    }
+    if rt.find("theme-preview-catppuccin").is_none() {
+        return Err("missing diagonal split theme-preview-catppuccin tile".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click settings-mode-light: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click theme-tile-catppuccin: {e}"))?;
+    if rt.state.active_theme(true).theme.id != "catppuccin-latte" {
+        return Err(format!(
+            "expected catppuccin-latte in Light mode, got {}",
+            rt.state.active_theme(true).theme.id
+        ));
+    }
+    // Single-look dark theme renders dark while preserving saved ColorMode::Light
+    rt.try_click("theme-tile-dracula")
+        .map_err(|e| format!("click theme-tile-dracula: {e}"))?;
+    if rt.state.color_mode != ColorMode::Light
+        || rt.state.active_theme(false).theme.theme_type != ThemeType::Dark
+    {
+        return Err(
+            "single-look theme must render in its look without mutating saved ColorMode"
+                .to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.settings_open {
+        return Err("Escape must close Settings panel".to_string());
+    }
+
+    // Verify Cmd+K Command Palette open, fuzzy filter, arrow & j/k selection, Escape, and Enter execution.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open || rt.find("palette-modal").is_none() {
+        return Err("Cmd+K must open the Command Palette modal".to_string());
+    }
+    for ch in ["t", "h", "r", "e", "a", "d"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.palette.query.text != "thread" {
+        return Err(format!(
+            "expected palette query 'thread', got {:?}",
+            rt.state.palette.query.text
+        ));
+    }
+    if palette::filtered_items(&rt.state).len() < 2 {
+        return Err("expected at least 2 matches for 'thread' in Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Down);
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Down, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Up);
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after Up, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    // Tab moves focus to palette-list where j/k also move selection.
+    send_key(&mut rt, Key::Tab);
+    send_text(&mut rt, "j");
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Tab + 'j', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_text(&mut rt, "k");
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after 'k', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Escape must dismiss the Command Palette".to_string());
+    }
+
+    // Reopen Command Palette with Cmd+K, filter to "done", and press Enter to mark Done.
+    send_cmd(&mut rt, 'k');
+    for ch in ["d", "o", "n", "e"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-thread.done").is_none() {
+        return Err("palette missing 'thread.done' when filtering for 'done'".to_string());
+    }
+    let count_before_palette = rt.state.rows.len();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Enter must close Command Palette after running command".to_string());
+    }
+    if rt.state.rows.len() != count_before_palette - 1
+        || rt.state.last_command.as_deref() != Some("thread.done")
+    {
+        return Err("Executing 'Done' from Cmd+K did not mark thread Done".to_string());
+    }
+
+    // Verify '?' Key Help overlay opens, shows shortcuts, and closes with Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open || rt.find("key-help-modal").is_none() {
+        return Err("'?' must open the Key Help overlay".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.find("key-help-modal").is_some() {
+        return Err("Escape must dismiss the Key Help overlay".to_string());
+    }
+
+    // Verify dynamic keymap.json reload updates keybindings, Cmd+K shortcut, and '?' help sheet.
+    let keymap_path = tmp.dir.join("keymap.json");
+    std::fs::write(
+        &keymap_path,
+        r#"{"thread.done": "d", "palette.open": "Cmd-P"}"#,
+    )
+    .map_err(|e| format!("write smoke keymap.json: {e}"))?;
+    rt.state.reload_keymap_from_path(&keymap_path);
+    rt.frame(1.0 / 60.0);
+
+    let count_before_rebind = rt.state.rows.len();
+    send_text(&mut rt, "e");
+    if rt.state.rows.len() != count_before_rebind {
+        return Err(
+            "old 'e' binding should not run thread.done after keymap.json reload".to_string(),
+        );
+    }
+    send_text(&mut rt, "d");
+    if rt.state.rows.len() != count_before_rebind - 1 {
+        return Err("new 'd' binding from keymap.json must run thread.done".to_string());
+    }
+
+    // Rebound Cmd-P opens the Command Palette.
+    send_cmd(&mut rt, 'p');
+    if !rt.state.palette.open {
+        return Err("rebound 'Cmd-P' must open the Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // '?' Key Help overlay reflects custom 'D' and '⌘P' bindings.
+    send_shift_text(&mut rt, "?");
+    let help_a11y = rt.accessibility_json().to_string();
+    if !help_a11y.contains("⌘P") {
+        return Err("Key Help overlay did not reflect overridden '⌘P' binding".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Verify self-updater via local NORMIE_UPDATE_FEED stub server in rune-headless:
+    // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
+    stub_feed.serve(StubFeedMode::Current);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-update.check").is_none() {
+        return Err("Command Palette missing 'update.check'".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.update_state != UpdateState::Idle
+        || !rt
+            .state
+            .update_note
+            .as_deref()
+            .is_some_and(|n| n.contains("is the latest version"))
+        || rt.find("update-note").is_none()
+    {
+        return Err("Check for Updates (204) did not report latest version".to_string());
+    }
+
+    // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
+    stub_feed.serve(StubFeedMode::Broken);
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for update check: {e}"))?;
+    rt.try_click("settings-tab-general")
+        .map_err(|e| format!("open settings general tab: {e}"))?;
+    rt.try_click("settings-update-check")
+        .map_err(|e| format!("click settings-update-check: {e}"))?;
+    send_key(&mut rt, Key::Escape);
+    if !matches!(rt.state.update_state, UpdateState::Error { .. })
+        || rt.find("update-badge-error").is_none()
+        || rt.find("update-badge-ready").is_some()
+    {
+        return Err("broken update feed did not surface Error state and badge".to_string());
+    }
+
+    // 3) Restart to Update when nothing is ready shows "No update is ready" note.
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt
+        .state
+        .update_note
+        .as_deref()
+        .is_some_and(|n| n.contains("No update is ready"))
+    {
+        return Err(
+            "Restart to Update with no update ready did not report status note".to_string(),
+        );
+    }
+
+    // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
+    rt.state.update_history.clear();
+    stub_feed.serve(StubFeedMode::Valid);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    let saw_checking = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Checking));
+    let saw_available = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"));
+    let saw_downloading = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"));
+    if !saw_checking
+        || !saw_available
+        || !saw_downloading
+        || !matches!(
+            rt.state.update_state,
+            UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
+        )
+        || rt.find("update-badge-ready").is_none()
+    {
+        return Err(format!(
+            "valid stub update did not exercise expected UpdateState transitions: {:?}",
+            rt.state.update_history
+        ));
+    }
+    rt.state.apply_update_state(UpdateState::Idle, false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
+    if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
+        return Err("missing split-tab-inbox or account-filter-bar".to_string());
+    }
+    let inbox_count = rt.state.rows.len();
+    rt.try_click("split-tab-newsletters")
+        .map_err(|e| format!("click split-tab-newsletters: {e}"))?;
+    if rt.state.active_split_id != "newsletters" || rt.state.rows.len() >= inbox_count {
+        return Err("clicking Newsletters Split tab must filter Unified Inbox".to_string());
+    }
+    send_text(&mut rt, "[");
+    if rt.state.active_split_id != "other" {
+        return Err(format!(
+            "expected '[' to step back to 'other', got {}",
+            rt.state.active_split_id
+        ));
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("click split-tab-inbox: {e}"))?;
+
+    // Account filter bar narrows Unified Inbox and updates Split unread counts immediately.
+    rt.try_click(&format!("account-filter-{work_account_id}"))
+        .map_err(|e| format!("click account filter pill: {e}"))?;
+    if rt.state.account_filter.as_deref() != Some(work_account_id) || rt.state.rows.len() != 2 {
+        return Err(
+            "Account filter pill must narrow Unified Inbox to the selected Account".to_string(),
+        );
+    }
+    if rt
+        .state
+        .split_summaries()
+        .get("inbox")
+        .map(|s| s.unread_count)
+        != Some(1)
+    {
+        return Err("Split unread count did not update when Account filter narrowed".to_string());
+    }
+    send_text(&mut rt, "0");
+    if rt.state.account_filter.is_some() || rt.state.rows.len() != inbox_count {
+        return Err("pressing '0' must restore All Accounts filter".to_string());
+    }
+
+    // Overflow fitting moves extra Split tabs into More when viewport narrows.
+    rt.set_viewport((460.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("split-more-btn").is_none() {
+        return Err("narrow viewport must show More Splits overflow button".to_string());
+    }
+    rt.set_viewport((1280.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+
+    // Create and reorder a custom Split in Settings -> Splits and verify live tab bar update.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Splits: {e}"))?;
+    rt.try_click("settings-tab-splits")
+        .map_err(|e| format!("open Splits settings tab: {e}"))?;
+    rt.try_click("split-new-btn")
+        .map_err(|e| format!("click split-new-btn: {e}"))?;
+    rt.try_click("split-form-name")
+        .map_err(|e| format!("focus split-form-name: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-label")
+        .map_err(|e| format!("focus split-form-label: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-save")
+        .map_err(|e| format!("save new Split: {e}"))?;
+    rt.scroll_to_top();
+    rt.frame(1.0 / 60.0);
+    if rt.find("split-row-receipts").is_none() {
+        return Err("created 'receipts' Split missing from Settings Splits list".to_string());
+    }
+    let idx_before = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry".to_string())?;
+    rt.try_click("split-up-receipts")
+        .map_err(|e| format!("reorder receipts Split up: {e}"))?;
+    let idx_after = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry after move".to_string())?;
+    if idx_after != idx_before - 1 {
+        return Err("reordering Split up did not move entry".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.find("split-tab-receipts").is_none() {
+        rt.try_click("split-more-btn")
+            .map_err(|e| format!("open More Splits to check receipts: {e}"))?;
+        if rt.find("split-more-item-receipts").is_none() {
+            return Err(
+                "newly created Split must appear live in header tab bar or More menu".to_string(),
+            );
+        }
+        send_key(&mut rt, Key::Escape);
+        if rt.state.split_more_open {
+            return Err("Escape must close More Splits menu".to_string());
+        }
+    }
+
+    // Verify `/` opens Search overlay, live FTS5 filtering works, j/k/Arrow selection works,
+    // Escape dismisses cleanly, and Enter opens matching Thread in Reader.
+    send_text(&mut rt, "/");
+    if !rt.state.search.open
+        || rt.find("search-modal").is_none()
+        || rt.find("search-input").is_none()
+    {
+        return Err("pressing '/' must open search-modal with search-input".to_string());
+    }
+    for ch in ["b", "u", "d", "g", "e", "t"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search results for 'budget'".to_string());
+    }
+    if rt.state.search.results.len() > 1 {
+        send_key(&mut rt, Key::Down);
+        if rt.state.search.selected != 1 {
+            return Err("Down arrow in Search must move selected result to 1".to_string());
+        }
+        send_key(&mut rt, Key::Up);
+        if rt.state.search.selected != 0 {
+            return Err("Up arrow in Search must move selected result back to 0".to_string());
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.search.open || rt.find("search-modal").is_some() {
+        return Err("Escape must dismiss Search overlay cleanly".to_string());
+    }
+
+    // Reopen `/`, filter for `Weekly`, and press Enter to open in Reader.
+    send_text(&mut rt, "/");
+    for ch in ["W", "e", "e", "k", "l", "y"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search result for 'Weekly'".to_string());
+    }
+    let weekly_search_key = rt.state.search.results[0].key.clone();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.search.open
+        || rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(weekly_search_key.as_str())
+    {
+        return Err(
+            "Enter on Search result must close Search and open Thread in Reader".to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() {
+        return Err("Escape in Reader opened from Search must return to Inbox".to_string());
+    }
+
+    // Verify 'c' opens pure Rune TextEdit Composer, Cmd+Enter queues in Outbox with undo toast,
+    // and clicking Undo within the hold window cancels send and restores the draft in Composer.
+    send_text(&mut rt, "c");
+    if rt.state.composer.is_none()
+        || rt.find("composer-modal").is_none()
+        || rt.find("composer-to").is_none()
+        || rt.find("composer-subject").is_none()
+        || rt.find("composer-body").is_none()
+    {
+        return Err("pressing 'c' must open the pure Rune TextEdit Composer".to_string());
+    }
+    rt.try_click("composer-copies-btn")
+        .map_err(|e| format!("click composer-copies-btn: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-bcc")
+        .map_err(|e| format!("focus composer-bcc: {e}"))?;
+    for ch in "secret@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Hello **smoke**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || rt.find("outbox-undo-btn").is_none()
+    {
+        return Err("Cmd+Enter in Composer must queue Outbox item and show undo toast".to_string());
+    }
+    let queued = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox in smoke: {e}"))?;
+    if queued.len() != 1 || queued[0].message.bcc.len() != 1 {
+        return Err("Outbox did not persist queued message with Bcc".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("click outbox-undo-btn: {e}"))?;
+    if rt.find("outbox-toast").is_some()
+        || !rt
+            .state
+            .store
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("clicking Undo must cancel the queued Outbox item".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
+    if restored.to.formatted() != "alice@example.com"
+        || restored.bcc.formatted() != "secret@example.com"
+        || restored.subject.text != "Smoke Subject"
+        || restored.body.text != "Hello **smoke**"
+    {
+        return Err("Undo did not restore To/Bcc/Subject/Body in Composer".to_string());
+    }
+
+    // Exercise WhenPicker in Composer for Reminder and Send Later.
+    rt.try_click("composer-remind-btn")
+        .map_err(|e| format!("click composer-remind-btn: {e}"))?;
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("Reminder button must open WhenPicker modal".to_string());
+    }
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open
+        || rt
+            .state
+            .composer
+            .as_ref()
+            .and_then(|c| c.remind_at)
+            .is_none()
+        || rt.find("composer-reminder-line").is_none()
+    {
+        return Err("Confirming Reminder WhenPicker must attach remind_at to Composer".to_string());
+    }
+
+    rt.try_click("composer-send-later-btn")
+        .map_err(|e| format!("click composer-send-later-btn: {e}"))?;
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("Send Later button must open WhenPicker modal".to_string());
+    }
+    for ch in "tomorrow 9".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open || rt.state.composer.is_some() || rt.find("outbox-toast").is_none()
+    {
+        return Err("Confirming Send Later WhenPicker must queue Outbox item".to_string());
+    }
+    let scheduled = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list scheduled outbox in smoke: {e}"))?;
+    let reminders = rt
+        .state
+        .store
+        .list_reminders()
+        .map_err(|e| format!("list reminders in smoke: {e}"))?;
+    if scheduled.len() != 1
+        || scheduled[0].message.remind_at.is_none()
+        || scheduled[0].send_at <= scheduled[0].created_at + 60_000
+        || reminders.len() != 1
+    {
+        return Err(
+            "Send Later with Reminder did not persist outbox + reminder in SQLite".to_string(),
+        );
+    }
+    // Undo Send Later and clear draft so smoke state stays clean.
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("undo Send Later in smoke: {e}"))?;
+    rt.try_click("composer-reminder-clear-btn")
+        .map_err(|e| format!("clear reminder in smoke: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .and_then(|c| c.remind_at)
+        .is_some()
+    {
+        return Err("clearing Reminder button must remove remind_at".to_string());
+    }
+
+    send_key(&mut rt, Key::Escape);
+    if rt.state.composer.is_some() {
+        return Err("Escape must close Composer".to_string());
+    }
+
+    // Exercise `h` Snooze WhenPicker -> Snoozed Split -> Shift-U Unsnooze back to Inbox.
+    if rt.state.active_split_id != "inbox" {
+        rt.try_click("split-tab-inbox")
+            .map_err(|e| format!("switch to inbox split for snooze smoke: {e}"))?;
+    }
+    let before_snooze_len = rt.state.rows.len();
+    let snoozed_key = rt
+        .state
+        .selected_row()
+        .ok_or_else(|| "expected selected row for snooze smoke".to_string())?
+        .key
+        .clone();
+    send_text(&mut rt, "h");
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("pressing 'h' must open Snooze WhenPicker modal".to_string());
+    }
+    for ch in "tomorrow 9".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open || rt.state.rows.len() != before_snooze_len - 1 {
+        return Err("confirming Snooze WhenPicker must move Thread out of Inbox".to_string());
+    }
+    if rt
+        .state
+        .store
+        .next_snooze_wake_at()
+        .map_err(|e| format!("next_snooze_wake_at in smoke: {e}"))?
+        .is_none()
+    {
+        return Err("Snooze did not persist in snoozes table".to_string());
+    }
+    if rt.find("split-tab-snoozed").is_some() {
+        rt.try_click("split-tab-snoozed")
+            .map_err(|e| format!("click split-tab-snoozed: {e}"))?;
+    } else {
+        rt.try_click("split-more-btn")
+            .map_err(|e| format!("open split-more-btn for snoozed: {e}"))?;
+        rt.try_click("split-more-item-snoozed")
+            .map_err(|e| format!("click split-more-item-snoozed: {e}"))?;
+    }
+    if rt.state.rows.len() != 1 || rt.state.rows[0].key != snoozed_key {
+        return Err("Snoozed Split must contain the snoozed Thread".to_string());
+    }
+    send_shift_text(&mut rt, "U");
+    if !rt.state.rows.is_empty()
+        || rt
+            .state
+            .store
+            .next_snooze_wake_at()
+            .map_err(|e| format!("next_snooze_wake_at after unsnooze: {e}"))?
+            .is_some()
+    {
+        return Err("Shift-U must unsnooze Thread and clear snoozes table".to_string());
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("return to inbox split after unsnooze: {e}"))?;
+    if rt.state.rows.len() != before_snooze_len || rt.state.rows[0].key != snoozed_key {
+        return Err("Unsnoozed Thread must return to top of Inbox".to_string());
+    }
+
+    // Verify Escape saved the undone draft, Command Palette reopens it, attachments via picker +
+    // drag-and-drop + removal work, debounced autosave persists edits, and Discard removes draft.
+    let saved_drafts = rt
+        .state
+        .store
+        .list_drafts()
+        .map_err(|e| format!("list drafts in smoke: {e}"))?;
+    if saved_drafts.len() != 1 || saved_drafts[0].subject != "Smoke Subject" {
+        return Err(format!(
+            "expected 1 saved draft ('Smoke Subject') after Escape, got {saved_drafts:?}"
+        ));
+    }
+    let smoke_draft_id = saved_drafts[0].id;
+    send_cmd(&mut rt, 'p');
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click(&format!("palette-item-draft:{smoke_draft_id}"))
+        .map_err(|e| format!("click draft item in palette: {e}"))?;
+    if rt.state.composer.as_ref().and_then(|c| c.draft_id) != Some(smoke_draft_id) {
+        return Err("reopening draft from palette did not set composer.draft_id".to_string());
+    }
+
+    // Attach via picker button, then attach via Rune drag-and-drop, then remove first attachment.
+    rt.try_click("composer-attach-btn")
+        .map_err(|e| format!("click composer-attach-btn: {e}"))?;
+    let drop_pt = rt
+        .find("composer-modal")
+        .ok_or_else(|| "missing composer-modal for drop".to_string())?;
+    rt.drop_files(vec![smoke_drop_path.clone()], Some(drop_pt));
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.as_ref().map(|c| c.attachments.len()) != Some(2) {
+        return Err("expected 2 attachments after picker + drag-and-drop in smoke".to_string());
+    }
+    rt.try_click("composer-attachment-remove-0")
+        .map_err(|e| format!("remove first attachment: {e}"))?;
+
+    // Advance past 800ms debounce so attachment change autosaves to SQLite.
+    rt.frame(0.9);
+    let updated_draft = rt
+        .state
+        .store
+        .get_draft(smoke_draft_id)
+        .map_err(|e| format!("get autosaved draft: {e}"))?
+        .ok_or_else(|| "missing autosaved draft".to_string())?;
+    if updated_draft.attachments.len() != 1
+        || updated_draft.attachments[0].filename != "smoke-dropped.png"
+    {
+        return Err("debounced draft autosave did not persist remaining attachment".to_string());
+    }
+
+    // Send with attachment -> Outbox carries the attachment and draft is cleaned up.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let outbox_att = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox with attachment: {e}"))?;
+    if outbox_att.len() != 1 || outbox_att[0].message.attachments.len() != 1 {
+        return Err("Outbox item missing attachment after Composer send".to_string());
+    }
+    if !rt
+        .state
+        .store
+        .list_drafts()
+        .map_err(|e| format!("list drafts after send: {e}"))?
+        .is_empty()
+    {
+        return Err("sending draft must remove it from local drafts".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("undo outbox send in smoke: {e}"))?;
+    rt.try_click("composer-discard-btn")
+        .map_err(|e| format!("discard composer draft in smoke: {e}"))?;
+    if rt.state.composer.is_some()
+        || !rt
+            .state
+            .store
+            .list_drafts()
+            .map_err(|e| format!("list drafts after discard: {e}"))?
+            .is_empty()
+    {
+        return Err("Discard button must close Composer and delete local draft".to_string());
+    }
+
+    // Contacts autocomplete on To chips: "gra" -> Tab inserts Grace Hopper chip; Backspace removes it.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to for autocomplete: {e}"))?;
+    for ch in "gra".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("composer-suggestions").is_none() || rt.find("composer-suggestion-0").is_none() {
+        return Err("typing 'gra' in To must show SQLite contact suggestions".to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .and_then(|c| c.to.chips.first())
+        .map(|a| a.address.as_str())
+        != Some("grace@example.com")
+        || rt.find("composer-to-chip-0").is_none()
+    {
+        return Err("Tab on contact suggestion must insert Grace Hopper address chip".to_string());
+    }
+    send_key(&mut rt, Key::Backspace);
+    if !rt
+        .state
+        .composer
+        .as_ref()
+        .is_some_and(|c| c.to.chips.is_empty())
+    {
+        return Err("Backspace on empty address input must remove the last chip".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Snippets live-reload from snippets.json via ConfigWatcher + Settings Mail tab + Composer expansion.
+    let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let watch_cb = Arc::clone(&watch_events);
+    let _smoke_watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+        if let Ok(mut g) = watch_cb.lock() {
+            g.extend(batch);
+        }
+    })
+    .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
+    std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+        .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+    let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < watch_deadline {
+        let batch: Vec<WatchEvent> = watch_events
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            rt.state.apply_watch_events(&batch, None);
+            rt.frame(1.0 / 60.0);
+        }
+        if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+        return Err("ConfigWatcher did not live-reload snippets.json into NormieApp".to_string());
+    }
+
+    // Create a second snippet in Settings -> Mail -> Snippets.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Snippets: {e}"))?;
+    rt.try_click("settings-tab-mail")
+        .map_err(|e| format!("open Mail settings tab: {e}"))?;
+    if rt.find("snippet-row-thanks").is_none() {
+        return Err("live-reloaded snippet missing from Settings Mail tab".to_string());
+    }
+    rt.try_click("snippet-form-trigger")
+        .map_err(|e| format!("focus snippet-form-trigger: {e}"))?;
+    for ch in "sig".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-name")
+        .map_err(|e| format!("focus snippet-form-name: {e}"))?;
+    for ch in "Signature".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-text")
+        .map_err(|e| format!("focus snippet-form-text: {e}"))?;
+    for ch in " — Normie".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-save")
+        .map_err(|e| format!("save snippet in Settings: {e}"))?;
+    if rt.find("snippet-row-sig").is_none() {
+        return Err("created 'sig' snippet missing from Settings list".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Expand ';thanks' via Tab and insert 'sig' via Composer Snippet picker.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body for snippets: {e}"))?;
+    for ch in "Great work. ;thanks".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much!")
+    {
+        return Err("';thanks' + Tab did not expand snippet in Composer body".to_string());
+    }
+    rt.try_click("composer-snippets-btn")
+        .map_err(|e| format!("open composer snippet picker: {e}"))?;
+    rt.try_click("composer-snippet-item-sig")
+        .map_err(|e| format!("pick 'sig' snippet in Composer: {e}"))?;
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much! — Normie")
+    {
+        return Err("Composer snippet picker did not insert snippet at cursor".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Exercise Settings -> Accounts multi-Identity management and Reply (r), Reply All (a), Forward (f)
+    // with automatic secondary Identity selection and Composer Identity switcher.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Identities: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts settings tab: {e}"))?;
+    rt.try_click("account-identities-btn-fake:work@acme.com")
+        .map_err(|e| format!("open Identities editor for work account: {e}"))?;
+    rt.try_click("identity-add-btn")
+        .map_err(|e| format!("add second identity row: {e}"))?;
+    if let Some(ed) = rt.state.identity_editor.as_mut() {
+        ed.rows[1].name = rune::TextEdit::new("Work Alias");
+        ed.rows[1].address = rune::TextEdit::new("alias@acme.com");
+    }
+    rt.frame(1.0 / 60.0);
+    rt.try_click("identity-save-btn")
+        .map_err(|e| format!("save Identities: {e}"))?;
+    if rt.find("identity-editor").is_some() {
+        return Err("saving valid Identities must close identity-editor".to_string());
+    }
+    let saved_accounts =
+        read_accounts_file(&accounts_path).map_err(|e| format!("read accounts.json: {e}"))?;
+    if saved_accounts.len() != 1
+        || saved_accounts[0]
+            .identities
+            .as_ref()
+            .is_none_or(|ids| ids.len() != 2 || ids[1].address != "alias@acme.com")
+    {
+        return Err("accounts.json did not persist secondary Identity".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Filter to Account 2 (work@acme.com), where row 0 is 'w-1' addressed To: alias@acme.com.
+    send_text(&mut rt, "2");
+    if rt.state.rows.first().map(|r| r.thread_key.as_str()) != Some("w-1") {
+        return Err("expected w-1 as first row for Account 2 in smoke".to_string());
+    }
+    // Reply ('r') -> auto-selects secondary Identity alias@acme.com, populates Reply-To & threading headers.
+    send_text(&mut rt, "r");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'r' must open Reply Composer".to_string())?;
+        if c.title != "Reply"
+            || c.from.address != "alias@acme.com"
+            || c.to.formatted() != "CEO Office <ceo-replies@acme.com>"
+            || c.subject.text != "Re: Board update"
+            || c.in_reply_to.as_deref() != Some("<board-1@acme.com>")
+            || c.references.as_deref()
+                != Some(
+                    [
+                        "<board-0@acme.com>".to_string(),
+                        "<board-1@acme.com>".to_string(),
+                    ]
+                    .as_slice(),
+                )
+        {
+            return Err(format!("Reply context mismatch in smoke: {c:?}"));
+        }
+    }
+    // Composer Identity switcher switches From manually.
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Composer Identity switcher: {e}"))?;
+    rt.try_click("composer-identity-option-1")
+        .map_err(|e| format!("pick primary work Identity: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "work@acme.com")
+    {
+        return Err("Composer Identity switcher did not switch From address".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Reply All ('a') -> includes Partner and Legal while excluding both owned Identities (work@ & alias@).
+    send_text(&mut rt, "a");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'a' must open Reply All Composer".to_string())?;
+        if c.title != "Reply All"
+            || c.from.address != "alias@acme.com"
+            || c.to.formatted() != "CEO Office <ceo-replies@acme.com>, Partner <partner@acme.com>"
+            || c.cc.formatted() != "Legal <legal@acme.com>"
+        {
+            return Err(format!("Reply All context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Forward ('f') from Reader -> blank recipients, Fwd: subject, forwarded block, no threading headers.
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("Enter must open w-1 in Reader".to_string());
+    }
+    send_text(&mut rt, "f");
+    {
+        let c =
+            rt.state.composer.as_ref().ok_or_else(|| {
+                "pressing 'f' inside Reader must open Forward Composer".to_string()
+            })?;
+        if c.title != "Forward"
+            || !c.to.formatted().is_empty()
+            || !c.cc.formatted().is_empty()
+            || c.subject.text != "Fwd: Board update"
+            || c.in_reply_to.is_some()
+            || c.references.is_some()
+            || !c
+                .body
+                .text
+                .contains("---------- Forwarded message ---------")
+            || !c.body.text.contains("Please review the Q4 board deck.")
+        {
+            return Err(format!("Forward context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    send_key(&mut rt, Key::Escape); // close Reader
+    send_text(&mut rt, "0"); // restore All Accounts filter
+    let persisted_split_accounts = rt.state.split_accounts();
+
+    // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
+    drop(_smoke_watcher);
+    drop(rt);
+
+    let persisted_snippets = load_snippets_file(&snippets_path);
+    if persisted_snippets.snippets.len() != 2 {
+        return Err(
+            "snippets.json did not persist both live-reloaded and UI-created snippets".to_string(),
+        );
+    }
+
+    let persisted_splits = load_splits_file(&splits_path, &persisted_split_accounts);
+    if !persisted_splits.splits.iter().any(|s| s.id == "receipts") {
+        return Err("splits.json did not persist newly created 'receipts' Split".to_string());
+    }
+
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {
+        return Err(format!(
+            "settings.json did not persist theme/color_mode across restart: {persisted_settings:?}"
+        ));
+    }
+
+    let reopened = Store::open(&tmp.db).map_err(|e| format!("reopen smoke store: {e}"))?;
+    let persisted = reopened
+        .unified_inbox(100)
+        .map_err(|e| format!("query reopened store: {e}"))?;
+    if persisted
+        .iter()
+        .any(|r| r.account_id == second_account_id && r.thread_key == second_thread_key)
+    {
+        return Err("Done thread was not persisted as archived in SQLite".to_string());
+    }
+
+    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus)
+    // in debug/tooling builds; release binaries intentionally omit Rune agent tooling (`--script`/`--tree`),
+    // so verify reopened UI + native menus directly via `headless_runtime`.
+    #[cfg(any(debug_assertions, feature = "tooling"))]
+    {
+        let tree_path = tmp.dir.join("tree.json");
+        let tree_arg = tree_path
+            .to_str()
+            .ok_or_else(|| "non-utf8 temp path".to_string())?
+            .to_string();
+        let script_path = tmp.dir.join("script.json");
+        std::fs::write(
+            &script_path,
+            serde_json::to_string(&json!([
+                {"t": 0.02, "menu": "palette.open"}
+            ]))
+            .map_err(|e| format!("serialize smoke script: {e}"))?,
+        )
+        .map_err(|e| format!("write smoke script: {e}"))?;
+        let script_arg = script_path
+            .to_str()
+            .ok_or_else(|| "non-utf8 script path".to_string())?
+            .to_string();
+
+        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+        let app = App::new(app_spec(placeholder_init));
+        let handle = app.handle();
+        configure_app_menus(app, &actions)
+            .init(move || {
+                NormieApp::with_config(
+                    reopened,
+                    Vec::new(),
+                    persisted_settings.appearance,
+                    persisted_settings.color_mode,
+                    persisted_settings.theme,
+                    Some(settings_path),
+                    themes_dir,
+                )
+                .expect("load NormieApp for --tree")
+                .with_app_handle(handle)
+            })
+            .args([
+                "--script".to_string(),
+                script_arg,
+                "--tree".to_string(),
+                tree_arg,
+                "--scale".to_string(),
+                "1".to_string(),
+            ])
+            .try_run()?;
+
+        let tree_json =
+            std::fs::read_to_string(&tree_path).map_err(|e| format!("read tree.json: {e}"))?;
+        if !tree_json.contains("top-bar")
+            || !tree_json.contains("inbox-scroll")
+            || !tree_json.contains("palette-modal")
+        {
+            return Err(
+                "tree.json missing expected Unified Inbox or Command Palette nodes".to_string(),
+            );
+        }
+    }
+
+    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    {
+        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+        let app = App::new(app_spec(placeholder_init));
+        let handle = app.handle();
+        let mut reopened_rt = configure_app_menus(app, &actions)
+            .init(move || {
+                NormieApp::with_config(
+                    reopened,
+                    Vec::new(),
+                    persisted_settings.appearance,
+                    persisted_settings.color_mode,
+                    persisted_settings.theme,
+                    Some(settings_path),
+                    themes_dir,
+                )
+                .expect("load NormieApp for release smoke")
+                .with_app_handle(handle)
+            })
+            .headless_runtime((1280.0, 820.0), Env::new(false, 1.0));
+
+        reopened_rt.frame(1.0 / 60.0);
+        if reopened_rt.find("top-bar").is_none() || reopened_rt.find("inbox-scroll").is_none() {
+            return Err(
+                "reopened release smoke runtime missing expected top-bar or inbox-scroll nodes"
+                    .to_string(),
+            );
+        }
+        send_cmd(&mut reopened_rt, 'k');
+        if !reopened_rt.state.palette.open || reopened_rt.find("palette-modal").is_none() {
+            return Err("reopened release smoke runtime failed to open Command Palette".to_string());
+        }
+    }
+
+    verify_account_onboarding_and_removal_smoke()?;
+    verify_desktop_shell_smoke()?;
+
+    Ok(())
+}
+
+fn verify_desktop_shell_smoke() -> Result<(), String> {
+    build_tray_icon().map_err(|e| format!("decode bundled trayTemplate PNGs: {e}"))?;
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open shell smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed shell smoke store: {e}"))?;
+    store
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO vip(address)
+                 SELECT sender FROM threads WHERE sender IS NOT NULL LIMIT 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed vip sender in shell smoke: {e}"))?;
+
+    let tray_sink = Arc::new(RecordingTraySink::default());
+    let tray_sink_check = Arc::clone(&tray_sink);
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+    let notify_sink_check = Arc::clone(&notify_sink);
+    let login_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let login_backend_check = Arc::clone(&login_backend);
+
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create shell smoke themes: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init shell smoke NormieApp")
+            .with_tray_sink(tray_sink)
+            .with_notification_sink(notify_sink)
+            .with_login_item_backend(login_backend)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    // 1. Live tray unread badge matches initial unread Inbox rows and updates on triage.
+    let initial_unread = rt.state.tray_unread_count();
+    if initial_unread == 0 {
+        return Err("expected non-zero unread count in shell smoke".to_string());
+    }
+    if tray_sink_check.latest_title() != initial_unread.to_string() {
+        return Err(format!(
+            "tray badge mismatch: expected {}, got {:?}",
+            initial_unread,
+            tray_sink_check.latest_title()
+        ));
+    }
+    let first_unread_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.unread)
+        .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
+    rt.state.select_index(first_unread_idx, None);
+    rt.state.mark_selected_done(None);
+    rt.frame(1.0 / 60.0);
+    if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
+        return Err(format!(
+            "tray badge did not decrement after marking unread thread Done: got {:?}",
+            tray_sink_check.latest_title()
+        ));
+    }
+
+    // 2. Notification routing for notifying Split + click opening the target Thread.
+    let important_row = rt
+        .state
+        .all_rows
+        .iter()
+        .find(|r| rt.state.splits.iter().any(|s| s.notify && s.matches(r)))
+        .cloned()
+        .ok_or_else(|| "expected a row matching a notifying Split in shell smoke".to_string())?;
+    let emitted = rt
+        .state
+        .on_arrived_threads(std::slice::from_ref(&important_row.key));
+    if emitted != 1 || notify_sink_check.posted().len() != 1 {
+        return Err(format!(
+            "expected 1 notification for notifying Split row, got emitted={emitted}, posted={}",
+            notify_sink_check.posted().len()
+        ));
+    }
+    rt.state.on_window_closed();
+    if !rt.state.window_hidden {
+        return Err("on_window_closed must mark window_hidden".to_string());
+    }
+    if !rt.state.on_notification_clicked(&important_row.key, None) {
+        return Err("on_notification_clicked failed to open target Thread".to_string());
+    }
+    if rt.state.window_hidden {
+        return Err("on_notification_clicked must restore window_hidden = false".to_string());
+    }
+    if rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(important_row.key.as_str()) {
+        return Err("on_notification_clicked did not open target Thread in Reader".to_string());
+    }
+    rt.state.close_reader(None);
+    rt.frame(1.0 / 60.0);
+
+    // 3. Settings General Launch at Login toggle.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings in shell smoke: {e}"))?;
+    rt.try_click("settings-tab-general")
+        .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
+    rt.try_click("settings-launch-at-login")
+        .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
+    if rt.state.login_item_status != LoginItemStatus::Enabled
+        || login_backend_check.current_status() != LoginItemStatus::Enabled
+    {
+        return Err("Launch at login toggle did not enable SMAppService backend".to_string());
+    }
+    rt.try_click("settings-launch-at-login")
+        .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
+    if rt.state.login_item_status != LoginItemStatus::Disabled
+        || login_backend_check.current_status() != LoginItemStatus::Disabled
+    {
+        return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+    }
+
+    Ok(())
+}
+
+fn start_smoke_mock_smtp(
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(u16, Arc<AtomicBool>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("smoke smtp addr: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking smoke smtp: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let user = expected_user.to_string();
+    let pass = expected_pass.to_string();
+
+    thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let u = user.clone();
+                    let p = pass.clone();
+                    thread::spawn(move || {
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        let _ = writer.write_all(b"220 smoke.smtp.local ESMTP\r\n");
+                        let _ = writer.flush();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            let upper = trimmed.to_ascii_uppercase();
+                            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                                let _ =
+                                    writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
+                            } else if upper.starts_with("AUTH PLAIN ") {
+                                let b64 = trimmed["AUTH PLAIN ".len()..].trim();
+                                let decoded = base64_decode_plain(b64);
+                                let parts: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
+                                let ok = parts.len() >= 3
+                                    && parts[1] == u.as_bytes()
+                                    && parts[2] == p.as_bytes();
+                                if ok {
+                                    let _ = writer.write_all(b"235 2.7.0 OK\r\n");
+                                } else {
+                                    let _ = writer.write_all(b"535 5.7.8 Invalid credentials\r\n");
+                                }
+                            } else if upper == "QUIT" {
+                                let _ = writer.write_all(b"221 Bye\r\n");
+                                let _ = writer.flush();
+                                break;
+                            } else {
+                                let _ = writer.write_all(b"250 OK\r\n");
+                            }
+                            let _ = writer.flush();
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok((port, stop))
+}
+
+fn base64_decode_plain(input: &str) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut val = 0u32;
+    let mut valb = -8i32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let Some(pos) = TABLE.iter().position(|&c| c == b) else {
+            continue;
+        };
+        val = (val << 6) + (pos as u32);
+        valb += 6;
+        if valb >= 0 {
+            out.push(((val >> valb) & 0xFF) as u8);
+            valb -= 8;
+        }
+    }
+    out
+}
+
+fn verify_account_onboarding_and_removal_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .map_err(|e| format!("smoke account tokio rt: {e}"))?,
+    );
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("smoke@example.com".to_string());
+    imap_state.expected_password = Some("smoke-pass".to_string());
+    let imap = rt_tokio
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .map_err(|e| format!("start smoke mock imap: {e}"))?;
+    let (smtp_port, smtp_stop) = start_smoke_mock_smtp("smoke@example.com", "smoke-pass")?;
+
+    let store = Store::open(&tmp.db).map_err(|e| format!("open smoke account store: {e}"))?;
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(RuneCredentialStore::memory());
+    let mgr = AccountManager::new(&tmp.dir, Arc::clone(&cred_store), store.clone())
+        .map_err(|e| format!("init AccountManager: {e}"))?;
+
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create themes dir: {e}"))?;
+    let settings_path = tmp.dir.join("settings.json");
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init smoke NormieApp for accounts")
+            .with_credential_store(cred_store.clone())
+            .with_account_manager(mgr)
+            .with_sync_runtime(Arc::clone(&rt_tokio))
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for accounts smoke: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open accounts tab: {e}"))?;
+    if rt.find("settings-accounts-empty").is_none() {
+        return Err("expected empty Accounts note before onboarding".to_string());
+    }
+
+    rt.try_click("settings-add-imap")
+        .map_err(|e| format!("open Add IMAP Account modal: {e}"))?;
+    if rt.find("add-account-modal").is_none() {
+        return Err("add-account-modal did not open".to_string());
+    }
+    rt.try_click("add-account-mode-gmail")
+        .map_err(|e| format!("switch Add Account modal to Gmail tab: {e}"))?;
+    rt.try_click("add-account-mode-icloud")
+        .map_err(|e| format!("switch Add Account modal to iCloud tab: {e}"))?;
+    rt.try_click("add-account-mode-imap")
+        .map_err(|e| format!("switch Add Account modal back to IMAP tab: {e}"))?;
+
+    rt.try_click("add-account-email")
+        .map_err(|e| format!("focus add-account-email: {e}"))?;
+    for ch in "smoke@example.com".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-password")
+        .map_err(|e| format!("focus add-account-password: {e}"))?;
+    for ch in "smoke-pass".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-host")
+        .map_err(|e| format!("focus add-account-imap-host: {e}"))?;
+    for ch in "127.0.0.1".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-port")
+        .map_err(|e| format!("focus add-account-imap-port: {e}"))?;
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Backspace);
+    }
+    for ch in imap.port().to_string().chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-sec-none")
+        .map_err(|e| format!("select IMAP None security: {e}"))?;
+
+    rt.try_click("add-account-smtp-host")
+        .map_err(|e| format!("focus add-account-smtp-host: {e}"))?;
+    for ch in "127.0.0.1".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-smtp-port")
+        .map_err(|e| format!("focus add-account-smtp-port: {e}"))?;
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Backspace);
+    }
+    for ch in smtp_port.to_string().chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-smtp-sec-none")
+        .map_err(|e| format!("select SMTP None security: {e}"))?;
+
+    rt.try_click("add-account-submit")
+        .map_err(|e| format!("submit Add Account form: {e}"))?;
+
+    let acct_id = "imap:smoke@example.com@127.0.0.1";
+    if rt.state.add_account.open {
+        return Err(format!(
+            "Add Account modal stayed open after valid submit: {:?}",
+            rt.state.add_account.error
+        ));
+    }
+    if !rt
+        .state
+        .accounts
+        .iter()
+        .any(|a| a.id == acct_id && a.status == AccountStatus::Connected)
+    {
+        return Err("onboarded Account missing from NormieApp state".to_string());
+    }
+    if rt.find(&format!("settings-account-{acct_id}")).is_none() {
+        return Err("onboarded Account row missing in Settings -> Accounts".to_string());
+    }
+
+    rt.try_click(&format!("settings-account-remove-{acct_id}"))
+        .map_err(|e| format!("click Remove on Account row: {e}"))?;
+    rt.try_click(&format!("settings-account-remove-confirm-{acct_id}"))
+        .map_err(|e| format!("confirm Remove forever on Account row: {e}"))?;
+
+    if !rt.state.accounts.is_empty() || rt.find("settings-accounts-empty").is_none() {
+        return Err("removed Account still present in Settings -> Accounts".to_string());
+    }
+    let persisted = read_accounts_file(&accounts_file_path(&tmp.dir))
+        .map_err(|e| format!("read accounts.json after removal: {e}"))?;
+    if !persisted.is_empty() {
+        return Err("accounts.json still contains removed Account".to_string());
+    }
+
+    smtp_stop.store(true, Ordering::Relaxed);
+    Ok(())
+}

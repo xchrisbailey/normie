@@ -1,0 +1,30 @@
+[package]
+name = "normie-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-imap.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+imap-proto.workspace = true
+mail-builder.workspace = true
+mail-parser.workspace = true
+mail-send.workspace = true
+normie-core.workspace = true
+pulldown-cmark.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+utf7-imap.workspace = true
+zeroize.workspace = true

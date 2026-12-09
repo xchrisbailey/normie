@@ -106,7 +106,7 @@ Architecture validated in the [WKWebView Reader prototype](https://github.com/xc
 
 - **Repo-owned `.app` bundler (replacing `electron-builder`):**
   - Assembles `Normie.app` (`CFBundleIdentifier = dev.normie.app`, `CFBundleExecutable = Normie`, `LSMinimumSystemVersion = 13.0`).
-  - Renders `AppIcon.icns` from `build/icon.svg` without launching Electron.
+  - Renders `AppIcon.icns` from `build/icon.png` without launching Electron.
   - Uses empty entitlements (`<dict/>` in `build/entitlements.mac.plist`), dropping V8's `com.apple.security.cs.allow-jit`.
   - Inside-out Developer ID Application signing (`--options runtime --timestamp`, Team `5U2B7W5F39`), with `Normie Local Signing` / ad-hoc fallback for local dev builds.
   - Notarizes & staples `Normie.app` before creating `Normie-<version>-arm64-mac.zip` (`ditto -ck --keepParent`) and creating/signing/notarizing/stapling `Normie-<version>-arm64.dmg`.
