@@ -7,7 +7,16 @@ edition.workspace = true
 tooling = ["rune/tooling"]
 
 [dependencies]
+core-foundation.workspace = true
+hex.workspace = true
+libc.workspace = true
 normie-core.workspace = true
 normie-sync.workspace = true
 rune.workspace = true
+semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

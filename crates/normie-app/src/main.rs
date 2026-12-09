@@ -4,6 +4,7 @@ use normie_app::app::{NormieApp, app_spec};
 use normie_app::commands::{color_scheme_of, configure_app_menus};
 use normie_app::credentials::{RuneCredentialStore, StartupAccounts, load_startup_accounts};
 use normie_app::smoke;
+use normie_app::updater::{Updater, UpdaterConfig, infer_current_app_bundle};
 use normie_core::config::load_settings_or_default;
 use normie_core::credentials::CredentialStore;
 use normie_core::domain::{Account, AccountKind, AccountStatus};
@@ -96,17 +97,29 @@ fn main() -> ExitCode {
     let app = configure_app_menus(app, &keymap.actions);
     let init_handle = handle.clone();
     let font_handle = handle.clone();
+    let watch_handle = handle.clone();
+    let update_handle = handle.clone();
     let initial_families = settings.appearance.font_families();
 
     let _watcher = ConfigWatcher::start_default(&user_data_dir, move |events| {
         let batch = events;
-        handle.update_if(move |state, tx| state.apply_watch_events(&batch, Some(tx)));
+        watch_handle.update_if(move |state, tx| state.apply_watch_events(&batch, Some(tx)));
     })
     .ok();
 
     font_handle.update(move |_state, tx| {
         tx.set_font_families(initial_families.0, initial_families.1);
     });
+
+    let updater_config = UpdaterConfig::from_env();
+    let updater = Updater::new(updater_config);
+    if !inputs.use_fake && infer_current_app_bundle().is_some() {
+        updater.start_background_loop(move |state| {
+            update_handle.update(move |app, _tx| {
+                app.apply_update_state(state, false);
+            });
+        });
+    }
 
     app.init(move || {
         let mut normie = NormieApp::with_config(
@@ -123,7 +136,8 @@ fn main() -> ExitCode {
         .with_sign_in_errors(startup_accounts.sign_in_errors)
         .with_credential_store(cred_store)
         .with_app_handle(init_handle)
-        .with_keymap_path(keymap_path.clone());
+        .with_keymap_path(keymap_path.clone())
+        .with_updater(updater);
         normie.reload_keymap_from_path(&keymap_path);
         normie
     })

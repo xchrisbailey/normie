@@ -3,6 +3,7 @@
 use crate::app::NormieApp;
 use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
+use crate::ui::update_badge;
 use rune::{Color, Cursor, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
 /// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
@@ -15,6 +16,34 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
     let row_height = state.appearance.row_height_px();
 
     let count = state.rows.len();
+    let mut header_right = row().gap(12.0).center_y();
+    if let Some(badge) = update_badge::view(state, palette) {
+        header_right = header_right.child(badge);
+    }
+    header_right = header_right
+        .child(
+            text("j/k move · e done · ⌘K commands · ? keys")
+                .key("key-hints")
+                .font(mono_style)
+                .color(palette.fg3),
+        )
+        .child(
+            el().key("settings-open-btn")
+                .role("button")
+                .label("Settings")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(palette.well)
+                .border(1.0, palette.line)
+                .on_press(|app: &mut NormieApp| {
+                    app.open_settings(SettingsTab::Appearance);
+                })
+                .child(text("Settings").font(label_style).color(palette.fg)),
+        );
+
     let header = row()
         .key("top-bar")
         .w_full()
@@ -38,33 +67,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     ),
             ),
         )
-        .child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text("j/k move · e done · ⌘K commands · ? keys")
-                        .key("key-hints")
-                        .font(mono_style)
-                        .color(palette.fg3),
-                )
-                .child(
-                    el().key("settings-open-btn")
-                        .role("button")
-                        .label("Settings")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
-                        .on_press(|app: &mut NormieApp| {
-                            app.open_settings(SettingsTab::Appearance);
-                        })
-                        .child(text("Settings").font(label_style).color(palette.fg)),
-                ),
-        );
+        .child(header_right);
 
     let content = if count == 0 {
         el().key("inbox-empty").w_full().grow(1.0).center().child(
