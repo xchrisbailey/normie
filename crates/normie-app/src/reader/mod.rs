@@ -68,7 +68,7 @@ pub fn classify_navigation_url(url: &str, is_initial_about_blank: bool) -> LinkD
 /// Whether a `keydown` inside `WKWebView` should be forwarded back to Rune instead of staying native.
 ///
 /// Leaves text selection, `Cmd+C`, and `Cmd+A` native in WebKit while forwarding Reader/app
-/// shortcuts (`j`, `k`, `i`, `I`, `e`, `s`, `#`, `u`, `m`, `z`, `r`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
+/// shortcuts (`j`, `k`, `i`, `I`, `e`, `s`, `#`, `u`, `U`, `m`, `h`, `z`, `r`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
 pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, alt: bool) -> bool {
     if ctrl || alt {
         return false;
@@ -79,10 +79,18 @@ pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, a
     if key == "Escape" || key == " " || key == "Space" || key == "#" {
         return true;
     }
-    if !shift && matches!(key, "j" | "k" | "i" | "e" | "s" | "u" | "m" | "z" | "r") {
+    if !shift
+        && matches!(
+            key,
+            "j" | "k" | "i" | "e" | "s" | "u" | "m" | "h" | "z" | "r"
+        )
+    {
         return true;
     }
-    if key == "I" || (shift && key.eq_ignore_ascii_case("i")) {
+    if key == "I"
+        || key == "U"
+        || (shift && (key.eq_ignore_ascii_case("i") || key.eq_ignore_ascii_case("u")))
+    {
         return true;
     }
     false
@@ -111,6 +119,8 @@ pub fn key_event_from_bridge(
         other if other.chars().count() == 1 => {
             if shift && other.eq_ignore_ascii_case("i") {
                 Key::Text("I".to_string())
+            } else if shift && other.eq_ignore_ascii_case("u") {
+                Key::Text("U".to_string())
             } else if meta && other.eq_ignore_ascii_case("k") {
                 Key::Text("k".to_string())
             } else {
@@ -225,8 +235,9 @@ pub const USER_BRIDGE_JS: &str = r#"(() => {
       k === ' ' ||
       k === '#' ||
       k === 'I' ||
-      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 's' || k === 'u' || k === 'm' || k === 'z' || k === 'r')) ||
-      (e.shiftKey && k.toLowerCase() === 'i');
+      k === 'U' ||
+      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 's' || k === 'u' || k === 'm' || k === 'h' || k === 'z' || k === 'r')) ||
+      (e.shiftKey && (k.toLowerCase() === 'i' || k.toLowerCase() === 'u'));
     if (isReaderKey) {
       e.preventDefault();
       post({

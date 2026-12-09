@@ -4,8 +4,8 @@ pub mod actor;
 pub mod migrations;
 
 pub use actor::{
-    ApplyChangesBatch, ApplyChangesResult, BodyInput, DELETE_HOLD_MS, MAX_REJECTIONS,
-    MessageLocator, PutBodiesResult, RecordActionResult, RollbackResult, Store, StoreConfig,
-    StoreError, StoreStats, UndoResult,
+    ApplyChangesBatch, ApplyChangesResult, BodyInput, DELETE_HOLD_MS, DueSnooze, FiredReminder,
+    MAX_REJECTIONS, MessageLocator, PutBodiesResult, RecordActionResult, ReminderItem,
+    RollbackResult, Store, StoreConfig, StoreError, StoreStats, UndoResult,
 };
 pub use migrations::{MIGRATIONS, SchemaError, apply_migrations};

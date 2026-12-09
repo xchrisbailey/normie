@@ -1,5 +1,5 @@
-//! Unified Tokio background scheduler (`sleep_until` + `Notify`) for `Outbox` delivery,
-//! cleanly extensible for `Snooze` and `Reminder` jobs in `#171`.
+//! Unified Tokio background scheduler (`sleep_until` + `Notify`) for `Outbox`, `Snooze`,
+//! and `Reminder` jobs.
 
 use crate::smtp::{SmtpSender, build_mime};
 use async_trait::async_trait;
@@ -43,6 +43,14 @@ pub enum SchedulerEvent {
         account_id: String,
         error: String,
         permanent: bool,
+    },
+    SnoozeWoke {
+        account_id: String,
+        thread_key: String,
+    },
+    ReminderFired {
+        account_id: String,
+        thread_key: String,
     },
 }
 
@@ -144,6 +152,7 @@ pub struct Scheduler {
     router: Arc<dyn AccountSmtpRouter>,
     config: SchedulerConfig,
     on_event: Arc<dyn Fn(SchedulerEvent) + Send + Sync>,
+    on_replay: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Scheduler {
@@ -153,23 +162,71 @@ impl Scheduler {
             router,
             config,
             on_event: Arc::new(|_| {}),
+            on_replay: Arc::new(|_| {}),
         }
     }
 
-    /// Installs an observer callback invoked whenever an `Outbox` item sends, retries, or fails.
+    /// Installs an observer callback invoked whenever a scheduled job fires, retries, or fails.
     pub fn with_event_callback(mut self, cb: Arc<dyn Fn(SchedulerEvent) + Send + Sync>) -> Self {
         self.on_event = cb;
         self
     }
 
-    /// Returns the earliest due job across all scheduled job kinds (`Outbox`; extensible for
-    /// `Snooze` and `Reminder`).
+    /// Installs a replay callback invoked when waking a `Snooze` queues server-side changes.
+    pub fn with_replay_callback(mut self, cb: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.on_replay = cb;
+        self
+    }
+
+    /// Returns the earliest due job across `Outbox`, `Snooze`, and `Reminder`.
     pub fn next_due_at_ms(&self) -> Result<Option<(ScheduledJobKind, i64)>, StoreError> {
-        let outbox_due = self
-            .store
-            .next_outbox_send_at()?
-            .map(|at| (ScheduledJobKind::Outbox, at));
-        Ok(outbox_due)
+        let candidates = [
+            self.store
+                .next_outbox_send_at()?
+                .map(|at| (ScheduledJobKind::Outbox, at)),
+            self.store
+                .next_snooze_wake_at()?
+                .map(|at| (ScheduledJobKind::Snooze, at)),
+            self.store
+                .next_reminder_due_at()?
+                .map(|at| (ScheduledJobKind::Reminder, at)),
+        ];
+        Ok(candidates.into_iter().flatten().min_by_key(|(_, at)| *at))
+    }
+
+    /// Wakes all `Snooze`d `Thread`s due at `now_ms`, returning how many woke.
+    pub fn run_due_snoozes(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let due = self.store.due_snoozes(now_ms)?;
+        let mut woke = 0usize;
+        for d in due {
+            if let Some(accounts) = self
+                .store
+                .wake_snooze(&d.account_id, &d.thread_key, now_ms)?
+            {
+                for acct in accounts {
+                    (self.on_replay)(&acct);
+                }
+                (self.on_event)(SchedulerEvent::SnoozeWoke {
+                    account_id: d.account_id,
+                    thread_key: d.thread_key,
+                });
+                woke += 1;
+            }
+        }
+        Ok(woke)
+    }
+
+    /// Fires all `Reminder`s due at `now_ms`, returning how many `Thread`s resurfaced.
+    pub fn run_due_reminders(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let fired = self.store.fire_reminders(now_ms)?;
+        let count = fired.len();
+        for f in fired {
+            (self.on_event)(SchedulerEvent::ReminderFired {
+                account_id: f.account_id,
+                thread_key: f.thread_key,
+            });
+        }
+        Ok(count)
     }
 
     /// Processes all due `Outbox` items at `now_ms`.
@@ -275,42 +332,55 @@ impl Scheduler {
                 }
 
                 let now_ms = current_epoch_ms();
-                let next_due = sched.next_due_at_ms().ok().flatten();
+                if let Err(err) = sched.run_due_snoozes(now_ms) {
+                    eprintln!("[normie-scheduler] snooze error: {err}");
+                }
+                if let Err(err) = sched.run_due_reminders(now_ms) {
+                    eprintln!("[normie-scheduler] reminder error: {err}");
+                }
 
-                let deadline: Option<Instant> = match next_due {
-                    Some((ScheduledJobKind::Outbox, due_ms)) => {
-                        if due_ms <= now_ms {
-                            if let Some(until) = retry_until
-                                && Instant::now() < until
-                            {
-                                Some(until)
-                            } else {
-                                retry_until = None;
-                                match sched.run_due_outbox(now_ms).await {
-                                    Ok((_, true)) => {
-                                        retry_until =
-                                            Some(Instant::now() + sched.config.retry_backoff);
-                                    }
-                                    Ok((_, false)) => {}
-                                    Err(err) => {
-                                        eprintln!("[normie-scheduler] outbox error: {err}");
-                                        retry_until =
-                                            Some(Instant::now() + sched.config.retry_backoff);
-                                    }
-                                }
-                                continue;
-                            }
-                        } else {
-                            let delta_ms = (due_ms - now_ms).max(0) as u64;
-                            Some(Instant::now() + Duration::from_millis(delta_ms))
+                let outbox_due = sched.store.next_outbox_send_at().ok().flatten();
+                if outbox_due.is_some_and(|due_ms| due_ms <= now_ms)
+                    && retry_until.is_none_or(|until| Instant::now() >= until)
+                {
+                    retry_until = None;
+                    match sched.run_due_outbox(now_ms).await {
+                        Ok((_, true)) => {
+                            retry_until = Some(Instant::now() + sched.config.retry_backoff);
+                        }
+                        Ok((_, false)) => {}
+                        Err(err) => {
+                            eprintln!("[normie-scheduler] outbox error: {err}");
+                            retry_until = Some(Instant::now() + sched.config.retry_backoff);
                         }
                     }
-                    Some((ScheduledJobKind::Snooze | ScheduledJobKind::Reminder, due_ms)) => {
-                        let delta_ms = (due_ms - now_ms).max(0) as u64;
-                        Some(Instant::now() + Duration::from_millis(delta_ms))
+                    continue;
+                }
+
+                let now_instant = Instant::now();
+                let mut deadlines: Vec<Instant> = Vec::with_capacity(3);
+                if let Some(due_ms) = sched.store.next_outbox_send_at().ok().flatten() {
+                    if due_ms <= now_ms {
+                        if let Some(until) = retry_until {
+                            deadlines.push(until);
+                        }
+                    } else {
+                        let wait_ms = ((due_ms - now_ms).max(0) as u64).min(60_000);
+                        deadlines.push(now_instant + Duration::from_millis(wait_ms));
                     }
-                    None => None,
-                };
+                }
+                for due_ms in [
+                    sched.store.next_snooze_wake_at().ok().flatten(),
+                    sched.store.next_reminder_due_at().ok().flatten(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let wait_ms = ((due_ms - now_ms).max(0) as u64).min(60_000);
+                    deadlines.push(now_instant + Duration::from_millis(wait_ms));
+                }
+
+                let deadline = deadlines.into_iter().min();
 
                 match deadline {
                     Some(until) => {

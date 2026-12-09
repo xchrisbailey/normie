@@ -5,6 +5,7 @@ use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
 use crate::ui::update_badge;
 use crate::ui::{splits, sync_badge};
+use normie_core::when::describe_when_ms;
 use rune::{Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
 /// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
@@ -166,6 +167,24 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                                 .label("Muted")
                                 .font(mono_style)
                                 .color(p.fg3),
+                        );
+                    }
+                    if r.tags.reminder {
+                        row_el = row_el.child(
+                            text("⏰ Reminder")
+                                .key(format!("reminder-{}-{}", r.account_id, r.thread_key))
+                                .label("Back because nobody replied")
+                                .font(mono_style)
+                                .color(p.accent),
+                        );
+                    } else if let Some(wake_at) = r.tags.snoozed_until {
+                        let until = describe_when_ms(wake_at, st.outbox_clock_ms, true);
+                        row_el = row_el.child(
+                            text(format!("⏰ {until}"))
+                                .key(format!("snoozed-{}-{}", r.account_id, r.thread_key))
+                                .label(format!("Snoozed until {until}"))
+                                .font(mono_style)
+                                .color(p.accent),
                         );
                     }
 

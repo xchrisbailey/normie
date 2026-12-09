@@ -11,3 +11,4 @@ pub mod sync_badge;
 pub mod theme;
 pub mod toasts;
 pub mod update_badge;
+pub mod when_picker;

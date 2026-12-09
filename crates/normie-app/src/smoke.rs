@@ -1348,9 +1348,140 @@ pub fn run_smoke_suite() -> Result<(), String> {
     {
         return Err("Undo did not restore To/Bcc/Subject/Body in Composer".to_string());
     }
+
+    // Exercise WhenPicker in Composer for Reminder and Send Later.
+    rt.try_click("composer-remind-btn")
+        .map_err(|e| format!("click composer-remind-btn: {e}"))?;
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("Remind Me button must open WhenPicker modal".to_string());
+    }
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open
+        || rt
+            .state
+            .composer
+            .as_ref()
+            .and_then(|c| c.remind_at)
+            .is_none()
+        || rt.find("composer-reminder-line").is_none()
+    {
+        return Err("Confirming Reminder WhenPicker must attach remind_at to Composer".to_string());
+    }
+
+    rt.try_click("composer-send-later-btn")
+        .map_err(|e| format!("click composer-send-later-btn: {e}"))?;
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("Send Later button must open WhenPicker modal".to_string());
+    }
+    for ch in "tomorrow 9".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open || rt.state.composer.is_some() || rt.find("outbox-toast").is_none()
+    {
+        return Err("Confirming Send Later WhenPicker must queue Outbox item".to_string());
+    }
+    let scheduled = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list scheduled outbox in smoke: {e}"))?;
+    let reminders = rt
+        .state
+        .store
+        .list_reminders()
+        .map_err(|e| format!("list reminders in smoke: {e}"))?;
+    if scheduled.len() != 1
+        || scheduled[0].message.remind_at.is_none()
+        || scheduled[0].send_at <= scheduled[0].created_at + 60_000
+        || reminders.len() != 1
+    {
+        return Err(
+            "Send Later with Reminder did not persist outbox + reminder in SQLite".to_string(),
+        );
+    }
+    // Undo Send Later and clear draft so smoke state stays clean.
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("undo Send Later in smoke: {e}"))?;
+    rt.try_click("composer-reminder-clear-btn")
+        .map_err(|e| format!("clear reminder in smoke: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .and_then(|c| c.remind_at)
+        .is_some()
+    {
+        return Err("clearing Reminder button must remove remind_at".to_string());
+    }
+
     send_key(&mut rt, Key::Escape);
     if rt.state.composer.is_some() {
         return Err("Escape must close Composer".to_string());
+    }
+
+    // Exercise `h` Snooze WhenPicker -> Snoozed Split -> Shift-U Unsnooze back to Inbox.
+    if rt.state.active_split_id != "inbox" {
+        rt.try_click("split-tab-inbox")
+            .map_err(|e| format!("switch to inbox split for snooze smoke: {e}"))?;
+    }
+    let before_snooze_len = rt.state.rows.len();
+    let snoozed_key = rt
+        .state
+        .selected_row()
+        .ok_or_else(|| "expected selected row for snooze smoke".to_string())?
+        .key
+        .clone();
+    send_text(&mut rt, "h");
+    if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
+        return Err("pressing 'h' must open Snooze WhenPicker modal".to_string());
+    }
+    for ch in "tomorrow 9".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.when_picker.open || rt.state.rows.len() != before_snooze_len - 1 {
+        return Err("confirming Snooze WhenPicker must move Thread out of Inbox".to_string());
+    }
+    if rt
+        .state
+        .store
+        .next_snooze_wake_at()
+        .map_err(|e| format!("next_snooze_wake_at in smoke: {e}"))?
+        .is_none()
+    {
+        return Err("Snooze did not persist in snoozes table".to_string());
+    }
+    if rt.find("split-tab-snoozed").is_some() {
+        rt.try_click("split-tab-snoozed")
+            .map_err(|e| format!("click split-tab-snoozed: {e}"))?;
+    } else {
+        rt.try_click("split-more-btn")
+            .map_err(|e| format!("open split-more-btn for snoozed: {e}"))?;
+        rt.try_click("split-more-item-snoozed")
+            .map_err(|e| format!("click split-more-item-snoozed: {e}"))?;
+    }
+    if rt.state.rows.len() != 1 || rt.state.rows[0].key != snoozed_key {
+        return Err("Snoozed Split must contain the snoozed Thread".to_string());
+    }
+    send_shift_text(&mut rt, "U");
+    if !rt.state.rows.is_empty()
+        || rt
+            .state
+            .store
+            .next_snooze_wake_at()
+            .map_err(|e| format!("next_snooze_wake_at after unsnooze: {e}"))?
+            .is_some()
+    {
+        return Err("Shift-U must unsnooze Thread and clear snoozes table".to_string());
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("return to inbox split after unsnooze: {e}"))?;
+    if rt.state.rows.len() != before_snooze_len || rt.state.rows[0].key != snoozed_key {
+        return Err("Unsnoozed Thread must return to top of Inbox".to_string());
     }
 
     let persisted_split_accounts = rt.state.split_accounts();
@@ -1444,9 +1575,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     Ok(())
 }
 
-fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u16, Arc<AtomicBool>), String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
+fn start_smoke_mock_smtp(
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(u16, Arc<AtomicBool>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("smoke smtp addr: {e}"))?
@@ -1467,7 +1600,9 @@ fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u1
                     let u = user.clone();
                     let p = pass.clone();
                     thread::spawn(move || {
-                        let Ok(mut writer) = stream.try_clone() else { return };
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
                         let mut reader = BufReader::new(stream);
                         let _ = writer.write_all(b"220 smoke.smtp.local ESMTP\r\n");
                         let _ = writer.flush();
@@ -1480,7 +1615,8 @@ fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u1
                             let trimmed = line.trim();
                             let upper = trimmed.to_ascii_uppercase();
                             if upper.starts_with("EHLO") || upper.starts_with("HELO") {
-                                let _ = writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
+                                let _ =
+                                    writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
                             } else if upper.starts_with("AUTH PLAIN ") {
                                 let b64 = trimmed["AUTH PLAIN ".len()..].trim();
                                 let decoded = base64_decode_plain(b64);
