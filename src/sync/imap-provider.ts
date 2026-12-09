@@ -32,6 +32,8 @@ export interface ImapConfig {
   password?: string;
   /** The server files SMTP mail in Sent by itself (Gmail does, iCloud doesn't). */
   savesSent: boolean;
+  /** Socket inactivity timeout in ms (command connection defaults to 30s; IDLE watch to 120s). */
+  socketTimeoutMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -184,12 +186,20 @@ export class ImapProvider implements MailProvider {
   }
 
   /** A new connection with fresh credentials (a new access token each time, for OAuth). */
-  private async newClient(): Promise<ImapFlow> {
+  private async newClient(socketTimeout?: number): Promise<ImapFlow> {
     const auth = this.cfg.accessToken
       ? { user: this.cfg.user, accessToken: await this.cfg.accessToken() }
       : { user: this.cfg.user, pass: this.cfg.password ?? '' };
     const security = this.cfg.security ?? 'tls';
-    const options: ImapFlowOptions = { host: this.cfg.host, port: this.cfg.port, secure: security === 'tls', auth, qresync: true, logger: false };
+    const options: ImapFlowOptions = {
+      host: this.cfg.host,
+      port: this.cfg.port,
+      secure: security === 'tls',
+      auth,
+      qresync: true,
+      logger: false,
+      socketTimeout: socketTimeout ?? this.cfg.socketTimeoutMs ?? 30_000,
+    };
     if (security === 'starttls') {
       options.doSTARTTLS = true;
     }
@@ -225,9 +235,15 @@ export class ImapProvider implements MailProvider {
       });
   }
 
-  private async withMailbox<T>(path: string, fn: (info: MailboxInfo) => Promise<T>, readOnly = true): Promise<T> {
+  private async withMailbox<T>(path: string, fn: (info: MailboxInfo) => Promise<T>, readOnly = true, refresh = false): Promise<T> {
+    const before = this.c.mailbox;
     const lock = await this.c.getMailboxLock(path, { readOnly });
     try {
+      // ImapFlow's getMailboxLock skips EXAMINE/SELECT when the same mailbox is already selected with the same
+      // access mode, leaving uidNext and highestModseq stale on single-mailbox accounts (Gmail). Refresh when polling.
+      if (refresh && before && this.c.mailbox === before) {
+        await this.c.mailboxOpen(path, { readOnly });
+      }
       const mb = this.c.mailbox;
       if (!mb) {
         throw new Error(`could not open ${path}`);
@@ -263,49 +279,54 @@ export class ImapProvider implements MailProvider {
   }
 
   async changes(path: string, since: SyncState | null, opts: ChangesOptions): Promise<ChangeSet> {
-    return this.withMailbox(path, async (state) => {
-      if (!since || since.uidValidity !== state.uidValidity) {
-        const uids = await this.searchWindow(opts.windowStart);
-        // Newest first, so the top of the list fills before older mail.
-        const headers = await this.fetchHeaders(path, uids.reverse());
-        return { state, reset: true, headers, flagChanges: [], vanished: [] };
-      }
-      const vanished: Array<number> = [];
-      const onExpunge = (e: { path: string; uid?: number; vanished?: boolean }) => {
-        if (e.path === path && e.uid !== undefined) {
-          vanished.push(e.uid);
+    return this.withMailbox(
+      path,
+      async (state) => {
+        if (!since || since.uidValidity !== state.uidValidity) {
+          const uids = await this.searchWindow(opts.windowStart);
+          // Newest first, so the top of the list fills before older mail.
+          const headers = await this.fetchHeaders(path, uids.reverse());
+          return { state, reset: true, headers, flagChanges: [], vanished: [] };
         }
-      };
-      this.c.on('expunge', onExpunge);
-      try {
-        const newUids =
-          since.uidNext < state.uidNext ? (await this.searchWindow(opts.windowStart, { uid: `${since.uidNext}:*` })).filter((u) => u >= since.uidNext) : [];
-        const headers = await this.fetchHeaders(path, newUids.reverse());
-        const flagChanges: Array<FlagChange> = [];
-        const flagQuery = this.gmail ? { uid: true, flags: true, labels: true } : { uid: true, flags: true };
-        if (this.caps.condstore && since.highestModseq) {
-          if (since.highestModseq !== state.highestModseq && since.uidNext > 1) {
-            const fetchOpts: FetchOptions & { uidValidity?: bigint } = { uid: true, changedSince: BigInt(since.highestModseq) };
-            if (this.caps.qresync) {
-              fetchOpts.uidValidity = BigInt(since.uidValidity);
+        const vanished: Array<number> = [];
+        const onExpunge = (e: { path: string; uid?: number; vanished?: boolean }) => {
+          if (e.path === path && e.uid !== undefined) {
+            vanished.push(e.uid);
+          }
+        };
+        this.c.on('expunge', onExpunge);
+        try {
+          const newUids =
+            since.uidNext < state.uidNext ? (await this.searchWindow(opts.windowStart, { uid: `${since.uidNext}:*` })).filter((u) => u >= since.uidNext) : [];
+          const headers = await this.fetchHeaders(path, newUids.reverse());
+          const flagChanges: Array<FlagChange> = [];
+          const flagQuery = this.gmail ? { uid: true, flags: true, labels: true } : { uid: true, flags: true };
+          if (this.caps.condstore && since.highestModseq) {
+            if (since.highestModseq !== state.highestModseq && since.uidNext > 1) {
+              const fetchOpts: FetchOptions & { uidValidity?: bigint } = { uid: true, changedSince: BigInt(since.highestModseq) };
+              if (this.caps.qresync) {
+                fetchOpts.uidValidity = BigInt(since.uidValidity);
+              }
+              for await (const m of this.c.fetch(`1:${since.uidNext - 1}`, flagQuery, fetchOpts)) {
+                flagChanges.push(flagChangeOf(m, this.gmail));
+              }
             }
-            for await (const m of this.c.fetch(`1:${since.uidNext - 1}`, flagQuery, fetchOpts)) {
-              flagChanges.push(flagChangeOf(m, this.gmail));
+          } else {
+            const known = (await this.searchWindow(opts.windowStart)).filter((u) => u < since.uidNext);
+            for (const part of chunks(known, CHUNK)) {
+              for await (const m of this.c.fetch(part.join(','), flagQuery, { uid: true })) {
+                flagChanges.push(flagChangeOf(m, this.gmail));
+              }
             }
           }
-        } else {
-          const known = (await this.searchWindow(opts.windowStart)).filter((u) => u < since.uidNext);
-          for (const part of chunks(known, CHUNK)) {
-            for await (const m of this.c.fetch(part.join(','), flagQuery, { uid: true })) {
-              flagChanges.push(flagChangeOf(m, this.gmail));
-            }
-          }
+          return { state, reset: false, headers, flagChanges, vanished };
+        } finally {
+          this.c.off('expunge', onExpunge);
         }
-        return { state, reset: false, headers, flagChanges, vanished };
-      } finally {
-        this.c.off('expunge', onExpunge);
-      }
-    });
+      },
+      true,
+      true,
+    );
   }
 
   async uids(path: string, opts: ChangesOptions) {
@@ -490,7 +511,7 @@ export class ImapProvider implements MailProvider {
    * Throws when the connection closes, so the engine reconnects with backoff.
    */
   async *watch(path: string, signal: AbortSignal): AsyncIterable<MailEvent> {
-    const client = await this.newClient();
+    const client = await this.newClient(this.cfg.socketTimeoutMs ?? 120_000);
     const queue: Array<MailEvent> = [];
     let failed: Error | undefined;
     let wake: (() => void) | undefined;

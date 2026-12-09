@@ -19,13 +19,16 @@ export type AccountConfig =
   | { kind: 'gmail'; accountId: string; email: string; status?: 'ok' | 'needs-sign-in'; identities?: Array<string> }
   | { kind: 'imap'; accountId: string; email: string; status?: 'ok' | 'needs-sign-in'; settings: PasswordAccountSettings; identities?: Array<string> };
 
-type Message = { type: 'accounts'; accounts: Array<AccountConfig> } | { type: 'poll' } | { type: 'data-port' } | { type: 'main-port' };
+type Message = { type: 'accounts'; accounts: Array<AccountConfig> } | { type: 'poll'; id?: number } | { type: 'data-port' } | { type: 'main-port' };
 
 const isMessage = (v: unknown): v is Message =>
   typeof v === 'object' &&
   v !== null &&
   'type' in v &&
-  (v.type === 'poll' || v.type === 'data-port' || v.type === 'main-port' || (v.type === 'accounts' && 'accounts' in v && Array.isArray(v.accounts)));
+  ((v.type === 'poll' && (!('id' in v) || v.id === undefined || typeof v.id === 'number')) ||
+    v.type === 'data-port' ||
+    v.type === 'main-port' ||
+    (v.type === 'accounts' && 'accounts' in v && Array.isArray(v.accounts)));
 
 const log = (m: string) => print(`[sync] ${m}`);
 let data: DataPort | undefined;
@@ -163,7 +166,22 @@ process.parentPort.on('message', (e) => {
     return;
   }
   if (msg.type === 'poll') {
-    return void engines.forEach((engine) => engine.pollNow());
+    const list = [...engines.values()];
+    if (msg.id === undefined) {
+      list.forEach((engine) => void engine.pollNow());
+      return;
+    }
+    const { id } = msg;
+    void Promise.all(list.map((engine) => engine.pollNow())).then((results) => {
+      process.parentPort.postMessage({
+        type: 'poll-done',
+        id,
+        accounts: results.length,
+        newMail: results.reduce((n, r) => n + r.newMail, 0),
+        failed: results.filter((r) => !r.ok).length,
+      });
+    });
+    return;
   }
   if (msg.type === 'accounts') {
     wanted = msg.accounts;

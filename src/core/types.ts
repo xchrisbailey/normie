@@ -344,3 +344,10 @@ export type UpdateState =
   | { type: 'error'; message: string }
   /** Updates don't run here: a build from source (dev or installed), or an app outside the Applications folder. */
   | { type: 'off'; reason: 'source' | 'location' };
+
+/** Result of an explicit Check for New Mail across all Accounts. */
+export interface MailCheckResult {
+  accounts: number;
+  newMail: number;
+  failed: number;
+}

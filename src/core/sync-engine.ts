@@ -6,7 +6,12 @@ import { buildMime } from './compose';
 import type { ServerQuery } from './search-query';
 import { ServerRejectedError, SNOOZED } from './types';
 import { errorMessage, expected } from './errors';
-import type { AccountId, ChangeSet, Mailbox, MailProvider, MailTransport, OutgoingMessage } from './types';
+import type { AccountId, ChangeSet, Mailbox, MailProvider, MailTransport, OutgoingMessage, RemoteHeader } from './types';
+
+export interface PollResult {
+  ok: boolean;
+  newMail: number;
+}
 
 export type TextExtractor = (raw: Uint8Array) => Promise<string>;
 
@@ -84,6 +89,9 @@ export class SyncEngine {
   private sendFailures = 0;
   private draftTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
+  private pollPending = false;
+  private pollWaiters: Array<(r: PollResult) => void> = [];
+  private pollNewMail = 0;
   /** Resolves after the next live sync pass completes; for tests. */
   private passWaiters: Array<() => void> = [];
 
@@ -116,10 +124,12 @@ export class SyncEngine {
   }
 
   /** Headers then bodies for every synced mailbox. */
-  private async syncAll() {
+  private async syncAll(onHeadersDone?: (newMail: number) => void) {
+    let newMail = 0;
     for (const m of this.syncedMailboxes) {
-      await this.syncHeaders(m);
+      newMail += await this.syncHeaders(m);
     }
+    onHeadersDone?.(newMail);
     for (const m of this.syncedMailboxes) {
       await this.syncBodies(m);
     }
@@ -166,11 +176,34 @@ export class SyncEngine {
     this.live = new AbortController();
     void this.watchLoop(this.live.signal);
     this.pollTimer = setInterval(() => this.syncSoon(0), this.o.pollMs ?? 120_000);
+    if (this.pollPending) {
+      this.pollPending = false;
+      this.syncSoon(0);
+    }
   }
 
-  /** Ask for a sync now, such as when the window gains focus. */
-  pollNow() {
-    this.syncSoon(0);
+  private flushPollWaiters(ok: boolean) {
+    const newMail = ok ? this.pollNewMail : 0;
+    this.pollNewMail = 0;
+    for (const r of this.pollWaiters.splice(0)) {
+      r({ ok, newMail });
+    }
+  }
+
+  /** Ask for a sync now, such as when the window gains focus or the user presses Cmd-Shift-N. */
+  pollNow(): Promise<PollResult> {
+    if (this.stopped) {
+      return Promise.resolve({ ok: false, newMail: 0 });
+    }
+    return new Promise<PollResult>((resolve) => {
+      this.pollWaiters.push(resolve);
+      if (!this.live || this.live.signal.aborted) {
+        this.pollPending = true;
+        return;
+      }
+      clearTimeout(this.debounceTimer);
+      void this.livePass();
+    });
   }
 
   /** Resolves once the next live sync pass finishes. */
@@ -224,9 +257,17 @@ export class SyncEngine {
         try {
           this.outboxSoon();
           await this.replay();
-          await this.syncAll();
+          await this.syncAll((newMail) => {
+            if (this.pollWaiters.length) {
+              this.pollNewMail += newMail;
+            }
+            if (!this.again) {
+              this.flushPollWaiters(true);
+            }
+          });
         } catch (error) {
           this.log(`sync failed, reconnecting: ${errorMessage(error)}`);
+          this.flushPollWaiters(false);
           await this.reconnect();
         }
       } while (this.again && !this.live?.signal.aborted);
@@ -235,6 +276,9 @@ export class SyncEngine {
       await this.syncing;
     } finally {
       this.syncing = undefined;
+      if (this.pollWaiters.length) {
+        this.flushPollWaiters(false);
+      }
       for (const r of this.passWaiters.splice(0)) {
         r();
       }
@@ -517,12 +561,14 @@ export class SyncEngine {
     }
   }
 
-  /** Pull header and flag changes for the primary mailbox. */
-  syncHeaders(mailbox = this.primaryPath) {
+  /** Pull header and flag changes for the primary mailbox. Returns new Inbox messages found on an incremental sync. */
+  syncHeaders(mailbox = this.primaryPath): Promise<number> {
     return this.serial(async () => {
       const { provider, data, accountId } = this.o;
       const since = await data.mailboxState(accountId, mailbox);
       const cs = await provider.changes(mailbox, since, { windowStart: this.windowStart });
+      const isInbox = provider.caps.labels ? (h: RemoteHeader) => h.labels.includes(String.raw`\Inbox`) : () => mailbox === this.inbox?.path;
+      const newMail = since && !cs.reset ? cs.headers.filter(isInbox).length : 0;
       const vanished = [...cs.vanished];
       // Without QRESYNC the server can't tell us what was deleted: compare UID sets instead.
       if (since && !cs.reset && !provider.caps.qresync) {
@@ -551,6 +597,7 @@ export class SyncEngine {
         await data.applyChanges(accountId, mailbox, { reset: cs.reset, flagChanges: cs.flagChanges, vanished, state: cs.state });
       }
       this.log(`${mailbox}: ${cs.headers.length} headers, ${cs.flagChanges.length} flag changes, ${vanished.length} gone`);
+      return newMail;
     });
   }
 
@@ -558,6 +605,9 @@ export class SyncEngine {
   async syncBodies(mailbox = this.primaryPath) {
     const { data, accountId } = this.o;
     for (;;) {
+      if (this.again || this.stopped) {
+        return;
+      }
       const uids = await data.uidsNeedingBodies(accountId, mailbox, this.windowStart, this.bodyBatch);
       if (!uids.length) {
         return;
@@ -585,6 +635,7 @@ export class SyncEngine {
 
   async stop() {
     this.stopped = true;
+    this.flushPollWaiters(false);
     clearTimeout(this.replayRetry);
     clearTimeout(this.outboxTimer);
     clearTimeout(this.draftTimer);

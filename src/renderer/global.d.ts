@@ -1,4 +1,4 @@
-import type { ThreadRow, UpdateState } from '../core/types';
+import type { MailCheckResult, ThreadRow, UpdateState } from '../core/types';
 import type { Appearance } from '../core/appearance';
 import type { Prefs } from '../core/prefs';
 import type { ActiveTheme, ThemeChoice, ThemeList } from '../core/vscode-theme';
@@ -53,7 +53,7 @@ declare global {
       toggleLoginItem(): Promise<{ on: boolean; packaged: boolean }>;
       loginItem(): Promise<{ on: boolean; packaged: boolean }>;
       setLoginItem(on: boolean): Promise<{ on: boolean; packaged: boolean }>;
-      checkMail(): void;
+      checkMail(): Promise<MailCheckResult>;
       updateState(): Promise<UpdateState>;
       onUpdateState(fn: (s: UpdateState) => void): () => void;
       checkForUpdates(): Promise<UpdateState>;
