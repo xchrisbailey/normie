@@ -266,10 +266,23 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.close_reader(tx);
             true
         }
-        "compose.reply" => {
-            app.trigger_reply();
+        "compose.new" => {
+            app.open_compose_new(tx);
             true
         }
+        "compose.reply" => {
+            app.open_compose_reply(false, tx);
+            true
+        }
+        "compose.replyAll" => {
+            app.open_compose_reply(true, tx);
+            true
+        }
+        "compose.forward" => {
+            app.open_compose_forward(tx);
+            true
+        }
+        "send.undo" => app.undo_outbox_send(None, tx),
         "thread.done" => app.mark_selected_done(tx),
         "palette.open" => {
             app.toggle_palette(tx);
@@ -333,9 +346,11 @@ pub fn color_scheme_of(mode: ColorMode) -> ColorScheme {
     }
 }
 
-/// Returns the active [`Context`] for `NormieApp` (`Reader` when a `Thread` is open, else `List`).
+/// Returns the active [`Context`] for `NormieApp` (`Composer`, `Reader`, or `List`).
 pub fn active_context(app: &NormieApp) -> Context {
-    if app.reader.is_some() {
+    if app.composer.is_some() {
+        Context::Composer
+    } else if app.reader.is_some() {
         Context::Reader
     } else {
         Context::List

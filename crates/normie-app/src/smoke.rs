@@ -710,6 +710,90 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("newly created Split tab must appear live in header tab bar".to_string());
     }
 
+    // Verify 'c' opens pure Rune TextEdit Composer, Cmd+Enter queues in Outbox with undo toast,
+    // and clicking Undo within the hold window cancels send and restores the draft in Composer.
+    send_text(&mut rt, "c");
+    if rt.state.composer.is_none()
+        || rt.find("composer-modal").is_none()
+        || rt.find("composer-to").is_none()
+        || rt.find("composer-subject").is_none()
+        || rt.find("composer-body").is_none()
+    {
+        return Err("pressing 'c' must open the pure Rune TextEdit Composer".to_string());
+    }
+    rt.try_click("composer-copies-btn")
+        .map_err(|e| format!("click composer-copies-btn: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-bcc")
+        .map_err(|e| format!("focus composer-bcc: {e}"))?;
+    for ch in "secret@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Hello **smoke**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || rt.find("outbox-undo-btn").is_none()
+    {
+        return Err("Cmd+Enter in Composer must queue Outbox item and show undo toast".to_string());
+    }
+    let queued = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox in smoke: {e}"))?;
+    if queued.len() != 1 || queued[0].message.bcc.len() != 1 {
+        return Err("Outbox did not persist queued message with Bcc".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("click outbox-undo-btn: {e}"))?;
+    if rt.find("outbox-toast").is_some()
+        || !rt
+            .state
+            .store
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("clicking Undo must cancel the queued Outbox item".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
+    if restored.to.text != "alice@example.com"
+        || restored.bcc.text != "secret@example.com"
+        || restored.subject.text != "Smoke Subject"
+        || restored.body.text != "Hello **smoke**"
+    {
+        return Err("Undo did not restore To/Bcc/Subject/Body in Composer".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.composer.is_some() {
+        return Err("Escape must close Composer".to_string());
+    }
+
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.

@@ -8,12 +8,15 @@ use crate::reader::{OpenReader, ReaderHost};
 use crate::ui::palette::{self, PaletteState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
-use crate::ui::{inbox, key_help, reader};
+use crate::ui::{composer::{self, ComposerFocus, ComposerState}, inbox, key_help, reader};
 use normie_core::config::{
     Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
-use normie_core::domain::{Account, AccountId, AccountKind, AccountStatus, ThreadRow};
+use normie_core::domain::{
+    Account, AccountId, AccountKind, AccountStatus, Address, OutboxItem, OutboxState, ThreadRow,
+    generate_message_id,
+};
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
     merge_keymap,
@@ -36,12 +39,22 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 /// Default `Unified Inbox` query limit.
 pub const INBOX_LIMIT: usize = 5000;
 /// Number of adjacent `Thread`s prefetched around the active selection.
 pub const PREFETCH_RADIUS: usize = 4;
+/// Default undo-send hold window in milliseconds (5 seconds).
+pub const DEFAULT_UNDO_SEND_MS: i64 = 5_000;
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(1_700_000_000_000)
+}
 
 /// Bundled Geist, Geist Mono, Geist Serif, and Katagami (Sans, Round, Text, Serif, Mono) `.ttf` fonts.
 pub const BUNDLED_FONTS: &[&[u8]] = &[
@@ -266,6 +279,12 @@ pub struct NormieApp {
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
+    pub composer: Option<ComposerState>,
+    pub outbox_items: Vec<OutboxItem>,
+    pub undo_send_ms: i64,
+    pub outbox_clock_ms: i64,
+    pub outbox_seq: u64,
+    pub outbox_notifier: Option<Arc<Notify>>,
     pub app_handle: Option<AppHandle<NormieApp>>,
     started_at: Instant,
 }
@@ -309,6 +328,7 @@ impl NormieApp {
         user_themes_dir: PathBuf,
     ) -> Result<Self, StoreError> {
         let all_rows = store.unified_inbox(INBOX_LIMIT)?;
+        let outbox_items = store.list_outbox().unwrap_or_default();
         let prefetcher = ReaderPrefetcher::new(store.clone());
         let appearance = appearance.normalize();
         let theme_store = ThemeStore::new(user_themes_dir);
@@ -366,6 +386,12 @@ impl NormieApp {
             last_command: None,
             reader: None,
             reader_host: ReaderHost::new(),
+            composer: None,
+            outbox_items,
+            undo_send_ms: DEFAULT_UNDO_SEND_MS,
+            outbox_clock_ms: current_epoch_ms(),
+            outbox_seq: 1,
+            outbox_notifier: None,
             app_handle: None,
             started_at: Instant::now(),
         };
@@ -406,6 +432,18 @@ impl NormieApp {
     /// Attaches a [`CredentialStore`] used when retrying sign-in.
     pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
         self.credential_store = Some(store);
+        self
+    }
+
+    /// Configures the `Outbox` undo-send hold window in milliseconds.
+    pub fn with_undo_send_ms(mut self, undo_send_ms: i64) -> Self {
+        self.undo_send_ms = undo_send_ms.max(0);
+        self
+    }
+
+    /// Attaches the background `Scheduler` [`Notify`] handle so `Outbox` writes wake it immediately.
+    pub fn with_outbox_notifier(mut self, notifier: Arc<Notify>) -> Self {
+        self.outbox_notifier = Some(notifier);
         self
     }
 
@@ -492,9 +530,9 @@ impl NormieApp {
         }
     }
 
-    /// Whether any modal overlay (`Palette`, `KeyHelp`, or `Settings`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `KeyHelp`, `Settings`, or `Composer`) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
-        self.palette.open || self.key_help_open || self.settings_open
+        self.palette.open || self.key_help_open || self.settings_open || self.composer.is_some()
     }
 
     /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
@@ -908,12 +946,235 @@ impl NormieApp {
         }
     }
 
+    /// Returns a mutable reference to the active [`ComposerState`] when mounted.
+    pub fn composer_mut(&mut self) -> &mut ComposerState {
+        self.composer
+            .as_mut()
+            .expect("composer_mut called while composer is closed")
+    }
+
+    /// Opens the pure Rune `TextEdit` Composer for a new message (`c` / `compose.new`).
+    pub fn open_compose_new(&mut self, _tx: Option<&mut Tx>) {
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.key_help_open = false;
+        self.composer = Some(ComposerState::new_blank(&self.accounts));
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Opens the pure Rune `TextEdit` Composer replying to the open or selected `Thread`.
+    pub fn open_compose_reply(&mut self, reply_all: bool, tx: Option<&mut Tx>) {
+        let mut draft = ComposerState::new_blank(&self.accounts);
+        let target = self
+            .reader
+            .as_ref()
+            .map(|r| (r.account_id.clone(), r.thread_key.clone(), r.subject.clone()))
+            .or_else(|| {
+                self.selected_row()
+                    .map(|r| (r.account_id.clone(), r.thread_key.clone(), r.subject.clone()))
+            });
+        if let Some((account_id, thread_key, subject)) = target {
+            if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
+                draft.account_id = acct.id.clone();
+                draft.from = Address {
+                    name: acct.identities.first().and_then(|i| i.name.clone()),
+                    address: acct
+                        .identities
+                        .first()
+                        .map(|i| i.address.clone())
+                        .unwrap_or_else(|| acct.email.clone()),
+                };
+            }
+            let subj = if subject.to_ascii_lowercase().starts_with("re:") {
+                subject
+            } else {
+                format!("Re: {subject}")
+            };
+            draft.subject = rune::TextEdit::new(subj);
+            draft.title = if reply_all {
+                "Reply All".to_string()
+            } else {
+                "Reply".to_string()
+            };
+            if let Ok(msgs) = self.store.thread_messages(&account_id, &thread_key)
+                && let Some(last) = msgs.last()
+                && let Some(ref sender) = last.from
+            {
+                draft.to = rune::TextEdit::new(normie_core::domain::format_addresses(
+                    std::slice::from_ref(sender),
+                ));
+                if reply_all && !last.to.is_empty() {
+                    let cc_addrs: Vec<Address> = last
+                        .to
+                        .iter()
+                        .filter(|a| !a.address.eq_ignore_ascii_case(&draft.from.address))
+                        .cloned()
+                        .collect();
+                    if !cc_addrs.is_empty() {
+                        draft.cc = rune::TextEdit::new(normie_core::domain::format_addresses(&cc_addrs));
+                        draft.show_copies = true;
+                    }
+                }
+            }
+            draft.initial_focus = ComposerFocus::Body;
+        }
+        let _ = tx;
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.key_help_open = false;
+        self.composer = Some(draft);
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Opens the pure Rune `TextEdit` Composer forwarding the open or selected `Thread`.
+    pub fn open_compose_forward(&mut self, _tx: Option<&mut Tx>) {
+        let mut draft = ComposerState::new_blank(&self.accounts);
+        draft.title = "Forward".to_string();
+        if let Some(row) = self.selected_row() {
+            let subj = if row.subject.to_ascii_lowercase().starts_with("fwd:") {
+                row.subject.clone()
+            } else {
+                format!("Fwd: {}", row.subject)
+            };
+            draft.subject = rune::TextEdit::new(subj);
+        }
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.key_help_open = false;
+        self.composer = Some(draft);
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Closes the Composer overlay cleanly and restores Reader `WKWebView` focus if active.
+    pub fn close_composer(&mut self, tx: Option<&mut Tx>) {
+        if self.composer.take().is_none() {
+            return;
+        }
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+    }
+
+    /// Validates the active Composer and queues its message in the `Outbox` for the undo-send window.
+    pub fn send_composer(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(ref composer) = self.composer else {
+            return false;
+        };
+        let msg = match composer.to_outgoing() {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(c) = self.composer.as_mut() {
+                    c.error = Some(err);
+                }
+                self.version = self.version.wrapping_add(1);
+                return false;
+            }
+        };
+
+        let now_ms = current_epoch_ms();
+        let seq = self.outbox_seq;
+        self.outbox_seq = self.outbox_seq.wrapping_add(1);
+        let message_id = generate_message_id(&msg.from.address, now_ms, seq);
+        let send_at_ms = now_ms + self.undo_send_ms;
+
+        if let Err(err) = self.store.enqueue_outbox(&msg, &message_id, send_at_ms, now_ms) {
+            if let Some(c) = self.composer.as_mut() {
+                c.error = Some(format!("Failed to queue Outbox send: {err}"));
+            }
+            self.version = self.version.wrapping_add(1);
+            return false;
+        }
+
+        self.outbox_clock_ms = now_ms;
+        self.refresh_outbox();
+        if let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
+        self.composer = None;
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        if let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+            tx.wake_after(Duration::from_millis(250));
+        }
+        true
+    }
+
+    /// Cancels an `Outbox` item within its hold window (or failed state) and reopens it in Composer.
+    pub fn undo_outbox_send(&mut self, item_id: Option<i64>, _tx: Option<&mut Tx>) -> bool {
+        let target_id = item_id.or_else(|| {
+            self.outbox_items
+                .iter()
+                .rev()
+                .find(|item| item.state != OutboxState::Sending)
+                .map(|item| item.id)
+        });
+        let Some(id) = target_id else {
+            return false;
+        };
+        let Ok(Some(msg)) = self.store.cancel_outbox_item(id) else {
+            self.refresh_outbox();
+            return false;
+        };
+        self.refresh_outbox();
+        if let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.key_help_open = false;
+        self.composer = Some(ComposerState::from_outgoing(&msg, &self.accounts));
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Re-queries `Outbox` items from SQLite and bumps `version` to refresh the toast.
+    pub fn refresh_outbox(&mut self) {
+        self.outbox_items = self.store.list_outbox().unwrap_or_default();
+        self.outbox_clock_ms = current_epoch_ms();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Advances the `Outbox` undo-send countdown clock while queued items are waiting.
+    pub fn poll_outbox_clock(&mut self, tx: &mut Tx) -> bool {
+        if self.outbox_items.is_empty() {
+            return false;
+        }
+        let now_ms = current_epoch_ms();
+        let any_waiting = self
+            .outbox_items
+            .iter()
+            .any(|i| i.state == OutboxState::Queued && i.send_at > now_ms);
+        if any_waiting {
+            tx.wake_after(Duration::from_millis(250));
+        }
+        let prev_secs = self
+            .outbox_items
+            .first()
+            .map(|i| ((i.send_at - self.outbox_clock_ms + 999) / 1000).max(0));
+        let next_secs = self
+            .outbox_items
+            .first()
+            .map(|i| ((i.send_at - now_ms + 999) / 1000).max(0));
+        self.outbox_clock_ms = now_ms;
+        prev_secs != next_secs
+    }
+
     /// Marks the Reply action on the active `Thread`.
     pub fn trigger_reply(&mut self) {
-        if let Some(open) = self.reader.as_mut() {
-            open.status_note = Some("Reply composer scheduled for M5".to_string());
-            self.version = self.version.wrapping_add(1);
-        }
+        self.open_compose_reply(false, None);
     }
 
     /// Opens or closes the `Cmd+K` Command Palette overlay, resigning `WKWebView` focus on open.
@@ -1245,7 +1506,19 @@ impl NormieApp {
                 self.close_settings();
                 return true;
             }
+            if self.composer.is_some() {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_composer(tx);
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Enter) {
+                self.send_composer(tx);
+                return true;
+            }
+            return false;
+        }
+
+        if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
                 self.close_settings();
                 return true;
             }
@@ -1263,6 +1536,18 @@ impl NormieApp {
         }
 
         if self.palette.open || self.key_help_open {
+            return false;
+        }
+
+        if self.composer.is_some() {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_composer(tx);
+                return true;
+            }
+            if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Enter) {
+                self.send_composer(tx);
+                return true;
+            }
             return false;
         }
 
@@ -1292,6 +1577,10 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.handle_key(ev, Some(tx))
 }
 
+fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
+    state.poll_outbox_clock(tx)
+}
+
 /// Top-level view builder passed to [`AppSpec`].
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let system_dark = cx.system_dark();
@@ -1304,6 +1593,11 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     } else {
         inbox::view(state, cx, palette)
     };
+    if let Some(composer) = &state.composer {
+        root = root.child(composer::view(state, composer, palette));
+    } else if let Some(toast) = composer::outbox_toast_view(state, palette) {
+        root = root.child(toast);
+    }
     if state.palette.open {
         root = root.child(palette::view(state, palette));
     } else if state.key_help_open {
@@ -1318,6 +1612,7 @@ pub fn app_spec(init: fn() -> NormieApp) -> AppSpec<NormieApp> {
         min_size: Some((420.0, 360.0)),
         fonts: BUNDLED_FONTS,
         families: ("Geist", "Geist Mono"),
+        poll: Some(poll_app),
         on_key: Some(on_key),
         ..AppSpec::new("Normie", (1280.0, 820.0), init, view)
     }

@@ -2,7 +2,8 @@
 
 use crate::domain::{
     AccountKind, Address, AttachmentInfo, FlagChange, INBOX_LABEL, Mailbox, MailboxRole,
-    RemoteHeader, RowTags, SyncState, ThreadMessage, ThreadRow, thread_row_key,
+    OutboxItem, OutboxState, OutgoingMessage, RemoteHeader, RowTags, SyncState, ThreadMessage,
+    ThreadRow, thread_row_key,
 };
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -607,6 +608,182 @@ impl Store {
         let bodies = bodies.to_vec();
         self.with_writer(move |conn| put_bodies_tx(conn, &account_id, &mailbox, &bodies))
     }
+
+    /// Enqueues an outgoing message in the `Outbox` for `send_at_ms` (after undo window or `Send Later`).
+    pub fn enqueue_outbox(
+        &self,
+        message: &OutgoingMessage,
+        message_id: &str,
+        send_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let account_id = message.account_id.clone();
+        let message_id = message_id.to_string();
+        let message_json = serde_json::to_string(message)
+            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        self.with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO outbox(account_id, message_id, message_json, send_at, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                params![account_id, message_id, message_json, send_at_ms, now_ms],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Lists all `Outbox` items ordered by earliest `send_at`, then `id`.
+    pub fn list_outbox(&self) -> Result<Vec<OutboxItem>, StoreError> {
+        self.with_reader(|conn| query_outbox(conn, None))
+    }
+
+    /// Lists due `'queued'` `Outbox` items (`send_at <= now_ms`), ordered earliest first.
+    pub fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
+        self.with_reader(move |conn| query_outbox(conn, Some(now_ms)))
+    }
+
+    /// Returns the earliest `send_at` timestamp (ms) among `'queued'` `Outbox` items.
+    pub fn next_outbox_send_at(&self) -> Result<Option<i64>, StoreError> {
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT min(send_at) FROM outbox WHERE state = 'queued'",
+                [],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Cancels an `Outbox` item (`'queued'` or `'failed'`) and returns its [`OutgoingMessage`]
+    /// so it can be reopened in the Composer. Returns `None` if already `'sending'` or missing.
+    pub fn cancel_outbox_item(&self, id: i64) -> Result<Option<OutgoingMessage>, StoreError> {
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            let message_json: Option<String> = tx
+                .query_row(
+                    "SELECT message_json FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(json) = message_json else {
+                return Ok(None);
+            };
+            let msg: OutgoingMessage = serde_json::from_str(&json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            tx.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            Ok(Some(msg))
+        })
+    }
+
+    /// Atomically marks a `'queued'` `Outbox` item as `'sending'`. Returns `false` if already
+    /// `'sending'`, `'failed'`, or cancelled.
+    pub fn mark_outbox_sending(&self, id: i64) -> Result<bool, StoreError> {
+        self.with_writer(move |conn| {
+            let changed = conn.execute(
+                "UPDATE outbox SET state = 'sending' WHERE id = ?1 AND state = 'queued'",
+                params![id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Deletes a successfully delivered `Outbox` item.
+    pub fn mark_outbox_sent(&self, id: i64) -> Result<(), StoreError> {
+        self.with_writer(move |conn| {
+            conn.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// Records a failed SMTP send attempt.
+    ///
+    /// Permanent rejections (`permanent == true`) or reaching `max_attempts` transition the row to
+    /// `'failed'` (returning `true`); transient failures increment `attempts` and return to
+    /// `'queued'` for retry (returning `false`).
+    pub fn mark_outbox_failed(
+        &self,
+        id: i64,
+        error: &str,
+        permanent: bool,
+        max_attempts: i64,
+    ) -> Result<bool, StoreError> {
+        let error = error.to_string();
+        let max_attempts = max_attempts.max(1);
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            let current_attempts: Option<i64> = tx
+                .query_row(
+                    "SELECT attempts FROM outbox WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(prev_attempts) = current_attempts else {
+                return Ok(false);
+            };
+            let next_attempts = prev_attempts + 1;
+            let gave_up = permanent || next_attempts >= max_attempts;
+            let next_state = if gave_up {
+                OutboxState::Failed.as_str()
+            } else {
+                OutboxState::Queued.as_str()
+            };
+            tx.execute(
+                "UPDATE outbox SET attempts = ?1, last_error = ?2, state = ?3 WHERE id = ?4",
+                params![next_attempts, error, next_state, id],
+            )?;
+            tx.commit()?;
+            Ok(gave_up)
+        })
+    }
+}
+
+fn query_outbox(conn: &Connection, due_before_ms: Option<i64>) -> rusqlite::Result<Vec<OutboxItem>> {
+    let sql = if due_before_ms.is_some() {
+        "SELECT id, account_id, message_id, message_json, send_at, state, attempts, last_error, created_at
+         FROM outbox WHERE state = 'queued' AND send_at <= ?1 ORDER BY send_at ASC, id ASC"
+    } else {
+        "SELECT id, account_id, message_id, message_json, send_at, state, attempts, last_error, created_at
+         FROM outbox ORDER BY send_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<OutboxItem> {
+        let id: i64 = r.get(0)?;
+        let account_id: String = r.get(1)?;
+        let message_id: String = r.get(2)?;
+        let message_json: String = r.get(3)?;
+        let send_at: i64 = r.get(4)?;
+        let state_str: String = r.get(5)?;
+        let attempts: i64 = r.get(6)?;
+        let last_error: Option<String> = r.get(7)?;
+        let created_at: i64 = r.get(8)?;
+        let message: OutgoingMessage = serde_json::from_str(&message_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let state = OutboxState::parse(&state_str).unwrap_or(OutboxState::Queued);
+        Ok(OutboxItem {
+            id,
+            account_id,
+            message_id,
+            message,
+            send_at,
+            state,
+            attempts,
+            last_error,
+            created_at,
+        })
+    };
+    let rows = if let Some(cutoff) = due_before_ms {
+        stmt.query_map(params![cutoff], map_row)?
+    } else {
+        stmt.query_map([], map_row)?
+    };
+    rows.collect()
 }
 
 fn open_writer_connection(path: &Path) -> Result<Connection, StoreError> {
