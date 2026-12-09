@@ -225,11 +225,11 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
     }
 
     let handled = match id {
-        "list.down" | "reader.next" => {
+        "list.down" => {
             app.move_selection(1, tx);
             true
         }
-        "list.up" | "reader.prev" => {
+        "list.up" => {
             app.move_selection(-1, tx);
             true
         }
@@ -241,6 +241,33 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             if !app.rows.is_empty() {
                 app.select_index(app.rows.len() - 1, tx);
             }
+            true
+        }
+        "list.open" => app.open_selected_thread(tx),
+        "reader.next" => {
+            app.move_selection(1, tx);
+            true
+        }
+        "reader.prev" => {
+            app.move_selection(-1, tx);
+            true
+        }
+        "reader.pageDown" => {
+            app.reader_host.scroll_page(1);
+            true
+        }
+        "reader.pageUp" => {
+            app.reader_host.scroll_page(-1);
+            true
+        }
+        "reader.images" => app.load_reader_images(false),
+        "reader.imagesAlways" => app.load_reader_images(true),
+        "reader.close" => {
+            app.close_reader(tx);
+            true
+        }
+        "compose.reply" => {
+            app.trigger_reply();
             true
         }
         "thread.done" => app.mark_selected_done(tx),
@@ -259,9 +286,23 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         }
         "go.inbox" => {
             app.close_overlays(tx.as_deref_mut());
+            app.close_reader(tx.as_deref_mut());
+            app.open_split("inbox", tx.as_deref_mut());
             app.select_index(0, tx);
             true
         }
+        "split.next" => app.step_split(1, tx),
+        "split.prev" => app.step_split(-1, tx),
+        "filter.all" => app.set_account_filter(None, tx),
+        "filter.1" => app.filter_account_number(1, tx),
+        "filter.2" => app.filter_account_number(2, tx),
+        "filter.3" => app.filter_account_number(3, tx),
+        "filter.4" => app.filter_account_number(4, tx),
+        "filter.5" => app.filter_account_number(5, tx),
+        "filter.6" => app.filter_account_number(6, tx),
+        "filter.7" => app.filter_account_number(7, tx),
+        "filter.8" => app.filter_account_number(8, tx),
+        "filter.9" => app.filter_account_number(9, tx),
         "theme.mode.system" => {
             app.set_color_mode(ColorMode::System);
             true
@@ -301,7 +342,11 @@ pub fn color_scheme_of(mode: ColorMode) -> ColorScheme {
     }
 }
 
-/// Returns the active [`Context`] for `NormieApp` (currently always `List` until Reader/Composer land).
-pub fn active_context(_app: &NormieApp) -> Context {
-    Context::List
+/// Returns the active [`Context`] for `NormieApp` (`Reader` when a `Thread` is open, else `List`).
+pub fn active_context(app: &NormieApp) -> Context {
+    if app.reader.is_some() {
+        Context::Reader
+    } else {
+        Context::List
+    }
 }

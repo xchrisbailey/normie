@@ -1,20 +1,21 @@
 //! Settings panel shell, Appearance controls, and diagonal split `Theme` preview tiles.
 
-use crate::app::NormieApp;
+use crate::app::{NormieApp, TriRule};
 use crate::ui::theme::ThemePalette;
 use crate::updater::{UpdateState, update_note};
-use normie_core::config::{
-    Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily,
-};
+use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
+use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
 use rune::{
-    Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextStyle, Tx, col, el, row, text,
+    Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el,
+    row, text, text_input,
 };
 
 /// Active tab inside the Settings panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     Accounts,
+    Splits,
     #[default]
     Appearance,
     Mail,
@@ -22,11 +23,18 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::Accounts, Self::Appearance, Self::Mail, Self::General];
+    const ALL: [Self; 5] = [
+        Self::Accounts,
+        Self::Splits,
+        Self::Appearance,
+        Self::Mail,
+        Self::General,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Accounts => "Accounts",
+            Self::Splits => "Splits",
             Self::Appearance => "Appearance",
             Self::Mail => "Mail",
             Self::General => "General",
@@ -36,6 +44,7 @@ impl SettingsTab {
     const fn key(self) -> &'static str {
         match self {
             Self::Accounts => "settings-tab-accounts",
+            Self::Splits => "settings-tab-splits",
             Self::Appearance => "settings-tab-appearance",
             Self::Mail => "settings-tab-mail",
             Self::General => "settings-tab-general",
@@ -84,11 +93,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
                 )
                 .child(text("Settings").font(title_style).color(palette.fg)),
         )
-        .child(
-            text("Esc to close")
-                .font(note_style)
-                .color(palette.fg3),
-        );
+        .child(text("Esc to close").font(note_style).color(palette.fg3));
 
     let mut tabs = row()
         .key("settings-tabs")
@@ -111,15 +116,19 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
                 .px(12.0)
                 .py(6.0)
                 .radius(6.0)
-                .fill(if active { palette.sel } else { Color::TRANSPARENT })
+                .fill(if active {
+                    palette.sel
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |app: &mut NormieApp| {
                     app.settings_tab = tab;
                 })
-                .child(
-                    text(tab.label())
-                        .font(label_style)
-                        .color(if active { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text(tab.label()).font(label_style).color(if active {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
 
@@ -140,9 +149,17 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
             heading_style,
             note_style,
         ),
+        SettingsTab::Splits => splits_tab(
+            state,
+            palette,
+            heading_style,
+            body_style,
+            label_style,
+            note_style,
+        ),
         SettingsTab::Mail => placeholder_tab(
             "Mail",
-            "Splits, notifications, and triage preferences land in M3/M5.",
+            "Notifications and triage preferences land in M3/M5.",
             palette,
             heading_style,
             note_style,
@@ -164,19 +181,18 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(
-            col()
-                .w_full()
-                .items_center()
-                .py(24.0)
-                .px(24.0)
-                .child(
-                    col()
-                        .key("settings-body")
-                        .w_full()
-                        .max_w(720.0)
-                        .gap(28.0)
-                        .child(body_content),
-                ),
+            col().w_full().items_center().py(24.0).px(24.0).child(
+                col()
+                    .key("settings-body")
+                    .w_full()
+                    .max_w(if state.settings_tab == SettingsTab::Splits {
+                        920.0
+                    } else {
+                        720.0
+                    })
+                    .gap(28.0)
+                    .child(body_content),
+            ),
         );
 
     col()
@@ -220,9 +236,7 @@ fn general_tab(
         UpdateState::ReadyToRestart { .. } => {
             ("settings-update-install", "Restart to Update", true)
         }
-        UpdateState::ManualDownload { .. } => {
-            ("settings-update-download", "Download update", true)
-        }
+        UpdateState::ManualDownload { .. } => ("settings-update-download", "Download update", true),
         _ => ("settings-update-check", "Check for Updates", false),
     };
 
@@ -261,6 +275,539 @@ fn general_tab(
             body_style,
             note_style,
         ))
+}
+
+fn describe_split_entry(entry: &SplitEntry) -> String {
+    if SplitEntry::is_built_in_id(&entry.id) {
+        return match entry.id.as_str() {
+            "inbox" => "Built-in · All awake Threads (always first)".to_string(),
+            "accounts" => "Built-in · One tab per Account".to_string(),
+            _ => "Built-in".to_string(),
+        };
+    }
+    let mut parts = Vec::new();
+    if let Some(ref from) = entry.from {
+        parts.push(format!("from {}", from.to_csv()));
+    }
+    if let Some(ref acct) = entry.account {
+        parts.push(format!("account {acct}"));
+    }
+    if let Some(ref lbl) = entry.label {
+        parts.push(format!("label {}", lbl.to_csv()));
+    }
+    match entry.newsletter {
+        Some(true) => parts.push("newsletters only".to_string()),
+        Some(false) => parts.push("exclude newsletters".to_string()),
+        None => {}
+    }
+    match entry.vip {
+        Some(true) => parts.push("VIP only".to_string()),
+        Some(false) => parts.push("exclude VIP".to_string()),
+        None => {}
+    }
+    if parts.is_empty() {
+        "All awake Threads".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn action_pill(
+    key: String,
+    label: &str,
+    a11y: String,
+    enabled: bool,
+    palette: &ThemePalette,
+    note_style: TextStyle,
+    on_press: impl Fn(&mut NormieApp) + 'static,
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .px(8.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(palette.well)
+        .border(1.0, palette.line)
+        .child(
+            text(label)
+                .font(note_style)
+                .color(if enabled { palette.fg } else { palette.fg3 }),
+        );
+    if enabled {
+        btn = btn.on_press(on_press);
+    }
+    btn
+}
+
+fn field_input(
+    key: &'static str,
+    edit: &TextEdit,
+    placeholder: &'static str,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    selector: fn(&mut NormieApp) -> &mut TextEdit,
+) -> El {
+    text_input(edit, body_style)
+        .key(key)
+        .label(placeholder)
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .radius(6.0)
+        .fill(palette.well)
+        .border(1.0, palette.line2)
+        .color(palette.fg)
+        .placeholder(placeholder, palette.fg3)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit(selector)
+}
+
+fn splits_tab(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let mut list_col = col()
+        .key("settings-splits-list")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("Splits").font(heading_style).color(palette.fg))
+                        .child(
+                            text("Tabs over the Unified Inbox, saved to splits.json.")
+                                .font(note_style)
+                                .color(palette.fg3),
+                        ),
+                )
+                .child(action_pill(
+                    "split-new-btn".to_string(),
+                    "+ New Split",
+                    "New Split".to_string(),
+                    true,
+                    palette,
+                    label_style,
+                    |app| {
+                        app.split_editor.reset();
+                    },
+                )),
+        );
+
+    let min_movable = usize::from(state.split_entries.first().is_some_and(|e| e.id == "inbox"));
+    let last_idx = state.split_entries.len().saturating_sub(1);
+
+    for (idx, entry) in state.split_entries.iter().enumerate() {
+        let id = entry.id.clone();
+        let display_name = entry
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| SplitEntry::default_name_for(&entry.id).to_string());
+        let is_inbox = entry.id == "inbox";
+        let can_up = !is_inbox && idx > min_movable;
+        let can_down = !is_inbox && idx < last_idx;
+        let can_delete = !is_inbox;
+        let is_editing = state.split_editor.editing_id.as_deref() == Some(entry.id.as_str());
+        let notify_on = entry.notify.unwrap_or(entry.id == "important");
+
+        let mut meta = describe_split_entry(entry);
+        if notify_on {
+            meta.push_str(" · Notify");
+        }
+
+        let id_up = id.clone();
+        let id_down = id.clone();
+        let entry_edit = entry.clone();
+        let id_del = id.clone();
+
+        list_col = list_col.child(
+            row()
+                .key(format!("split-row-{id}"))
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(10.0)
+                .radius(8.0)
+                .center_y()
+                .justify_between()
+                .fill(if is_editing {
+                    palette.sel
+                } else {
+                    palette.paper
+                })
+                .border(
+                    1.0,
+                    if is_editing {
+                        palette.accent
+                    } else {
+                        palette.line
+                    },
+                )
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .child(
+                            text(display_name.clone())
+                                .font(label_style)
+                                .color(palette.fg),
+                        )
+                        .child(text(meta).font(note_style).color(palette.fg3)),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(action_pill(
+                            format!("split-up-{id}"),
+                            "↑",
+                            format!("Move {display_name} up"),
+                            can_up,
+                            palette,
+                            note_style,
+                            move |app| {
+                                app.move_split(&id_up, -1);
+                            },
+                        ))
+                        .child(action_pill(
+                            format!("split-down-{id}"),
+                            "↓",
+                            format!("Move {display_name} down"),
+                            can_down,
+                            palette,
+                            note_style,
+                            move |app| {
+                                app.move_split(&id_down, 1);
+                            },
+                        ))
+                        .child(action_pill(
+                            format!("split-edit-{id}"),
+                            "Edit",
+                            format!("Edit {display_name}"),
+                            true,
+                            palette,
+                            note_style,
+                            move |app| {
+                                app.split_editor.load_entry(&entry_edit);
+                            },
+                        ))
+                        .child(action_pill(
+                            format!("split-delete-{id}"),
+                            "Delete",
+                            format!("Delete {display_name}"),
+                            can_delete,
+                            palette,
+                            note_style,
+                            move |app| {
+                                if app.split_editor.editing_id.as_deref() == Some(id_del.as_str()) {
+                                    app.split_editor.reset();
+                                }
+                                app.delete_split(&id_del);
+                            },
+                        )),
+                ),
+        );
+    }
+
+    list_col = list_col.child(
+        row()
+            .key("split-row-snoozed")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(8.0)
+            .center_y()
+            .justify_between()
+            .fill(palette.paper)
+            .border(1.0, palette.line)
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(text("Snoozed").font(label_style).color(palette.fg2))
+                    .child(
+                        text("Built-in · Snoozed Threads (always last)")
+                            .font(note_style)
+                            .color(palette.fg3),
+                    ),
+            ),
+    );
+
+    let ed = &state.split_editor;
+    let is_editing_builtin = ed
+        .editing_id
+        .as_deref()
+        .is_some_and(SplitEntry::is_built_in_id);
+    let form_title = match &ed.editing_id {
+        Some(id) => format!("Edit Split ({id})"),
+        None => "Create Split".to_string(),
+    };
+
+    let mut form = col()
+        .key("settings-split-form")
+        .w(360.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line)
+        .child(text(form_title).font(heading_style).color(palette.fg))
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Name").font(note_style).color(palette.fg2))
+                .child(field_input(
+                    "split-form-name",
+                    &ed.name,
+                    "Work, Clients, Travel…",
+                    palette,
+                    body_style,
+                    |app| &mut app.split_editor.name,
+                )),
+        );
+
+    if !is_editing_builtin {
+        form = form
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(
+                        text("From (sender addresses or @domains, comma-separated)")
+                            .font(note_style)
+                            .color(palette.fg2),
+                    )
+                    .child(field_input(
+                        "split-form-from",
+                        &ed.from,
+                        "@acme.com, boss@elsewhere.com",
+                        palette,
+                        body_style,
+                        |app| &mut app.split_editor.from,
+                    )),
+            )
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(
+                        text("Label (Label names, comma-separated)")
+                            .font(note_style)
+                            .color(palette.fg2),
+                    )
+                    .child(field_input(
+                        "split-form-label",
+                        &ed.label,
+                        "Receipts, Travel",
+                        palette,
+                        body_style,
+                        |app| &mut app.split_editor.label,
+                    )),
+            );
+
+        if !state.accounts.is_empty() {
+            let mut acct_bar = row().key("split-form-account").flex_wrap().gap(6.0);
+            let any_acct = ed.account.is_none();
+            acct_bar = acct_bar.child(
+                action_pill(
+                    "split-form-account-any".to_string(),
+                    "Any Account",
+                    "Any Account".to_string(),
+                    true,
+                    palette,
+                    note_style,
+                    |app| {
+                        app.split_editor.account = None;
+                    },
+                )
+                .fill(if any_acct { palette.sel } else { palette.well }),
+            );
+
+            for acct in &state.accounts {
+                let selected = ed.account.as_deref() == Some(acct.id.as_str())
+                    || ed.account.as_deref() == Some(acct.email.as_str());
+                let acct_id = acct.id.clone();
+                let acct_email = acct.email.clone();
+                acct_bar = acct_bar.child(
+                    action_pill(
+                        format!("split-form-account-{}", acct.id),
+                        &acct.email,
+                        format!("Account {acct_email}"),
+                        true,
+                        palette,
+                        note_style,
+                        move |app| {
+                            app.split_editor.account = Some(acct_id.clone());
+                        },
+                    )
+                    .fill(if selected { palette.sel } else { palette.well }),
+                );
+            }
+            form = form.child(
+                col()
+                    .gap(4.0)
+                    .child(text("Account").font(note_style).color(palette.fg2))
+                    .child(acct_bar),
+            );
+        }
+
+        form = form
+            .child(setting_row(
+                "Newsletter",
+                None,
+                segmented(
+                    "split-form-newsletter",
+                    palette,
+                    [
+                        ("split-form-newsletter-any", "Any", TriRule::Any),
+                        ("split-form-newsletter-yes", "Only", TriRule::Only),
+                        ("split-form-newsletter-no", "Exclude", TriRule::Exclude),
+                    ],
+                    ed.newsletter,
+                    label_style,
+                    |app, _tx, val| {
+                        app.split_editor.newsletter = val;
+                    },
+                ),
+                palette,
+                body_style,
+                note_style,
+            ))
+            .child(setting_row(
+                "VIP",
+                None,
+                segmented(
+                    "split-form-vip",
+                    palette,
+                    [
+                        ("split-form-vip-any", "Any", TriRule::Any),
+                        ("split-form-vip-yes", "Only", TriRule::Only),
+                        ("split-form-vip-no", "Exclude", TriRule::Exclude),
+                    ],
+                    ed.vip,
+                    label_style,
+                    |app, _tx, val| {
+                        app.split_editor.vip = val;
+                    },
+                ),
+                palette,
+                body_style,
+                note_style,
+            ));
+    } else {
+        form = form.child(
+            text("Built-in Split rules are fixed; you can rename it or toggle notifications.")
+                .font(note_style)
+                .color(palette.fg3),
+        );
+    }
+
+    form = form.child(setting_row(
+        "Notify on new mail",
+        None,
+        switch_control(
+            "split-form-notify",
+            "Notify on new mail",
+            ed.notify,
+            palette,
+            |app, _tx| {
+                app.split_editor.notify = !app.split_editor.notify;
+            },
+        ),
+        palette,
+        body_style,
+        note_style,
+    ));
+
+    if let Some(ref err) = ed.error {
+        form = form.child(
+            text(err)
+                .key("split-form-error")
+                .font(note_style)
+                .color(palette.ansi[1]),
+        );
+    }
+
+    let save_label = if ed.editing_id.is_some() {
+        "Save Split"
+    } else {
+        "Create Split"
+    };
+    let mut form_actions = row().gap(8.0).child(
+        el().key("split-form-save")
+            .role("button")
+            .label(save_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(14.0)
+            .py(7.0)
+            .radius(6.0)
+            .fill(palette.accent)
+            .on_press(|app: &mut NormieApp| {
+                let res = app.split_editor.to_entry().and_then(|entry| {
+                    if let Some(orig) = app.split_editor.editing_id.clone() {
+                        app.update_split(&orig, entry)
+                    } else {
+                        app.create_split(entry)
+                    }
+                });
+                match res {
+                    Ok(()) => app.split_editor.reset(),
+                    Err(err) => app.split_editor.error = Some(err),
+                }
+            })
+            .child(text(save_label).font(label_style).color(palette.accent_fg)),
+    );
+    if ed.editing_id.is_some() {
+        form_actions = form_actions.child(action_pill(
+            "split-form-cancel".to_string(),
+            "Cancel",
+            "Cancel editing Split".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.split_editor.reset();
+            },
+        ));
+    }
+    form = form.child(form_actions);
+
+    let columns = row()
+        .w_full()
+        .gap(24.0)
+        .items_start()
+        .child(list_col)
+        .child(form);
+    let mut root = col().w_full().gap(16.0).child(columns);
+    if !state.split_problems.is_empty() {
+        root = root.child(
+            text(format!(
+                "splits.json notes: {}",
+                state.split_problems.join("; ")
+            ))
+            .font(note_style)
+            .color(palette.ansi[1]),
+        );
+    }
+    root
 }
 
 fn appearance_tab(
@@ -454,7 +1001,12 @@ fn appearance_tab(
         note_style,
     );
 
-    let theme_ids: Vec<String> = state.theme_list.themes.iter().map(|t| t.id.clone()).collect();
+    let theme_ids: Vec<String> = state
+        .theme_list
+        .themes
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
     let mut grid = row()
         .key("settings-theme-grid")
         .role("listbox")
@@ -504,7 +1056,11 @@ fn appearance_tab(
         );
     }
 
-    col().w_full().gap(28.0).child(look_section).child(theme_section)
+    col()
+        .w_full()
+        .gap(28.0)
+        .child(look_section)
+        .child(theme_section)
 }
 
 fn handle_theme_grid_key(
@@ -545,7 +1101,9 @@ fn setting_row(
     body_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
-    let mut left = col().gap(2.0).child(text(label).font(body_style).color(palette.fg));
+    let mut left = col()
+        .gap(2.0)
+        .child(text(label).font(body_style).color(palette.fg));
     if let Some(n) = note {
         left = left.child(text(n).font(note_style).color(palette.fg3));
     }
@@ -605,11 +1163,11 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
                     cb(app, tx, value);
                 })
-                .child(
-                    text(label)
-                        .font(label_style)
-                        .color(if selected { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text(label).font(label_style).color(if selected {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
     container
@@ -664,11 +1222,11 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
                     next.size = size;
                     app.set_appearance(next, Some(tx));
                 })
-                .child(
-                    text("A")
-                        .font(glyph_style)
-                        .color(if selected { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text("A").font(glyph_style).color(if selected {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
     container
@@ -693,7 +1251,11 @@ fn switch_control(
         .h(20.0)
         .padding(2.0)
         .radius(10.0)
-        .fill(if checked { palette.accent } else { palette.line2 })
+        .fill(if checked {
+            palette.accent
+        } else {
+            palette.line2
+        })
         .on_press_tx(on_toggle)
         .child(
             el().ml(thumb_offset)
@@ -864,7 +1426,11 @@ fn draw_mini_variant(
         let ry = rows_top + r as f32 * (row_h + row_gap);
         if r == 0 {
             shape = emit_poly(shape, &rect_poly(pad, ry, inner_w, row_h), p.sel);
-            shape = emit_poly(shape, &circle_poly(pad + 7.0, ry + row_h * 0.5, 2.0, 8), p.accent);
+            shape = emit_poly(
+                shape,
+                &circle_poly(pad + 7.0, ry + row_h * 0.5, 2.0, 8),
+                p.accent,
+            );
         }
         let from_x = pad + 14.0;
         let from_w = (inner_w - 18.0) * 0.26;
@@ -873,7 +1439,11 @@ fn draw_mini_variant(
 
         let subj_x = from_x + from_w + 5.0;
         let avail_subj = (pad + inner_w - 5.0 - subj_x).max(4.0);
-        let subj_w = if r == 2 { avail_subj * 0.45 } else { avail_subj };
+        let subj_w = if r == 2 {
+            avail_subj * 0.45
+        } else {
+            avail_subj
+        };
         shape = emit_poly(shape, &rect_poly(subj_x, bar_y, subj_w, 4.0), p.fg3);
     }
 

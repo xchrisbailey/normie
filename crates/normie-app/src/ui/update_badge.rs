@@ -86,7 +86,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
                     app.install_or_download_update(Some(tx));
                 })
                 .child(
-                    text("Restart to Update")
+                    text("Update")
                         .font(badge_style)
                         .color(palette.accent),
                 ),

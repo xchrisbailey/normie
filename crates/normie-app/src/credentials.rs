@@ -79,6 +79,7 @@ impl CredentialStore for RuneCredentialStore {
 #[derive(Debug, Default)]
 pub struct StartupAccounts {
     pub accounts: Vec<Account>,
+    pub records: Vec<AccountRecord>,
     pub report: MigrationReport,
     pub sign_in_errors: BTreeMap<AccountId, String>,
 }
@@ -97,6 +98,7 @@ pub fn load_startup_accounts(user_data_dir: &Path, store: &dyn CredentialStore) 
             }
             StartupAccounts {
                 accounts,
+                records,
                 report,
                 sign_in_errors,
             }

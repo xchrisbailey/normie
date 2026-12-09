@@ -145,7 +145,10 @@ fn saves_settings_atomically_and_preserves_extra_fields_and_electron_migration()
     // Preserved unrelated keys and left no temp files behind
     let raw: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(raw.get("openAtLogin").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        raw.get("openAtLogin").and_then(|v| v.as_bool()),
+        Some(false)
+    );
     let entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
