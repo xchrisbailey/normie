@@ -1,7 +1,9 @@
 //! Per-`Account` background Tokio sync + `IDLE` loop (`src/core/sync-engine.ts` parity).
 
 use crate::mime::extract_text;
-use crate::provider::{AsyncMailProvider, ChangesOptions, SyncError};
+use crate::provider::{
+    AsyncMailProvider, ChangesOptions, ServerQuery, SyncError, search_server_with_async_provider,
+};
 use normie_core::domain::{
     AccountId, AccountKind, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole, PendingStatus,
     RemoteHeader, SNOOZED_LABEL,
@@ -470,6 +472,38 @@ impl SyncEngine {
                 Err(err)
             }
         }
+    }
+
+    /// Searches the server on demand for older or un-synced messages matching `query`, persists
+    /// them into `Store`, and returns the number of newly fetched messages.
+    pub async fn search_server(&self, query: &ServerQuery) -> Result<usize, SyncError> {
+        if query.is_empty() {
+            return Ok(0);
+        }
+        let cached_boxes = {
+            let meta = self.state.lock().await;
+            meta.mailboxes.clone()
+        };
+        let outcome = {
+            let mut prov = self.provider.lock().await;
+            let boxes = if cached_boxes.is_empty() {
+                prov.list_mailboxes().await?
+            } else {
+                cached_boxes
+            };
+            search_server_with_async_provider(
+                prov.as_mut(),
+                &self.cfg.account_id,
+                &boxes,
+                &self.store,
+                query,
+            )
+            .await?
+        };
+        if outcome.inbox_changed {
+            self.emit_inbox_changed();
+        }
+        Ok(outcome.fetched)
     }
 
     async fn sync_all_mailboxes(&self) -> Result<usize, SyncError> {

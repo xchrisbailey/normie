@@ -4,7 +4,7 @@ use normie_sync::imap_provider::{
     ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider, default_tls_config,
 };
 use normie_sync::mock_imap::MockImapServer;
-use normie_sync::provider::AsyncMailProvider;
+use normie_sync::provider::{AsyncMailProvider, server_query};
 use normie_sync::sync_engine::{AccountSyncStatus, SyncEngine, SyncEngineConfig, SyncObserver};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -912,4 +912,183 @@ async fn generic_imap_discovers_fallback_roles_creates_missing_archive_and_uses_
             .any(|c| c.contains("CREATE") && c.contains("Archive"))
     );
     assert!(cmds.iter().any(|c| c.contains("UID MOVE")));
+}
+
+#[tokio::test]
+async fn server_search_uses_x_gm_raw_on_gmail_and_pulls_older_archived_mail_into_sqlite() {
+    let server = MockImapServer::start_gmail().await.unwrap();
+    let now = now_ms();
+    let old_ms = now - 150 * 86_400_000; // 150 days old -> outside 90-day sync window
+
+    // Recent message inside sync window
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            sample_rfc5322(
+                "Ada Lovelace <ada@example.com>",
+                "me@gmail.com",
+                "Recent Phoenix Sync",
+                "Tue, 08 Dec 2026 12:00:00 +0000",
+                "<recent-phx@example.com>",
+                "Current sprint notes.",
+            ),
+            vec!["\\Seen".to_string()],
+            vec!["\\Inbox".to_string()],
+            Some(5001),
+            now - 3_600_000,
+        )
+        .await;
+
+    // Older archived message outside 90-day sync window
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            sample_rfc5322(
+                "Ada Lovelace <ada@example.com>",
+                "me@gmail.com",
+                "2025 Charter",
+                "Mon, 01 Jun 2025 10:00:00 +0000",
+                "<old-phx@example.com>",
+                "Historical project phoenix archive.",
+            ),
+            vec![],
+            vec!["Archive".to_string()],
+            Some(5002),
+            old_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "gmail:me@gmail.com";
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@gmail.com".to_string(),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id, AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    // Only the recent message is in SQLite before server search
+    assert_eq!(store.search("from:ada phoenix", None, 20).unwrap().len(), 1);
+
+    let sq = server_query("from:ada phoenix").unwrap();
+    let fetched = engine.search_server(&sq).await.unwrap();
+    assert_eq!(fetched, 1);
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        cmds.iter().any(|c| c.contains("X-GM-RAW")),
+        "expected Gmail X-GM-RAW command, got: {cmds:?}"
+    );
+
+    // Local search now merges the older archived Thread pulled from server
+    let merged = store.search("from:ada phoenix", None, 20).unwrap();
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().any(|r| r.thread_key == "5002"));
+    assert!(merged.iter().any(|r| r.thread_key == "5001"));
+}
+
+#[tokio::test]
+async fn server_search_uses_standard_uid_search_on_generic_imap_and_merges_older_mail() {
+    let server = MockImapServer::start_icloud().await.unwrap();
+    let now = now_ms();
+    let old_ms = 1_735_689_600_000; // 2025-01-01T00:00:00Z, well before 90-day window
+
+    server
+        .deliver_message(
+            "INBOX",
+            sample_rfc5322(
+                "Grace Hopper <grace@example.com>",
+                "me@icloud.com",
+                "Recent Compiler Note",
+                "Tue, 08 Dec 2026 12:00:00 +0000",
+                "<ic-new@example.com>",
+                "Recent body.",
+            ),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            now - 3_600_000,
+        )
+        .await;
+
+    server
+        .deliver_message(
+            "Archive",
+            sample_rfc5322(
+                "Grace Hopper <grace@example.com>",
+                "me@icloud.com",
+                "Legacy COBOL Report",
+                "Wed, 01 Jan 2025 12:00:00 +0000",
+                "<ic-old@example.com>",
+                "Deep archive COBOL analysis.",
+            ),
+            vec![],
+            vec![],
+            None,
+            old_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@icloud.com";
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@icloud.com".to_string(),
+        auth: ImapAuth::Password("pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let mut provider = ImapProvider::new(cfg);
+    provider.connect().await.unwrap();
+    store
+        .upsert_account(acct_id, AccountKind::Imap, "me@icloud.com")
+        .unwrap();
+
+    let sq = server_query("from:grace subject:COBOL is:unread before:2025-06-01").unwrap();
+    let fetched = provider.search_server(acct_id, &store, &sq).await.unwrap();
+    assert_eq!(fetched, 1);
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        !cmds.iter().any(|c| c.contains("X-GM-RAW")),
+        "generic IMAP must not send X-GM-RAW, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| {
+            c.contains("UID SEARCH")
+                && c.contains("FROM")
+                && c.contains("SUBJECT")
+                && c.contains("UNSEEN")
+                && c.contains("BEFORE")
+        }),
+        "expected structured IMAP UID SEARCH command, got: {cmds:?}"
+    );
+
+    let results = store
+        .search(
+            "from:grace subject:COBOL is:unread before:2025-06-01",
+            None,
+            20,
+        )
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].subject, "Legacy COBOL Report");
+    assert!(results[0].snippet.contains("Deep archive COBOL analysis"));
 }

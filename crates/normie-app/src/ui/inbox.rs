@@ -25,7 +25,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     tools = tools.child(sync_badge::view(state, palette, label_style));
     if show_hints {
         tools = tools.child(
-            text("j/k move · Tab/] split · 0-9 acct · ⌘K")
+            text("j/k move · / search · Tab/] split · ⌘K")
                 .key("key-hints")
                 .font(mono_style)
                 .color(palette.fg3),

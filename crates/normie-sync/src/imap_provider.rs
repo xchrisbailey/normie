@@ -13,6 +13,7 @@ use normie_core::domain::{
     Address, Caps, ChangeSet, FlagChange, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage,
     RemoteHeader, SyncState,
 };
+use normie_core::search::SearchField;
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -643,14 +644,10 @@ impl AsyncMailProvider for ImapProvider {
     }
 
     async fn search(&mut self, mailbox: &str, query: &ServerQuery) -> Result<Vec<u32>, SyncError> {
-        self.open_mailbox(mailbox, false).await?;
-        let gmail = self.caps.labels;
-        let escaped = query.raw.replace('\\', "\\\\").replace('"', "\\\"");
-        let imap_query = if gmail {
-            format!("X-GM-RAW \"{escaped}\"")
-        } else {
-            format!("TEXT \"{escaped}\"")
+        let Some(imap_query) = build_imap_search_criteria(query, self.caps.labels) else {
+            return Ok(Vec::new());
         };
+        self.open_mailbox(mailbox, false).await?;
         let session = self.session_mut()?;
         let set = session
             .uid_search(&imap_query)
@@ -871,6 +868,58 @@ fn format_imap_flag_or_label(s: &str) -> String {
     } else {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     }
+}
+
+fn quote_imap_search_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Builds an IMAP `UID SEARCH` criteria string from a [`ServerQuery`].
+///
+/// Uses `X-GM-RAW` on Gmail (`gmail == true`) and standard RFC 3501 keys (`FROM`, `TO`,
+/// `SUBJECT`, `TEXT`, `UNSEEN`/`SEEN`, `FLAGGED`/`UNFLAGGED`, `SINCE`, `BEFORE`) elsewhere.
+pub fn build_imap_search_criteria(query: &ServerQuery, gmail: bool) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    if gmail {
+        let raw = query.raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        return Some(format!("X-GM-RAW {}", quote_imap_search_str(raw)));
+    }
+
+    let mut parts = Vec::new();
+    for term in &query.terms {
+        let q = quote_imap_search_str(&term.text);
+        match term.field {
+            Some(SearchField::From) => parts.push(format!("FROM {q}")),
+            Some(SearchField::To) => parts.push(format!("TO {q}")),
+            Some(SearchField::Subject) => parts.push(format!("SUBJECT {q}")),
+            None => parts.push(format!("TEXT {q}")),
+        }
+    }
+    match query.unread {
+        Some(true) => parts.push("UNSEEN".to_string()),
+        Some(false) => parts.push("SEEN".to_string()),
+        None => {}
+    }
+    match query.starred {
+        Some(true) => parts.push("FLAGGED".to_string()),
+        Some(false) => parts.push("UNFLAGGED".to_string()),
+        None => {}
+    }
+    if let Some(after_ms) = query.after_ms {
+        parts.push(format!("SINCE {}", format_imap_search_date(after_ms)));
+    }
+    if let Some(before_ms) = query.before_ms {
+        parts.push(format!("BEFORE {}", format_imap_search_date(before_ms)));
+    }
+    if parts.is_empty() {
+        parts.push("ALL".to_string());
+    }
+    Some(parts.join(" "))
 }
 
 fn format_imap_search_date(ms: i64) -> String {

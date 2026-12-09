@@ -19,7 +19,7 @@ use normie_sync::accounts::AccountManager;
 use normie_sync::oauth::GoogleClientConfig;
 use normie_sync::provider::{FakeMailProvider, MailProvider};
 use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerHandle};
-use normie_sync::sync_engine::{SyncEngineConfig, SyncObserver};
+use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
 use rune::{App, AppHandle};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -150,7 +150,12 @@ fn main() -> ExitCode {
         None
     };
 
-    let (sync_rt, outbox_notifier, _sched_handle) = if !inputs.use_fake {
+    let BackgroundSync {
+        rt: sync_rt,
+        outbox_notifier,
+        sched_handle: _sched_handle,
+        engines,
+    } = if !inputs.use_fake {
         spawn_background_sync(
             &startup_accounts.records,
             account_manager.as_ref(),
@@ -158,8 +163,49 @@ fn main() -> ExitCode {
             handle.clone(),
         )
     } else {
-        (None, None, None)
+        BackgroundSync::default()
     };
+    let server_searcher = sync_rt.as_ref().and_then(|rt| {
+        if engines.is_empty() {
+            return None;
+        }
+        let rt_handle = rt.handle().clone();
+        let engines = engines.clone();
+        let app_handle = handle.clone();
+        let cb: normie_app::app::ServerSearchCallback =
+            Arc::new(move |query, account_filter, generation| {
+                let engines = engines.clone();
+                let app_handle = app_handle.clone();
+                rt_handle.spawn(async move {
+                    let mut total = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for engine in &engines {
+                        if account_filter
+                            .as_deref()
+                            .is_some_and(|want| want != engine.account_id())
+                        {
+                            continue;
+                        }
+                        match engine.search_server(&query).await {
+                            Ok(n) => total += n,
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    let result = match first_err {
+                        Some(err) if total == 0 => Err(err),
+                        _ => Ok(total),
+                    };
+                    app_handle.update(move |app, _| {
+                        app.finish_server_search(generation, result);
+                    });
+                });
+            });
+        Some(cb)
+    });
 
     let replay_requester = account_manager.as_ref().map(|mgr| {
         let mgr_req = mgr.clone();
@@ -195,6 +241,9 @@ fn main() -> ExitCode {
         if let Some(rt) = sync_rt {
             normie = normie.with_sync_runtime(rt);
         }
+        if let Some(cb) = server_searcher {
+            normie = normie.with_server_searcher(cb);
+        }
         if let Some(notifier) = outbox_notifier {
             normie = normie.with_outbox_notifier(notifier);
         }
@@ -209,16 +258,20 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(Default)]
+struct BackgroundSync {
+    rt: Option<Arc<tokio::runtime::Runtime>>,
+    outbox_notifier: Option<Arc<Notify>>,
+    sched_handle: Option<SchedulerHandle>,
+    engines: Vec<Arc<SyncEngine>>,
+}
+
 fn spawn_background_sync(
     records: &[AccountRecord],
     account_manager: Option<&AccountManager>,
     store: &Store,
     app_handle: AppHandle<NormieApp>,
-) -> (
-    Option<Arc<tokio::runtime::Runtime>>,
-    Option<Arc<Notify>>,
-    Option<SchedulerHandle>,
-) {
+) -> BackgroundSync {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -228,11 +281,12 @@ fn spawn_background_sync(
         Ok(rt) => Arc::new(rt),
         Err(err) => {
             eprintln!("normie: failed to start sync runtime: {err}");
-            return (None, None, None);
+            return BackgroundSync::default();
         }
     };
 
     let smtp_router = Arc::new(MapSmtpRouter::new());
+    let mut engines = Vec::new();
     if let Some(mgr) = account_manager {
         mgr.set_smtp_router(Arc::clone(&smtp_router));
         let google_client = GoogleClientConfig::load_default().ok();
@@ -274,12 +328,14 @@ fn spawn_background_sync(
                 }),
             };
 
-            let _ = rt.block_on(mgr.start_sync_for_record(
+            if let Ok(engine) = rt.block_on(mgr.start_sync_for_record(
                 rec,
                 eng_cfg,
                 observer,
                 google_client.clone(),
-            ));
+            )) {
+                engines.push(engine);
+            }
         }
     }
 
@@ -297,5 +353,10 @@ fn spawn_background_sync(
     let sched_handle = scheduler.spawn();
     let notifier = sched_handle.notifier();
 
-    (Some(rt), Some(notifier), Some(sched_handle))
+    BackgroundSync {
+        rt: Some(rt),
+        outbox_notifier: Some(notifier),
+        sched_handle: Some(sched_handle),
+        engines,
+    }
 }
