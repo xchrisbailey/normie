@@ -1,4 +1,6 @@
-use normie_core::domain::{AccountKind, OutboxState};
+use normie_core::domain::{
+    AccountKind, Address, OutboxState, OutgoingMessage, format_addresses, parse_addresses,
+};
 use normie_core::store::migrations::{MIGRATIONS, SchemaError};
 use normie_core::store::{Store, StoreConfig, StoreError};
 use rusqlite::{Connection, params};
@@ -300,6 +302,132 @@ fn migrates_v1_database_forward_to_v20_and_triggers_fts5() {
             Ok(())
         })
         .unwrap();
+
+    store.close().unwrap();
+}
+
+#[test]
+fn parses_and_formats_address_lists_with_quotes_and_display_names() {
+    let parsed = parse_addresses(
+        r#""Ada, Lovelace" <ada@example.com>, grace@example.com; Bob <bob@example.com>, bad-addr"#,
+    );
+    assert_eq!(
+        parsed.addresses,
+        vec![
+            Address {
+                name: Some("Ada, Lovelace".to_string()),
+                address: "ada@example.com".to_string(),
+            },
+            Address {
+                name: None,
+                address: "grace@example.com".to_string(),
+            },
+            Address {
+                name: Some("Bob".to_string()),
+                address: "bob@example.com".to_string(),
+            },
+        ]
+    );
+    assert_eq!(parsed.invalid, vec!["bad-addr"]);
+    assert_eq!(
+        format_addresses(&parsed.addresses),
+        r#""Ada, Lovelace" <ada@example.com>, grace@example.com, Bob <bob@example.com>"#
+    );
+}
+
+#[test]
+fn outbox_enqueue_list_cancel_sending_fail_and_sent_lifecycle() {
+    let db = TempDb::new("outbox_lifecycle");
+    let store = Store::open(db.path()).unwrap();
+
+    let msg = OutgoingMessage {
+        account_id: "gmail:me@example.com".to_string(),
+        from: Address {
+            name: Some("Me".to_string()),
+            address: "me@example.com".to_string(),
+        },
+        to: vec![Address {
+            name: Some("Alice".to_string()),
+            address: "alice@example.com".to_string(),
+        }],
+        cc: vec![Address {
+            name: None,
+            address: "cc@example.com".to_string(),
+        }],
+        bcc: vec![Address {
+            name: None,
+            address: "secret@example.com".to_string(),
+        }],
+        subject: "Hello".to_string(),
+        body: "Body **markdown**".to_string(),
+        in_reply_to: Some("<orig@example.com>".to_string()),
+        references: Some(vec!["<orig@example.com>".to_string()]),
+        attachments: Vec::new(),
+        remind_at: None,
+    };
+
+    let id1 = store
+        .enqueue_outbox(&msg, "<m1@example.com>", 5_000, 1_000)
+        .unwrap();
+    let id2 = store
+        .enqueue_outbox(&msg, "<m2@example.com>", 3_000, 1_000)
+        .unwrap();
+
+    let list = store.list_outbox().unwrap();
+    assert_eq!(list.len(), 2);
+    // Ordered by send_at ASC
+    assert_eq!(list[0].id, id2);
+    assert_eq!(list[0].send_at, 3_000);
+    assert_eq!(list[0].state, OutboxState::Queued);
+    assert_eq!(list[0].message.bcc.len(), 1);
+    assert_eq!(list[1].id, id1);
+
+    assert_eq!(store.next_outbox_send_at().unwrap(), Some(3_000));
+
+    // Cancel id2 while queued -> returns original OutgoingMessage and removes row
+    let cancelled = store.cancel_outbox_item(id2).unwrap();
+    assert_eq!(cancelled.as_ref(), Some(&msg));
+    assert_eq!(store.cancel_outbox_item(id2).unwrap(), None);
+    assert_eq!(store.next_outbox_send_at().unwrap(), Some(5_000));
+
+    // Transition id1 to sending -> cannot be cancelled while sending
+    assert!(store.mark_outbox_sending(id1).unwrap());
+    assert!(!store.mark_outbox_sending(id1).unwrap());
+    assert_eq!(store.cancel_outbox_item(id1).unwrap(), None);
+
+    // Transient failure keeps it queued with last_error until max_attempts
+    let permanent_fail = store
+        .mark_outbox_failed(id1, "451 temporary", false, 3)
+        .unwrap();
+    assert!(!permanent_fail);
+    let after_transient = store.list_outbox().unwrap();
+    assert_eq!(after_transient[0].state, OutboxState::Queued);
+    assert_eq!(after_transient[0].attempts, 1);
+    assert_eq!(
+        after_transient[0].last_error.as_deref(),
+        Some("451 temporary")
+    );
+
+    // Permanent failure marks state = failed, which CAN be cancelled/reopened by user
+    assert!(store.mark_outbox_sending(id1).unwrap());
+    let permanent_fail = store
+        .mark_outbox_failed(id1, "550 user unknown", true, 3)
+        .unwrap();
+    assert!(permanent_fail);
+    let after_perm = store.list_outbox().unwrap();
+    assert_eq!(after_perm[0].state, OutboxState::Failed);
+
+    // Enqueue another and mark sent -> deletes it
+    let id3 = store
+        .enqueue_outbox(&msg, "<m3@example.com>", 6_000, 1_500)
+        .unwrap();
+    assert!(store.mark_outbox_sending(id3).unwrap());
+    store.mark_outbox_sent(id3).unwrap();
+    assert!(!store.list_outbox().unwrap().iter().any(|i| i.id == id3));
+
+    // Failed item can be cancelled and reopened
+    assert_eq!(store.cancel_outbox_item(id1).unwrap(), Some(msg));
+    assert!(store.list_outbox().unwrap().is_empty());
 
     store.close().unwrap();
 }
