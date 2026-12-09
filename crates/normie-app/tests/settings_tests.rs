@@ -226,3 +226,150 @@ fn live_watcher_reloads_settings_and_user_themes_into_normie_app() {
     assert_eq!(app.active_theme(true).theme.id, "sunrise");
     assert_eq!(app.active_theme(true).theme.theme_type, ThemeType::Light);
 }
+
+#[test]
+fn live_watcher_reloads_snippets_json_into_normie_app() {
+    use normie_core::snippets::Snippet;
+    use normie_core::snippets::save_snippets_atomic;
+    use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempAppDir::new();
+    let snippets_path = tmp.dir.join("snippets.json");
+    let store = Store::open(&tmp.db).unwrap();
+    let mut app = NormieApp::with_config(
+        store,
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::System,
+        "normie".to_string(),
+        Some(tmp.settings_path.clone()),
+        tmp.themes_dir.clone(),
+    )
+    .unwrap()
+    .with_snippets_path(snippets_path.clone());
+
+    assert!(app.snippets.is_empty());
+
+    let received: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_cb = Arc::clone(&received);
+    let _watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+        received_cb.lock().unwrap().extend(batch);
+    })
+    .unwrap();
+
+    save_snippets_atomic(
+        &snippets_path,
+        &[Snippet {
+            trigger: "thanks".to_string(),
+            name: "Thanks".to_string(),
+            text: "Thanks so much!".to_string(),
+        }],
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let batch: Vec<WatchEvent> = received.lock().unwrap().drain(..).collect();
+        if !batch.is_empty() {
+            app.apply_watch_events(&batch, None);
+        }
+        if app.snippets.iter().any(|s| s.trigger == "thanks") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(app.snippets.len(), 1);
+    assert_eq!(app.snippets[0].text, "Thanks so much!");
+}
+
+#[test]
+fn settings_snippets_section_creates_edits_and_deletes_snippets() {
+    use normie_core::snippets::load_snippets_file;
+
+    let tmp = TempAppDir::new();
+    let snippets_path = tmp.dir.join("snippets.json");
+    let store = Store::open(&tmp.db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+    let snippets_path_init = snippets_path.clone();
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init NormieApp")
+            .with_snippets_path(snippets_path_init)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    click_key(&mut rt, "settings-open-btn");
+    click_key(&mut rt, "settings-tab-mail");
+    assert!(rt.find("settings-snippets-section").is_some());
+
+    // Create a snippet
+    click_key(&mut rt, "snippet-form-trigger");
+    for ch in "thanks".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "snippet-form-name");
+    for ch in "Thank you".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "snippet-form-text");
+    for ch in "Thanks so much!".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "snippet-form-save");
+    assert!(rt.find("snippet-row-thanks").is_some());
+    assert_eq!(rt.state.snippets.len(), 1);
+    assert_eq!(load_snippets_file(&snippets_path).snippets.len(), 1);
+
+    // Edit the snippet
+    click_key(&mut rt, "snippet-edit-thanks");
+    click_key(&mut rt, "snippet-form-text");
+    rt.key(KeyEvent {
+        key: Key::Text("!".to_string()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "snippet-form-save");
+    assert_eq!(rt.state.snippets[0].text, "Thanks so much!!");
+
+    // Delete the snippet
+    click_key(&mut rt, "snippet-delete-thanks");
+    assert!(rt.find("snippet-row-thanks").is_none());
+    assert!(rt.state.snippets.is_empty());
+    assert!(load_snippets_file(&snippets_path).snippets.is_empty());
+}

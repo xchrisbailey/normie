@@ -16,9 +16,11 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
+use normie_core::snippets::load_snippets_file;
 use normie_core::splits::load_splits_file;
 use normie_core::store::{MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
+use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use normie_sync::accounts::AccountManager;
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
@@ -345,10 +347,12 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
     let splits_path = tmp.dir.join("splits.json");
+    let snippets_path = tmp.dir.join("snippets.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
     let init_splits_path = splits_path.clone();
+    let init_snippets_path = snippets_path.clone();
     let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
@@ -434,6 +438,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 },
             ])
             .with_splits_path(init_splits_path)
+            .with_snippets_path(init_snippets_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
             .with_attachment_service(smoke_att_service)
@@ -1289,8 +1294,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .composer
         .as_ref()
         .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
-    if restored.to.text != "alice@example.com"
-        || restored.bcc.text != "secret@example.com"
+    if restored.to.formatted() != "alice@example.com"
+        || restored.bcc.formatted() != "secret@example.com"
         || restored.subject.text != "Smoke Subject"
         || restored.body.text != "Hello **smoke**"
     {
@@ -1301,10 +1306,135 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Escape must close Composer".to_string());
     }
 
+    // Contacts autocomplete on To chips: "gra" -> Tab inserts Grace Hopper chip; Backspace removes it.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to for autocomplete: {e}"))?;
+    for ch in "gra".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("composer-suggestions").is_none() || rt.find("composer-suggestion-0").is_none() {
+        return Err("typing 'gra' in To must show SQLite contact suggestions".to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .and_then(|c| c.to.chips.first())
+        .map(|a| a.address.as_str())
+        != Some("grace@example.com")
+        || rt.find("composer-to-chip-0").is_none()
+    {
+        return Err("Tab on contact suggestion must insert Grace Hopper address chip".to_string());
+    }
+    send_key(&mut rt, Key::Backspace);
+    if !rt
+        .state
+        .composer
+        .as_ref()
+        .is_some_and(|c| c.to.chips.is_empty())
+    {
+        return Err("Backspace on empty address input must remove the last chip".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Snippets live-reload from snippets.json via ConfigWatcher + Settings Mail tab + Composer expansion.
+    let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let watch_cb = Arc::clone(&watch_events);
+    let _smoke_watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+        if let Ok(mut g) = watch_cb.lock() {
+            g.extend(batch);
+        }
+    })
+    .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
+    std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+        .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+    let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < watch_deadline {
+        let batch: Vec<WatchEvent> = watch_events
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            rt.state.apply_watch_events(&batch, None);
+            rt.frame(1.0 / 60.0);
+        }
+        if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+        return Err("ConfigWatcher did not live-reload snippets.json into NormieApp".to_string());
+    }
+
+    // Create a second snippet in Settings -> Mail -> Snippets.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Snippets: {e}"))?;
+    rt.try_click("settings-tab-mail")
+        .map_err(|e| format!("open Mail settings tab: {e}"))?;
+    if rt.find("snippet-row-thanks").is_none() {
+        return Err("live-reloaded snippet missing from Settings Mail tab".to_string());
+    }
+    rt.try_click("snippet-form-trigger")
+        .map_err(|e| format!("focus snippet-form-trigger: {e}"))?;
+    for ch in "sig".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-name")
+        .map_err(|e| format!("focus snippet-form-name: {e}"))?;
+    for ch in "Signature".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-text")
+        .map_err(|e| format!("focus snippet-form-text: {e}"))?;
+    for ch in " — Normie".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-save")
+        .map_err(|e| format!("save snippet in Settings: {e}"))?;
+    if rt.find("snippet-row-sig").is_none() {
+        return Err("created 'sig' snippet missing from Settings list".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Expand ';thanks' via Tab and insert 'sig' via Composer Snippet picker.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body for snippets: {e}"))?;
+    for ch in "Great work. ;thanks".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much!")
+    {
+        return Err("';thanks' + Tab did not expand snippet in Composer body".to_string());
+    }
+    rt.try_click("composer-snippets-btn")
+        .map_err(|e| format!("open composer snippet picker: {e}"))?;
+    rt.try_click("composer-snippet-item-sig")
+        .map_err(|e| format!("pick 'sig' snippet in Composer: {e}"))?;
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much! — Normie")
+    {
+        return Err("Composer snippet picker did not insert snippet at cursor".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
+    drop(_smoke_watcher);
     drop(rt);
+
+    let persisted_snippets = load_snippets_file(&snippets_path);
+    if persisted_snippets.snippets.len() != 2 {
+        return Err(
+            "snippets.json did not persist both live-reloaded and UI-created snippets".to_string(),
+        );
+    }
 
     let persisted_splits = load_splits_file(&splits_path, &persisted_split_accounts);
     if !persisted_splits.splits.iter().any(|s| s.id == "receipts") {
@@ -1392,9 +1522,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     Ok(())
 }
 
-fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u16, Arc<AtomicBool>), String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
+fn start_smoke_mock_smtp(
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(u16, Arc<AtomicBool>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("smoke smtp addr: {e}"))?
@@ -1415,7 +1547,9 @@ fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u1
                     let u = user.clone();
                     let p = pass.clone();
                     thread::spawn(move || {
-                        let Ok(mut writer) = stream.try_clone() else { return };
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
                         let mut reader = BufReader::new(stream);
                         let _ = writer.write_all(b"220 smoke.smtp.local ESMTP\r\n");
                         let _ = writer.flush();
@@ -1428,7 +1562,8 @@ fn start_smoke_mock_smtp(expected_user: &str, expected_pass: &str) -> Result<(u1
                             let trimmed = line.trim();
                             let upper = trimmed.to_ascii_uppercase();
                             if upper.starts_with("EHLO") || upper.starts_with("HELO") {
-                                let _ = writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
+                                let _ =
+                                    writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
                             } else if upper.starts_with("AUTH PLAIN ") {
                                 let b64 = trimmed["AUTH PLAIN ".len()..].trim();
                                 let decoded = base64_decode_plain(b64);

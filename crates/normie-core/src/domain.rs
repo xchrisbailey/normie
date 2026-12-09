@@ -306,6 +306,37 @@ pub struct ParsedAddresses {
     pub invalid: Vec<String>,
 }
 
+/// The entry currently being typed in an address field (everything after the last `,` or `;`
+/// outside quotes and `<...>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CurrentAddressEntry {
+    pub head: String,
+    pub entry: String,
+}
+
+/// Splits `input` into `(head, entry)` where `entry` is the trimmed trailing segment after
+/// the last `,` or `;` outside quotes and angle brackets.
+pub fn current_address_entry(input: &str) -> CurrentAddressEntry {
+    let mut quoted = false;
+    let mut angle = 0usize;
+    let mut cut = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '<' && !quoted {
+            angle += 1;
+        } else if ch == '>' && !quoted {
+            angle = angle.saturating_sub(1);
+        } else if (ch == ',' || ch == ';') && !quoted && angle == 0 {
+            cut = idx + ch.len_utf8();
+        }
+    }
+    CurrentAddressEntry {
+        head: input[..cut].to_string(),
+        entry: input[cut..].trim().to_string(),
+    }
+}
+
 fn is_valid_email_addr(addr: &str) -> bool {
     let Some((local, domain)) = addr.split_once('@') else {
         return false;
@@ -313,9 +344,8 @@ fn is_valid_email_addr(addr: &str) -> bool {
     if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return false;
     }
-    let bad = |c: char| {
-        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | ':' | '"')
-    };
+    let bad =
+        |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | ':' | '"');
     if local.chars().any(bad) || domain.chars().any(bad) {
         return false;
     }

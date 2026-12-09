@@ -316,6 +316,7 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
             )?;
         }
 
+        crate::store::actor::rebuild_contacts_tx(&tx)?;
         tx.commit()?;
         Ok(true)
     })
