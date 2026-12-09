@@ -1893,6 +1893,7 @@ dependencies = [
  "normie-core",
  "normie-sync",
  "rune",
+ "serde_json",
 ]
 
 [[package]]

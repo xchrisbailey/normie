@@ -38,7 +38,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             ),
         )
         .child(
-            text("j/k move · e done")
+            text("j/k move · e done · ⌘K commands · ? keys")
                 .key("key-hints")
                 .font(mono_style)
                 .color(palette.fg3),
