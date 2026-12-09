@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mail_parser::MessageParser;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -70,6 +70,13 @@ enum IdlePush {
     },
 }
 
+/// Fault injected on the next `UID STORE`, `UID MOVE`, or `UID COPY` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockFault {
+    Reject(String),
+    DropConnection,
+}
+
 /// Shared mutable state of a [`MockImapServer`].
 #[derive(Debug)]
 pub struct MockImapState {
@@ -79,6 +86,7 @@ pub struct MockImapState {
     pub expected_password: Option<String>,
     pub rejected_error: Option<String>,
     pub fail_next_select: Option<String>,
+    pub fail_store_or_move: VecDeque<MockFault>,
     pub recorded_commands: Vec<String>,
     next_gmail_id: u64,
 }
@@ -138,6 +146,7 @@ impl MockImapState {
             expected_password: None,
             rejected_error: None,
             fail_next_select: None,
+            fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
             next_gmail_id: 1_000_000_000,
         }
@@ -174,6 +183,7 @@ impl MockImapState {
             expected_password: None,
             rejected_error: None,
             fail_next_select: None,
+            fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
             next_gmail_id: 2_000_000_000,
         }
@@ -269,6 +279,33 @@ impl MockImapServer {
     /// Forces the next `SELECT`/`EXAMINE` command to fail with `NO`.
     pub async fn fail_next_select(&self, reason: Option<String>) {
         self.state.lock().await.fail_next_select = reason;
+    }
+
+    /// Queues faults applied sequentially to subsequent `UID STORE`, `UID MOVE`, or `UID COPY` calls.
+    pub async fn queue_store_or_move_faults(&self, faults: Vec<MockFault>) {
+        let mut st = self.state.lock().await;
+        st.fail_store_or_move.extend(faults);
+    }
+
+    /// Returns a snapshot of the stored message in `mailbox` at `uid`, if present.
+    pub async fn message_snapshot(&self, mailbox: &str, uid: u32) -> Option<MockMessage> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .and_then(|mb| mb.messages.get(&uid).cloned())
+    }
+
+    /// Returns sorted UIDs currently stored in `mailbox`.
+    pub async fn mailbox_uids(&self, mailbox: &str) -> Vec<u32> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .map(|mb| mb.messages.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Adds a message into `mailbox` (assigning UID if 0) and notifies active `IDLE` watchers.
@@ -454,6 +491,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "STORE" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_store(
                         tag,
                         subargs,
@@ -465,6 +505,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "MOVE" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_move(
                         tag,
                         subargs,
@@ -475,6 +518,9 @@ async fn handle_connection(
                     .await?;
                 }
                 "COPY" => {
+                    if take_and_apply_fault(tag, &state, &mut writer).await? {
+                        continue;
+                    }
                     handle_uid_copy(
                         tag,
                         subargs,
@@ -508,7 +554,10 @@ async fn handle_connection(
             "CAPABILITY" => {
                 let caps = state.lock().await.capabilities.join(" ");
                 writer
-                    .write_all(format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n").as_bytes())
+                    .write_all(
+                        format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n")
+                            .as_bytes(),
+                    )
                     .await?;
             }
             "NOOP" => {
@@ -518,7 +567,12 @@ async fn handle_connection(
             }
             "LOGOUT" => {
                 writer
-                    .write_all(format!("* BYE Normie Mock IMAP logging out\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                    .write_all(
+                        format!(
+                            "* BYE Normie Mock IMAP logging out\r\n{tag} OK LOGOUT completed\r\n"
+                        )
+                        .as_bytes(),
+                    )
                     .await?;
                 writer.flush().await?;
                 break;
@@ -577,12 +631,17 @@ async fn handle_connection(
                     && !decoded.windows(12).any(|w| w == b"auth=Bearer ")
                 {
                     writer
-                        .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] missing Bearer token\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] missing Bearer token\r\n")
+                                .as_bytes(),
+                        )
                         .await?;
                 } else {
                     let caps = st.capabilities.join(" ");
                     writer
-                        .write_all(format!("{tag} OK [CAPABILITY {caps}] Authenticated\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} OK [CAPABILITY {caps}] Authenticated\r\n").as_bytes(),
+                        )
                         .await?;
                 }
             }
@@ -629,9 +688,9 @@ async fn handle_connection(
                 let mbox_name = decode_mailbox_arg(args);
                 let mut st = state.lock().await;
                 let uv = (st.mailboxes.len() as u32 + 1) * 100;
-                st.mailboxes
-                    .entry(mbox_name.clone())
-                    .or_insert_with(|| MockMailbox::new(mbox_name, vec!["\\HasNoChildren".to_string()], uv));
+                st.mailboxes.entry(mbox_name.clone()).or_insert_with(|| {
+                    MockMailbox::new(mbox_name, vec!["\\HasNoChildren".to_string()], uv)
+                });
                 writer
                     .write_all(format!("{tag} OK CREATE completed\r\n").as_bytes())
                     .await?;
@@ -648,7 +707,10 @@ async fn handle_connection(
                 }
                 let Some(mb) = st.mailboxes.get(&mbox_name) else {
                     writer
-                        .write_all(format!("{tag} NO [NONEXISTENT] Unknown mailbox {mbox_name}\r\n").as_bytes())
+                        .write_all(
+                            format!("{tag} NO [NONEXISTENT] Unknown mailbox {mbox_name}\r\n")
+                                .as_bytes(),
+                        )
                         .await?;
                     writer.flush().await?;
                     continue;
@@ -658,7 +720,11 @@ async fn handle_connection(
                 let unext = mb.uid_next;
                 let hms = mb.highest_modseq;
                 selected_mailbox = Some(mbox_name);
-                let ro = if cmd == "EXAMINE" { "READ-ONLY" } else { "READ-WRITE" };
+                let ro = if cmd == "EXAMINE" {
+                    "READ-ONLY"
+                } else {
+                    "READ-WRITE"
+                };
                 let _ = condstore;
                 writer
                     .write_all(
@@ -739,6 +805,32 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+async fn take_and_apply_fault(
+    tag: &str,
+    state: &Arc<Mutex<MockImapState>>,
+    writer: &mut OwnedWriteHalf,
+) -> std::io::Result<bool> {
+    let Some(fault) = state.lock().await.fail_store_or_move.pop_front() else {
+        return Ok(false);
+    };
+    match fault {
+        MockFault::Reject(msg) => {
+            writer
+                .write_all(format!("{tag} NO {msg}\r\n").as_bytes())
+                .await?;
+            writer.flush().await?;
+            Ok(true)
+        }
+        MockFault::DropConnection => {
+            let _ = writer.shutdown().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated connection drop",
+            ))
+        }
+    }
 }
 
 async fn handle_append(
@@ -959,7 +1051,9 @@ async fn handle_uid_fetch(
             .collect();
         if !vanished_uids.is_empty() {
             writer
-                .write_all(format!("* VANISHED (EARLIER) {}\r\n", vanished_uids.join(",")).as_bytes())
+                .write_all(
+                    format!("* VANISHED (EARLIER) {}\r\n", vanished_uids.join(",")).as_bytes(),
+                )
                 .await?;
         }
     }
@@ -1003,8 +1097,11 @@ async fn handle_uid_fetch(
         }
         if let Some(ref field_list) = want_header_fields {
             let hdr_bytes = extract_raw_header_block(&msg.raw);
-            let mut item = format!("BODY[HEADER.FIELDS ({field_list})] {{{}}}\r\n", hdr_bytes.len())
-                .into_bytes();
+            let mut item = format!(
+                "BODY[HEADER.FIELDS ({field_list})] {{{}}}\r\n",
+                hdr_bytes.len()
+            )
+            .into_bytes();
             item.extend_from_slice(&hdr_bytes);
             attrs.push(item);
         }
@@ -1058,7 +1155,10 @@ async fn handle_uid_store(
     let is_add = item_upper.starts_with('+');
     let is_remove = item_upper.starts_with('-');
     let silent = item_upper.contains(".SILENT");
-    let inner = values_part.trim().trim_start_matches('(').trim_end_matches(')');
+    let inner = values_part
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')');
     let items = tokenize_imap(inner);
 
     let mut st = state.lock().await;
@@ -1336,7 +1436,11 @@ async fn handle_uid_expunge(
 }
 
 fn decode_mailbox_arg(raw: &str) -> String {
-    let unquoted = raw.trim().trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\");
+    let unquoted = raw
+        .trim()
+        .trim_matches('"')
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\");
     utf7_imap::decode_utf7_imap(unquoted)
 }
 
@@ -1443,9 +1547,21 @@ fn parse_uid_set(spec: &str, uid_next: u32) -> BTreeSet<u32> {
             continue;
         }
         if let Some((a, b)) = part.split_once(':') {
-            let start: u32 = if a == "*" { max_uid } else { a.parse().unwrap_or(1) };
-            let end: u32 = if b == "*" { max_uid } else { b.parse().unwrap_or(max_uid) };
-            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            let start: u32 = if a == "*" {
+                max_uid
+            } else {
+                a.parse().unwrap_or(1)
+            };
+            let end: u32 = if b == "*" {
+                max_uid
+            } else {
+                b.parse().unwrap_or(max_uid)
+            };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             for u in lo..=hi {
                 out.insert(u);
             }

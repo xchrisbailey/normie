@@ -1,6 +1,5 @@
 use normie_sync::mime::{
-    INLINE_IMAGE_LIMIT_BYTES, embed_inline_cid_images, extract_text, parse_raw_message,
-    snippet_of,
+    INLINE_IMAGE_LIMIT_BYTES, embed_inline_cid_images, extract_text, parse_raw_message, snippet_of,
 };
 
 #[test]

@@ -9,6 +9,8 @@ use crate::oauth::{
     GoogleClientConfig, GoogleTokenProvider, OAuthTokenSet, SignInRequiredCallback,
 };
 use crate::provider::AsyncMailProvider;
+use crate::scheduler::MapSmtpRouter;
+use crate::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
 use crate::sync_engine::{SyncEngine, SyncEngineConfig, SyncEngineHandle, SyncObserver};
 use async_trait::async_trait;
 use mail_send::SmtpClientBuilder;
@@ -29,7 +31,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex as TokioMutex;
 use tokio_rustls::TlsConnector;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -501,7 +502,8 @@ struct AccountManagerInner {
     cred_store: Arc<dyn CredentialStore>,
     store: Store,
     records: StdMutex<Vec<AccountRecord>>,
-    sync_handles: TokioMutex<HashMap<AccountId, SyncEngineHandle>>,
+    sync_handles: StdMutex<HashMap<AccountId, SyncEngineHandle>>,
+    smtp_router: StdMutex<Option<Arc<MapSmtpRouter>>>,
 }
 
 impl fmt::Debug for AccountManager {
@@ -538,10 +540,18 @@ impl AccountManager {
                 cred_store,
                 store,
                 records: StdMutex::new(records),
-                sync_handles: TokioMutex::new(HashMap::new()),
+                sync_handles: StdMutex::new(HashMap::new()),
+                smtp_router: StdMutex::new(None),
             }),
         };
         Ok((mgr, report))
+    }
+
+    /// Attaches an [`Arc<MapSmtpRouter>`] so starting/removing accounts updates SMTP routing automatically.
+    pub fn set_smtp_router(&self, router: Arc<MapSmtpRouter>) {
+        if let Ok(mut guard) = self.inner.smtp_router.lock() {
+            *guard = Some(router);
+        }
     }
 
     /// Returns a snapshot of all configured [`AccountRecord`]s.
@@ -786,14 +796,92 @@ impl AccountManager {
         }
     }
 
+    /// Builds an [`SmtpConfig`] for `record` using credentials stored in `CredentialStore`.
+    pub fn smtp_config_for_record(
+        &self,
+        record: &AccountRecord,
+        google_client: Option<GoogleClientConfig>,
+        on_sign_in_required: Option<SignInRequiredCallback>,
+    ) -> Result<SmtpConfig, AccountManagerError> {
+        let cred = self
+            .inner
+            .cred_store
+            .read(&account_service_name(&record.id))?
+            .ok_or_else(|| {
+                AccountManagerError::InvalidSettings(
+                    record.id.clone(),
+                    "missing stored credentials".to_string(),
+                )
+            })?;
+        let payload = parse_account_secret(cred.secret())?;
+
+        match (record.kind, payload) {
+            (AccountKind::Gmail, AccountSecretPayload::OAuthTokenSet { access_token, .. }) => {
+                let provider: Arc<dyn TokenProvider> = match google_client {
+                    Some(client) => Arc::new(GoogleTokenProvider::new(
+                        record.id.clone(),
+                        client,
+                        Arc::clone(&self.inner.cred_store),
+                        on_sign_in_required.unwrap_or_else(|| Arc::new(|_, _| {})),
+                    )),
+                    None => Arc::new(StaticTokenProvider(access_token)),
+                };
+                Ok(SmtpConfig::gmail(record.email.clone(), provider))
+            }
+            (AccountKind::Imap, AccountSecretPayload::Password { password }) => {
+                let raw = record.settings.as_ref().ok_or_else(|| {
+                    AccountManagerError::InvalidSettings(
+                        record.id.clone(),
+                        "missing SMTP settings".to_string(),
+                    )
+                })?;
+                let parsed: PasswordAccountSettings =
+                    serde_json::from_value(raw.clone()).map_err(|e| {
+                        AccountManagerError::InvalidSettings(record.id.clone(), e.to_string())
+                    })?;
+                let security = match parsed.smtp.security {
+                    SecurityMode::Tls => SmtpSecurity::Tls,
+                    SecurityMode::StartTls => SmtpSecurity::StartTls,
+                    SecurityMode::None => SmtpSecurity::Plaintext,
+                };
+                Ok(SmtpConfig {
+                    host: parsed.smtp.host,
+                    port: parsed.smtp.port,
+                    security,
+                    auth: SmtpAuth::Password {
+                        user: parsed.user,
+                        password,
+                    },
+                    tls_config: None,
+                    timeout: Duration::from_secs(30),
+                })
+            }
+            _ => Err(AccountManagerError::InvalidSettings(
+                record.id.clone(),
+                "credential payload does not match account kind".to_string(),
+            )),
+        }
+    }
+
+    /// Triggers an immediate replay pass of queued `pending_changes` for `account_id`, if running.
+    pub fn trigger_replay(&self, account_id: &str) {
+        if let Ok(guard) = self.inner.sync_handles.lock()
+            && let Some(handle) = guard.get(account_id)
+        {
+            handle.trigger_replay();
+        }
+    }
+
     /// Registers an externally spawned [`SyncEngineHandle`] for `account_id`.
     pub async fn register_sync_handle(&self, account_id: &str, handle: SyncEngineHandle) {
-        let prev = self
-            .inner
-            .sync_handles
-            .lock()
-            .await
-            .insert(account_id.to_string(), handle);
+        let prev = {
+            let mut guard = self
+                .inner
+                .sync_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(account_id.to_string(), handle)
+        };
         if let Some(old) = prev {
             old.stop().await;
         }
@@ -801,7 +889,14 @@ impl AccountManager {
 
     /// Stops any active background sync task for `account_id`.
     pub async fn stop_sync(&self, account_id: &str) {
-        let handle = self.inner.sync_handles.lock().await.remove(account_id);
+        let handle = {
+            let mut guard = self
+                .inner
+                .sync_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(account_id)
+        };
         if let Some(h) = handle {
             h.stop().await;
         }
@@ -809,14 +904,14 @@ impl AccountManager {
 
     /// Stops all active background sync tasks managed by this [`AccountManager`].
     pub async fn stop_all_syncs(&self) {
-        let handles: Vec<SyncEngineHandle> = self
-            .inner
-            .sync_handles
-            .lock()
-            .await
-            .drain()
-            .map(|(_, h)| h)
-            .collect();
+        let handles: Vec<SyncEngineHandle> = {
+            let mut guard = self
+                .inner
+                .sync_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, h)| h).collect()
+        };
         for h in handles {
             h.stop().await;
         }
@@ -835,7 +930,17 @@ impl AccountManager {
         let sign_in_cb: SignInRequiredCallback = Arc::new(move |acct_id, _detail| {
             let _ = mgr_cb.mark_needs_sign_in(acct_id);
         });
-        let imap_cfg = self.imap_config_for_record(record, google_client, Some(sign_in_cb))?;
+        let imap_cfg = self.imap_config_for_record(
+            record,
+            google_client.clone(),
+            Some(Arc::clone(&sign_in_cb)),
+        )?;
+        if let Ok(guard) = self.inner.smtp_router.lock()
+            && let Some(ref router) = *guard
+            && let Ok(smtp_cfg) = self.smtp_config_for_record(record, google_client, Some(sign_in_cb))
+        {
+            router.insert(record.id.clone(), Arc::new(MailSendTransport::new(smtp_cfg)));
+        }
         let engine = Arc::new(SyncEngine::new(
             eng_cfg,
             Box::new(ImapProvider::new(imap_cfg)),
@@ -847,10 +952,15 @@ impl AccountManager {
         Ok(engine)
     }
 
-    /// Removes `account_id`: stops its sync task, deletes its Keychain credential,
-    /// cleans all SQLite rows, and updates `accounts.json`.
+    /// Removes `account_id`: stops its sync task, removes its SMTP route, deletes its Keychain
+    /// credential, cleans all SQLite rows, and updates `accounts.json`.
     pub async fn remove_account(&self, account_id: &str) -> Result<(), AccountManagerError> {
         self.stop_sync(account_id).await;
+        if let Ok(guard) = self.inner.smtp_router.lock()
+            && let Some(ref router) = *guard
+        {
+            router.remove(account_id);
+        }
         self.inner
             .cred_store
             .delete(&account_service_name(account_id))?;

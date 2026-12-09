@@ -204,6 +204,7 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
         let weekly_text = "Hello from Normie. This is an HTML newsletter.";
         let weekly_html = concat!(
             "<style>h1 { color: #d20f39 }</style>\n",
+            "<img src=\"cid:weekly-logo@normie.test\" alt=\"Normie\">\n",
             "<h1>Hello from Normie</h1>\n",
             "<p>This is an <b>HTML</b> newsletter. ",
             "<a href=\"https://example.com/read\">Read more</a> or ",
@@ -211,8 +212,51 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
             "<img src=\"https://tracker.example/open.gif\" width=\"1\" height=\"1\">\n",
             "<script>document.title = \"pwned\"</script>",
         );
-        let weekly_attachments = r#"[{"index":1,"filename":"agenda.txt","contentType":"text/plain","size":16}]"#;
-        let weekly_raw = "Subject: The Normie Weekly\r\nFrom: Normie Weekly <weekly@example.com>\r\nList-Unsubscribe: <https://example.com/unsubscribe>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from Normie. This is an HTML newsletter.";
+        // 1x1 PNG inline logo + 16-byte agenda.txt attachment.
+        let weekly_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let weekly_agenda_b64 = "MS4gUmV2aWV3IE00CjIuIFNoaXAgIzE1OQo="; // "1. Review M4\n2. Ship #159\n" (26 bytes)
+        let weekly_raw = format!(
+            "Subject: The Normie Weekly\r\n\
+             From: Normie Weekly <weekly@example.com>\r\n\
+             List-Unsubscribe: <https://example.com/unsubscribe>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"normie-mix\"\r\n\
+             \r\n\
+             --normie-mix\r\n\
+             Content-Type: multipart/related; boundary=\"normie-rel\"\r\n\
+             \r\n\
+             --normie-rel\r\n\
+             Content-Type: multipart/alternative; boundary=\"normie-alt\"\r\n\
+             \r\n\
+             --normie-alt\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             \r\n\
+             {weekly_text}\r\n\
+             --normie-alt\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n\
+             {weekly_html}\r\n\
+             --normie-alt--\r\n\
+             --normie-rel\r\n\
+             Content-Type: image/png; name=\"logo.png\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-ID: <weekly-logo@normie.test>\r\n\
+             Content-Disposition: inline; filename=\"logo.png\"\r\n\
+             \r\n\
+             {weekly_png_b64}\r\n\
+             --normie-rel--\r\n\
+             --normie-mix\r\n\
+             Content-Type: text/plain; name=\"agenda.txt\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"agenda.txt\"\r\n\
+             \r\n\
+             {weekly_agenda_b64}\r\n\
+             --normie-mix--\r\n"
+        );
+        let parsed_weekly = crate::mime::parse_message_body(weekly_raw.as_bytes());
+        let resolved_weekly_html = parsed_weekly.html.as_deref().unwrap_or(weekly_html);
+        let weekly_attachments = serde_json::to_string(&parsed_weekly.attachments)
+            .unwrap_or_else(|_| "[]".to_string());
         tx.execute(
             "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
              VALUES (?1, '[Gmail]/All Mail', ?2, ?3, 't-weekly', '<fake-weekly@normie.test>', 'The Normie Weekly', '{\"name\":\"Normie Weekly\",\"address\":\"weekly@example.com\"}', ?4, ?5, '[]', ?6, 1, 1, ?7, 1, 0, 1)",
@@ -233,7 +277,7 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
                 weekly_msg_id,
                 weekly_raw.as_bytes(),
                 weekly_text,
-                weekly_html,
+                resolved_weekly_html,
                 weekly_attachments,
             ],
         )?;

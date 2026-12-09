@@ -5,18 +5,11 @@ use crate::ui::theme::ThemePalette;
 use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{Color, El, TextStyle, el, row, text};
 
-/// Renders a quiet, unobtrusive status pill reflecting [`NormieApp::sync_status`].
+/// Renders a quiet, unobtrusive status pill reflecting [`NormieApp::sync_status`] and pending replay queue.
 pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -> El {
     let status = state.sync_status();
+    let pending = state.pending_status();
     let (label, text_color, dot_color, bg_color, border_color, a11y_label) = match &status {
-        AccountSyncStatus::Idle => (
-            "Synced".to_string(),
-            palette.fg3,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            "Sync status: Synced".to_string(),
-        ),
         AccountSyncStatus::Syncing => (
             "Syncing…".to_string(),
             palette.fg2,
@@ -32,6 +25,44 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -
             palette.paper,
             palette.line2,
             format!("Sync status: Error ({msg})"),
+        ),
+        AccountSyncStatus::Idle if pending.waiting > 0 => {
+            let noun = if pending.count == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            (
+                format!("↻ {}", pending.count),
+                palette.fg2,
+                palette.accent,
+                palette.paper,
+                palette.line2,
+                format!("{} {noun} waiting for the server; retrying", pending.count),
+            )
+        }
+        AccountSyncStatus::Idle if pending.count > 0 => {
+            let noun = if pending.count == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            (
+                format!("↻ {}", pending.count),
+                palette.fg3,
+                Color::TRANSPARENT,
+                palette.paper,
+                palette.line,
+                format!("{} pending {noun} queued for server", pending.count),
+            )
+        }
+        AccountSyncStatus::Idle => (
+            "Synced".to_string(),
+            palette.fg3,
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            "Sync status: Synced".to_string(),
         ),
     };
 

@@ -68,7 +68,7 @@ pub fn classify_navigation_url(url: &str, is_initial_about_blank: bool) -> LinkD
 /// Whether a `keydown` inside `WKWebView` should be forwarded back to Rune instead of staying native.
 ///
 /// Leaves text selection, `Cmd+C`, and `Cmd+A` native in WebKit while forwarding Reader/app
-/// shortcuts (`j`, `k`, `i`, `I`, `e`, `r`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
+/// shortcuts (`j`, `k`, `i`, `I`, `e`, `s`, `#`, `u`, `m`, `z`, `r`, `Escape`, `Space`, `Shift+Space`, `Cmd+K`).
 pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, alt: bool) -> bool {
     if ctrl || alt {
         return false;
@@ -76,10 +76,10 @@ pub fn is_forwarded_reader_key(key: &str, shift: bool, meta: bool, ctrl: bool, a
     if meta {
         return !shift && key.eq_ignore_ascii_case("k");
     }
-    if key == "Escape" || key == " " || key == "Space" {
+    if key == "Escape" || key == " " || key == "Space" || key == "#" {
         return true;
     }
-    if !shift && matches!(key, "j" | "k" | "i" | "e" | "r") {
+    if !shift && matches!(key, "j" | "k" | "i" | "e" | "s" | "u" | "m" | "z" | "r") {
         return true;
     }
     if key == "I" || (shift && key.eq_ignore_ascii_case("i")) {
@@ -223,8 +223,9 @@ pub const USER_BRIDGE_JS: &str = r#"(() => {
     const isReaderKey =
       k === 'Escape' ||
       k === ' ' ||
+      k === '#' ||
       k === 'I' ||
-      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 'r')) ||
+      (!e.shiftKey && (k === 'j' || k === 'k' || k === 'i' || k === 'e' || k === 's' || k === 'u' || k === 'm' || k === 'z' || k === 'r')) ||
       (e.shiftKey && k.toLowerCase() === 'i');
     if (isReaderKey) {
       e.preventDefault();
@@ -377,11 +378,24 @@ pub fn build_reader_html(
             out.push_str("<div class=\"attachments\">");
             for a in &m.attachments {
                 let name = escape_html(&a.filename);
-                let size = format_size(a.size);
+                let mime = escape_html(&a.content_type);
+                let size_bytes = a.size;
+                let size = format_size(size_bytes);
                 let idx = a.index;
+                let part_attr = a
+                    .part_id
+                    .as_deref()
+                    .map(|p| format!(" data-part-id=\"{}\"", escape_html(p)))
+                    .unwrap_or_default();
+                let cid_attr = a
+                    .content_id
+                    .as_deref()
+                    .map(|c| format!(" data-content-id=\"{}\"", escape_html(c)))
+                    .unwrap_or_default();
                 let _ = write!(
                     out,
-                    "<div class=\"attachment\"><span>{name}</span><span class=\"size\">{size}</span>\
+                    "<div class=\"attachment\" title=\"{name} ({mime})\" data-mime-type=\"{mime}\" data-size-bytes=\"{size_bytes}\"{part_attr}{cid_attr}>\
+                     <span>{name}</span><span class=\"size\">{size}</span>\
                      <button type=\"button\" data-attachment=\"open:{msg_id}:{idx}\">Open</button>\
                      <button type=\"button\" data-attachment=\"save:{msg_id}:{idx}\">Save</button></div>"
                 );

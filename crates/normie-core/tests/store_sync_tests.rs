@@ -56,7 +56,12 @@ fn apply_changes_put_bodies_flags_and_vanished_update_unified_inbox() {
         )
         .unwrap();
 
-    assert!(store.mailbox_state(acct, "[Gmail]/All Mail").unwrap().is_none());
+    assert!(
+        store
+            .mailbox_state(acct, "[Gmail]/All Mail")
+            .unwrap()
+            .is_none()
+    );
 
     let batch = ApplyChangesBatch {
         state: Some(SyncState {
@@ -127,9 +132,7 @@ fn apply_changes_put_bodies_flags_and_vanished_update_unified_inbox() {
     assert_eq!(state.highest_modseq.as_deref(), Some("50"));
 
     assert_eq!(
-        store
-            .known_uids(acct, "[Gmail]/All Mail", 0)
-            .unwrap(),
+        store.known_uids(acct, "[Gmail]/All Mail", 0).unwrap(),
         vec![1, 2]
     );
     assert_eq!(

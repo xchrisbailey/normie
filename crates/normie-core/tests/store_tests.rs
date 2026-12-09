@@ -1,4 +1,6 @@
-use normie_core::domain::{AccountKind, OutboxState};
+use normie_core::domain::{
+    AccountKind, Address, OutboxState, OutgoingMessage, format_addresses, parse_addresses,
+};
 use normie_core::store::migrations::{MIGRATIONS, SchemaError};
 use normie_core::store::{Store, StoreConfig, StoreError};
 use rusqlite::{Connection, params};
@@ -431,6 +433,263 @@ fn remove_account_cleans_all_tables_for_target_account_only() {
             Ok(())
         })
         .unwrap();
+
+    store.close().unwrap();
+}
+
+#[test]
+fn parses_and_formats_address_lists_with_quotes_and_display_names() {
+    let parsed = parse_addresses(
+        r#""Ada, Lovelace" <ada@example.com>, grace@example.com; Bob <bob@example.com>, bad-addr"#,
+    );
+    assert_eq!(
+        parsed.addresses,
+        vec![
+            Address {
+                name: Some("Ada, Lovelace".to_string()),
+                address: "ada@example.com".to_string(),
+            },
+            Address {
+                name: None,
+                address: "grace@example.com".to_string(),
+            },
+            Address {
+                name: Some("Bob".to_string()),
+                address: "bob@example.com".to_string(),
+            },
+        ]
+    );
+    assert_eq!(parsed.invalid, vec!["bad-addr"]);
+    assert_eq!(
+        format_addresses(&parsed.addresses),
+        r#""Ada, Lovelace" <ada@example.com>, grace@example.com, Bob <bob@example.com>"#
+    );
+}
+
+#[test]
+fn outbox_enqueue_list_cancel_sending_fail_and_sent_lifecycle() {
+    let db = TempDb::new("outbox_lifecycle");
+    let store = Store::open(db.path()).unwrap();
+
+    let msg = OutgoingMessage {
+        account_id: "gmail:me@example.com".to_string(),
+        from: Address {
+            name: Some("Me".to_string()),
+            address: "me@example.com".to_string(),
+        },
+        to: vec![Address {
+            name: Some("Alice".to_string()),
+            address: "alice@example.com".to_string(),
+        }],
+        cc: vec![Address {
+            name: None,
+            address: "cc@example.com".to_string(),
+        }],
+        bcc: vec![Address {
+            name: None,
+            address: "secret@example.com".to_string(),
+        }],
+        subject: "Hello".to_string(),
+        body: "Body **markdown**".to_string(),
+        in_reply_to: Some("<orig@example.com>".to_string()),
+        references: Some(vec!["<orig@example.com>".to_string()]),
+        attachments: Vec::new(),
+        remind_at: None,
+    };
+
+    let id1 = store
+        .enqueue_outbox(&msg, "<m1@example.com>", 5_000, 1_000)
+        .unwrap();
+    let id2 = store
+        .enqueue_outbox(&msg, "<m2@example.com>", 3_000, 1_000)
+        .unwrap();
+
+    let list = store.list_outbox().unwrap();
+    assert_eq!(list.len(), 2);
+    // Ordered by send_at ASC
+    assert_eq!(list[0].id, id2);
+    assert_eq!(list[0].send_at, 3_000);
+    assert_eq!(list[0].state, OutboxState::Queued);
+    assert_eq!(list[0].message.bcc.len(), 1);
+    assert_eq!(list[1].id, id1);
+
+    assert_eq!(store.next_outbox_send_at().unwrap(), Some(3_000));
+
+    // Cancel id2 while queued -> returns original OutgoingMessage and removes row
+    let cancelled = store.cancel_outbox_item(id2).unwrap();
+    assert_eq!(cancelled.as_ref(), Some(&msg));
+    assert_eq!(store.cancel_outbox_item(id2).unwrap(), None);
+    assert_eq!(store.next_outbox_send_at().unwrap(), Some(5_000));
+
+    // Transition id1 to sending -> cannot be cancelled while sending
+    assert!(store.mark_outbox_sending(id1).unwrap());
+    assert!(!store.mark_outbox_sending(id1).unwrap());
+    assert_eq!(store.cancel_outbox_item(id1).unwrap(), None);
+
+    // Transient failure keeps it queued with last_error until max_attempts
+    let permanent_fail = store
+        .mark_outbox_failed(id1, "451 temporary", false, 3)
+        .unwrap();
+    assert!(!permanent_fail);
+    let after_transient = store.list_outbox().unwrap();
+    assert_eq!(after_transient[0].state, OutboxState::Queued);
+    assert_eq!(after_transient[0].attempts, 1);
+    assert_eq!(
+        after_transient[0].last_error.as_deref(),
+        Some("451 temporary")
+    );
+
+    // Permanent failure marks state = failed, which CAN be cancelled/reopened by user
+    assert!(store.mark_outbox_sending(id1).unwrap());
+    let permanent_fail = store
+        .mark_outbox_failed(id1, "550 user unknown", true, 3)
+        .unwrap();
+    assert!(permanent_fail);
+    let after_perm = store.list_outbox().unwrap();
+    assert_eq!(after_perm[0].state, OutboxState::Failed);
+
+    // Enqueue another and mark sent -> deletes it
+    let id3 = store
+        .enqueue_outbox(&msg, "<m3@example.com>", 6_000, 1_500)
+        .unwrap();
+    assert!(store.mark_outbox_sending(id3).unwrap());
+    store.mark_outbox_sent(id3).unwrap();
+    assert!(!store.list_outbox().unwrap().iter().any(|i| i.id == id3));
+
+    // Failed item can be cancelled and reopened
+    assert_eq!(store.cancel_outbox_item(id1).unwrap(), Some(msg));
+    assert!(store.list_outbox().unwrap().is_empty());
+
+    store.close().unwrap();
+}
+
+#[test]
+fn extracts_cid_inline_images_and_attachment_bytes_from_raw_and_stores_fetched_bodies() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let db = TempDb::new("mime_store");
+    let store = Store::open(db.path()).unwrap();
+    store
+        .upsert_account("gmail:me@example.com", AccountKind::Gmail, "me@example.com")
+        .unwrap();
+
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let raw_mime = format!(
+        "From: Ada <ada@example.com>\r\n\
+         To: Me <me@example.com>\r\n\
+         Subject: MIME Store\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"mix\"\r\n\
+         \r\n\
+         --mix\r\n\
+         Content-Type: multipart/related; boundary=\"rel\"\r\n\
+         \r\n\
+         --rel\r\n\
+         Content-Type: text/html; charset=\"utf-8\"\r\n\
+         \r\n\
+         <p>Hello</p><img src=\"cid:sig@example\">\r\n\
+         --rel\r\n\
+         Content-Type: image/png\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-ID: <sig@example>\r\n\
+         Content-Disposition: inline\r\n\
+         \r\n\
+         {}\r\n\
+         --rel--\r\n\
+         --mix\r\n\
+         Content-Type: application/pdf; name=\"notes.pdf\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"notes.pdf\"\r\n\
+         \r\n\
+         {}\r\n\
+         --mix--\r\n",
+        STANDARD.encode(png_bytes),
+        STANDARD.encode(b"%PDF-1.4\nhello")
+    )
+    .into_bytes();
+
+    let (msg_local_id, msg_remote_id) = store
+        .with_writer_for_test({
+            let raw_mime = raw_mime.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox)
+                     VALUES ('gmail:me@example.com', 't-mime', 'MIME Store', 'Ada', 1000, 'hi', 1, 2, 1)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, has_body)
+                     VALUES ('gmail:me@example.com', '[Gmail]/All Mail', 101, 'gm-101', 't-mime', 'MIME Store', '{\"address\":\"ada@example.com\"}', '[]', 1000, '[]', '[]', 1, 1, 1)",
+                    [],
+                )?;
+                let id1 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO bodies(message_id, raw, text) VALUES (?1, ?2, 'Hello')",
+                    params![id1, raw_mime],
+                )?;
+
+                conn.execute(
+                    "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, has_body)
+                     VALUES ('gmail:me@example.com', '[Gmail]/All Mail', 102, 'gm-102', 't-mime', 'MIME Store', '{\"address\":\"ada@example.com\"}', '[]', 2000, '[]', '[]', 1, 1, 0)",
+                    [],
+                )?;
+                let id2 = conn.last_insert_rowid();
+                Ok((id1, id2))
+            }
+        })
+        .unwrap();
+
+    // Message 1 had html=NULL, attachments_json=NULL: thread_messages extracts from raw.
+    let msgs = store
+        .thread_messages("gmail:me@example.com", "t-mime")
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    let m1 = &msgs[0];
+    assert_eq!(m1.id, msg_local_id);
+    let html1 = m1.html.as_deref().expect("extracted HTML");
+    assert!(html1.contains("data:image/png;base64,"));
+    assert!(!html1.contains("cid:sig@example"));
+    assert_eq!(m1.attachments.len(), 1);
+    assert_eq!(m1.attachments[0].filename, "notes.pdf");
+
+    let att = store
+        .message_attachment(msg_local_id, m1.attachments[0].index)
+        .unwrap()
+        .expect("attachment bytes from local bodies.raw");
+    assert_eq!(att.filename, "notes.pdf");
+    assert_eq!(att.content, b"%PDF-1.4\nhello");
+
+    // Message 2 has no local body yet: locator gives mailbox + uid; storing raw makes it readable.
+    let loc = store
+        .message_locator(msg_remote_id)
+        .unwrap()
+        .expect("locator for remote message");
+    assert_eq!(loc.account_id, "gmail:me@example.com");
+    assert_eq!(loc.mailbox, "[Gmail]/All Mail");
+    assert_eq!(loc.uid, 102);
+    assert!(
+        store
+            .message_attachment(msg_remote_id, 1)
+            .unwrap()
+            .is_none()
+    );
+
+    let parsed = store
+        .store_message_body_raw(msg_remote_id, &raw_mime)
+        .unwrap();
+    assert_eq!(parsed.attachments.len(), 1);
+    let fetched_att = store
+        .message_attachment(msg_remote_id, parsed.attachments[0].index)
+        .unwrap()
+        .expect("attachment bytes after store_message_body_raw");
+    assert_eq!(fetched_att.content, b"%PDF-1.4\nhello");
 
     store.close().unwrap();
 }

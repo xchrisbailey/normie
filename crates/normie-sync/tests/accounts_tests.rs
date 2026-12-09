@@ -297,10 +297,10 @@ async fn onboarding_verifies_imap_and_smtp_persists_syncs_and_removes_cleanly() 
     let inbox_notified = Arc::new(tokio::sync::Notify::new());
     let inbox_notified_c = Arc::clone(&inbox_notified);
     let observer = SyncObserver {
-        on_status: Arc::new(|_, _| {}),
         on_inbox_changed: Arc::new(move |_| {
             inbox_notified_c.notify_one();
         }),
+        ..SyncObserver::default()
     };
     let sync_cfg = SyncEngineConfig {
         poll_interval: Duration::from_secs(60),

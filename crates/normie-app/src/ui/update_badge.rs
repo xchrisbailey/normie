@@ -85,11 +85,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
                 .on_press_tx(|app: &mut NormieApp, tx| {
                     app.install_or_download_update(Some(tx));
                 })
-                .child(
-                    text("Update")
-                        .font(badge_style)
-                        .color(palette.accent),
-                ),
+                .child(text("Update").font(badge_style).color(palette.accent)),
         ),
         UpdateState::ManualDownload { version, .. } => Some(
             el().key("update-badge-manual")
