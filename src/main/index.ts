@@ -445,12 +445,12 @@ function activeTheme() {
   if (choice.mode === 'system') {
     nativeTheme.themeSource = 'system';
   }
-  const { theme, problem } = themes.active(choice, nativeTheme.shouldUseDarkColors);
-  if (choice.mode === 'fixed') {
+  const { theme, themeId, themeName, problem } = themes.active(choice, nativeTheme.shouldUseDarkColors);
+  if (choice.mode !== 'system') {
     nativeTheme.themeSource = theme.type;
   }
   win?.setBackgroundColor(groundOf(theme));
-  return { theme, choice, problem };
+  return { theme, themeId, themeName, choice, problem };
 }
 /** The page's background for a theme, opaque, as the window shows it before the page paints. */
 const groundOf = (t: ResolvedTheme) => themeTokens(t.colors, t.type)['--ground'];
@@ -484,11 +484,10 @@ ipcMain.handle('prefs:set', (_e, v: unknown) => {
 });
 ipcMain.handle('theme:choose', (_e, v: unknown) => {
   const choice = choiceFrom(v);
-  const ids = choice.mode === 'fixed' ? [choice.id] : [choice.light, choice.dark];
-  if (!ids.every((id) => themes.has(id))) {
+  if (!themes.hasTheme(choice.theme)) {
     return activeTheme();
   }
-  writeSettings({ theme: choice.mode === 'fixed' ? { mode: 'fixed', id: choice.id } : { mode: 'system', light: choice.light, dark: choice.dark } });
+  writeSettings({ theme: choice });
   const now = activeTheme();
   win?.webContents.send('theme:changed', now);
   return now;

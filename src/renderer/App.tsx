@@ -23,7 +23,7 @@ import { ThreadCache } from './thread-cache';
 import { toNotify } from './notify';
 import { KeyHelp } from './KeyHelp';
 import { chooseTheme, useTheme, useThemes } from './theme';
-import { DEFAULT_CHOICE } from '../core/vscode-theme';
+import type { ColorMode } from '../core/vscode-theme';
 import { WhenPicker } from './WhenPicker';
 import { describeWhen } from '../core/when';
 import { splitSummaries, splitsFrom } from './splits';
@@ -75,6 +75,7 @@ const ACCOUNT_COLORS = ['blue', 'green', 'peach', 'pink', 'teal', 'yellow', 'mau
 const SNIPPET_ITEM = 'snippet:';
 const SCHEDULED_ITEM = 'scheduled:';
 const THEME_ITEM = 'theme:';
+const COLOR_MODE_LABEL: Record<ColorMode, string> = { system: 'System', light: 'Light', dark: 'Dark' };
 
 /** Each Account's Labels, fetched once and again whenever the core says they changed. */
 function useLabels(core: CoreClient | null) {
@@ -178,9 +179,8 @@ function Inbox({ core }: { core: CoreClient | null }) {
   const [scheduled, setScheduled] = useState<Array<ScheduledSummary>>([]);
   const setNote = note;
   const checkSeq = useRef(0);
-  const pickTheme = (id: string) => void chooseTheme({ mode: 'fixed', id }).then((t) => setNote(`Theme: ${t.theme.name}`));
-  // Following the system keeps the light and dark pair already chosen, or Normie's own.
-  const followSystem = () => void chooseTheme(theme.choice.mode === 'system' ? theme.choice : DEFAULT_CHOICE).then(() => setNote('Theme follows the system'));
+  const pickTheme = (id: string) => void chooseTheme({ theme: id, mode: theme.choice.mode }).then((t) => setNote(`Theme: ${t.themeName}`));
+  const setColorMode = (mode: ColorMode) => void chooseTheme({ theme: theme.choice.theme, mode }).then(() => setNote(`Color Mode: ${COLOR_MODE_LABEL[mode]}`));
   /** Messages whose remote images the user loaded this session. */
   const [imagesAllowed, setImagesAllowed] = useState<ReadonlySet<number>>(new Set());
   const frame = useRef<FrameHandle | null>(null);
@@ -548,7 +548,9 @@ function Inbox({ core }: { core: CoreClient | null }) {
     },
     'search.close': () => closeSearch(),
     'settings.open': () => setSettings('accounts'),
-    'theme.system': () => followSystem(),
+    'theme.mode.system': () => setColorMode('system'),
+    'theme.mode.light': () => setColorMode('light'),
+    'theme.mode.dark': () => setColorMode('dark'),
     'thread.snooze': () => {
       if (rows[clamp(selected)]) {
         setPicker('snooze');
@@ -883,10 +885,10 @@ function Inbox({ core }: { core: CoreClient | null }) {
       }
       return item;
     });
-    const on = theme.choice.mode === 'fixed' ? theme.theme.id : undefined;
     const themeItems = themeList.themes.map((t) => {
-      const item: PaletteItem = { id: THEME_ITEM + t.id, name: `Theme: ${t.name}`, keywords: `theme appearance colors ${t.type}` };
-      if (t.id === on) {
+      const modes = `${t.light ? 'light ' : ''}${t.dark ? 'dark' : ''}`.trim();
+      const item: PaletteItem = { id: THEME_ITEM + t.id, name: `Theme: ${t.name}`, keywords: `theme appearance colors ${modes}` };
+      if (t.id === theme.themeId) {
         item.hint = 'current';
       }
       return item;

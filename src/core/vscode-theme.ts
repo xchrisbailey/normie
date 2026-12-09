@@ -188,15 +188,124 @@ export function resolveTheme(id: string, read: (ref: string, from?: string) => {
   return { id, name: top?.name ?? id, type, colors };
 }
 
-/** What the renderer needs to list a theme without loading it. */
-export interface ThemeSummary {
+/** A single light or dark file inside a grouped Theme. */
+export interface ThemeVariant {
   id: string;
-  name: string;
   type: ThemeType;
-  /** Bundled with the app, or from the user's themes folder. */
   source: 'bundled' | 'user';
   /** The colors normie reads from the theme (see previewColors), for its tile in Settings. */
   colors: Record<string, string>;
+}
+
+/** One resolved theme file reduced to what grouping and previews need. */
+export interface ThemeFileSummary extends ThemeVariant {
+  name: string;
+}
+
+/** What the renderer needs to list a grouped Theme without loading every full file. */
+export interface ThemeSummary {
+  id: string;
+  name: string;
+  /** Bundled with the app, or from (or overridden by) the user's themes folder. */
+  source: 'bundled' | 'user';
+  light?: ThemeVariant;
+  dark?: ThemeVariant;
+}
+
+export interface BundledThemeGroup {
+  id: string;
+  name: string;
+  light: string;
+  dark: string;
+}
+
+export const BUNDLED_THEME_GROUPS: ReadonlyArray<BundledThemeGroup> = [
+  { id: 'normie', name: 'Normie', light: 'normie-light', dark: 'normie-dark' },
+  { id: 'catppuccin', name: 'Catppuccin', light: 'catppuccin-latte', dark: 'catppuccin-mocha' },
+  { id: 'github', name: 'GitHub', light: 'github-light-default', dark: 'github-dark-default' },
+  { id: 'gruvbox', name: 'Gruvbox', light: 'gruvbox-light-medium', dark: 'gruvbox-dark-medium' },
+  { id: 'kanagawa', name: 'Kanagawa', light: 'kanagawa-lotus', dark: 'kanagawa-wave' },
+  { id: 'rose-pine', name: 'Rosé Pine', light: 'rose-pine-dawn', dark: 'rose-pine' },
+  { id: 'solarized', name: 'Solarized', light: 'solarized-light', dark: 'solarized-dark' },
+  { id: 'tokyo-night', name: 'Tokyo Night', light: 'tokyo-night-light', dark: 'tokyo-night' },
+];
+
+const toVariant = (f: ThemeFileSummary): ThemeVariant => ({ id: f.id, type: f.type, source: f.source, colors: f.colors });
+
+const stripModeSuffix = (name: string) => name.replace(/\s+(?:light|dark)$/i, '').trim();
+
+/**
+ * Group loaded theme files into user-facing Themes: bundled light/dark pairs first, then `<base>-light` / `<base>-dark`
+ * pairs, then standalone single-mode files, sorted by name.
+ */
+export function groupThemes(files: ReadonlyArray<ThemeFileSummary>): Array<ThemeSummary> {
+  const byId = new Map(files.map((f) => [f.id, f]));
+  const used = new Set<string>();
+  const emittedIds = new Set<string>();
+  const themes: Array<ThemeSummary> = [];
+
+  for (const g of BUNDLED_THEME_GROUPS) {
+    const light = byId.get(g.light);
+    const dark = byId.get(g.dark);
+    if (!light && !dark) {
+      continue;
+    }
+    if (light) {
+      used.add(light.id);
+    }
+    if (dark) {
+      used.add(dark.id);
+    }
+    emittedIds.add(g.id);
+    const summary: ThemeSummary = {
+      id: g.id,
+      name: g.name,
+      source: light?.source === 'user' || dark?.source === 'user' ? 'user' : 'bundled',
+    };
+    if (light) {
+      summary.light = toVariant(light);
+    }
+    if (dark) {
+      summary.dark = toVariant(dark);
+    }
+    themes.push(summary);
+  }
+
+  for (const f of files) {
+    if (used.has(f.id) || !f.id.endsWith('-light') || f.type !== 'light') {
+      continue;
+    }
+    const base = f.id.slice(0, -'-light'.length);
+    const dark = byId.get(`${base}-dark`);
+    if (!base || emittedIds.has(base) || !dark || used.has(dark.id) || dark.type !== 'dark') {
+      continue;
+    }
+    used.add(f.id);
+    used.add(dark.id);
+    emittedIds.add(base);
+    themes.push({
+      id: base,
+      name: stripModeSuffix(f.name) || stripModeSuffix(dark.name) || base,
+      source: f.source === 'user' || dark.source === 'user' ? 'user' : 'bundled',
+      light: toVariant(f),
+      dark: toVariant(dark),
+    });
+  }
+
+  for (const f of files) {
+    if (used.has(f.id)) {
+      continue;
+    }
+    themes.push({
+      id: f.id,
+      name: f.name,
+      source: f.source,
+      [f.type]: toVariant(f),
+    });
+  }
+
+  themes.sort((a, b) => a.name.localeCompare(b.name));
+  return themes;
 }
 
 /** Every VS Code key normie's CSS variables come from (theme-tokens reads only these). */
@@ -230,31 +339,55 @@ export function previewColors(colors: Readonly<Record<string, string>>): Record<
   return Object.fromEntries(Object.entries(colors).filter(([k]) => TOKEN_KEYS.has(k) || k.startsWith('terminal.ansi')));
 }
 
-/** How the user picked: one theme always, or a light and a dark one that follow the system. */
-export type ThemeChoice = { mode: 'fixed'; id: string } | { mode: 'system'; light: string; dark: string };
+export const COLOR_MODES = ['system', 'light', 'dark'] as const;
+export type ColorMode = (typeof COLOR_MODES)[number];
 
+/** How the user picked: a grouped Theme and a Color Mode (System, Light, or Dark). */
+export type ThemeChoice = {
+  theme: string;
+  mode: ColorMode;
+};
+
+export const DEFAULT_THEME = 'normie';
 export const DEFAULT_LIGHT = 'normie-light';
 export const DEFAULT_DARK = 'normie-dark';
-export const DEFAULT_CHOICE: ThemeChoice = { mode: 'system', light: DEFAULT_LIGHT, dark: DEFAULT_DARK };
+export const DEFAULT_CHOICE: ThemeChoice = { theme: DEFAULT_THEME, mode: 'system' };
 
-/** A choice from settings.json, or the default when it's missing or malformed. */
+const groupIdFor = (fileId: string): string => BUNDLED_THEME_GROUPS.find((g) => g.light === fileId || g.dark === fileId)?.id ?? fileId;
+
+/** A choice from settings.json (migrating pre-grouping formats), or the default when missing or malformed. */
 export function choiceFrom(v: unknown): ThemeChoice {
-  if (typeof v === 'object' && v !== null && 'mode' in v) {
-    if (v.mode === 'fixed' && 'id' in v && typeof v.id === 'string') {
-      return { mode: 'fixed', id: v.id };
+  if (typeof v !== 'object' || v === null) {
+    return DEFAULT_CHOICE;
+  }
+  if ('theme' in v && typeof v.theme === 'string' && v.theme.trim()) {
+    const mode = 'mode' in v ? (COLOR_MODES.find((m) => m === v.mode) ?? 'system') : 'system';
+    return { theme: v.theme.trim(), mode };
+  }
+  if ('mode' in v) {
+    if (v.mode === 'fixed' && 'id' in v && typeof v.id === 'string' && v.id.trim()) {
+      const id = v.id.trim();
+      const group = BUNDLED_THEME_GROUPS.find((g) => g.light === id || g.dark === id);
+      if (group) {
+        return { theme: group.id, mode: group.light === id ? 'light' : 'dark' };
+      }
+      return { theme: id, mode: 'system' };
     }
     if (v.mode === 'system') {
-      const light = 'light' in v && typeof v.light === 'string' ? v.light : DEFAULT_LIGHT;
-      const dark = 'dark' in v && typeof v.dark === 'string' ? v.dark : DEFAULT_DARK;
-      return { mode: 'system', light, dark };
+      const light = 'light' in v && typeof v.light === 'string' && v.light.trim() ? groupIdFor(v.light.trim()) : DEFAULT_THEME;
+      const dark = 'dark' in v && typeof v.dark === 'string' && v.dark.trim() ? groupIdFor(v.dark.trim()) : DEFAULT_THEME;
+      const theme = light === dark ? light : dark !== DEFAULT_THEME ? dark : light !== DEFAULT_THEME ? light : DEFAULT_THEME;
+      return { theme, mode: 'system' };
     }
   }
   return DEFAULT_CHOICE;
 }
 
-/** The theme on screen, the choice that picked it, and why it isn't the chosen one when a file was missing or broken. */
+/** The theme on screen, the Theme it belongs to, the choice that picked it, and any fallback reason. */
 export interface ActiveTheme {
   theme: ResolvedTheme;
+  themeId: string;
+  themeName: string;
   choice: ThemeChoice;
   problem?: string;
 }
@@ -265,16 +398,16 @@ export interface ThemeList {
   problems: Array<string>;
 }
 
-/** The theme chosen before themes were files (kept in the window's storage): the file that keeps that look. */
+/** The theme chosen before themes were files (kept in the window's storage): the Theme choice that keeps that look. */
 export function legacyChoice(old: unknown): ThemeChoice | undefined {
   if (old === 'mocha') {
-    return { mode: 'fixed', id: 'catppuccin-mocha' };
+    return { theme: 'catppuccin', mode: 'dark' };
   }
   if (old === 'latte') {
-    return { mode: 'fixed', id: 'catppuccin-latte' };
+    return { theme: 'catppuccin', mode: 'light' };
   }
   if (old === 'system') {
-    return { mode: 'system', light: 'catppuccin-latte', dark: 'catppuccin-mocha' };
+    return { theme: 'catppuccin', mode: 'system' };
   }
   return undefined;
 }

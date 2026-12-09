@@ -4,8 +4,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { errorMessage } from '../core/errors';
-import { DEFAULT_DARK, DEFAULT_LIGHT, previewColors, resolveTheme } from '../core/vscode-theme';
-import type { ResolvedTheme, ThemeChoice, ThemeList, ThemeSummary } from '../core/vscode-theme';
+import { BUNDLED_THEME_GROUPS, DEFAULT_DARK, DEFAULT_LIGHT, DEFAULT_THEME, groupThemes, previewColors, resolveTheme } from '../core/vscode-theme';
+import type { ResolvedTheme, ThemeChoice, ThemeFileSummary, ThemeList } from '../core/vscode-theme';
 
 export class ThemeStore {
   constructor(
@@ -13,23 +13,22 @@ export class ThemeStore {
     private readonly userDir: string,
   ) {}
 
-  /** Every theme that loads, sorted by name, and the files that didn't. */
+  /** Every grouped Theme that loads, sorted by name, and the files that didn't. */
   list(): ThemeList {
-    const themes: Array<ThemeSummary> = [];
+    const loaded: Array<ThemeFileSummary> = [];
     const problems: Array<string> = [];
     for (const [id, source] of this.ids()) {
       try {
         const t = this.resolve(id);
-        themes.push({ id, name: t.name, type: t.type, source, colors: previewColors(t.colors) });
+        loaded.push({ id, name: t.name, type: t.type, source, colors: previewColors(t.colors) });
       } catch (error) {
         problems.push(`themes/${id}.json ${errorMessage(error)}`);
       }
     }
-    themes.sort((a, b) => a.name.localeCompare(b.name));
-    return { themes, problems };
+    return { themes: groupThemes(loaded), problems };
   }
 
-  /** A theme by id, merged over the themes it includes. Throws when it's missing or broken. */
+  /** A theme file by id, merged over the themes it includes. Throws when it's missing or broken. */
   resolve(id: string): ResolvedTheme {
     return resolveTheme(id, (ref, from) => {
       const file = from ? this.includePath(ref, from) : this.fileOf(ref);
@@ -41,26 +40,63 @@ export class ThemeStore {
   }
 
   /**
-   * The theme a choice stands for right now (`dark`: the system is in dark mode). A missing or broken theme falls
-   * back to Normie's own for its side, with the reason.
+   * The file a Theme choice resolves to right now (`systemDark`: the system is in dark mode). Single-mode Themes
+   * render in their available mode without changing the choice. A missing or broken theme falls back to Normie's own
+   * for its side, with the reason.
    */
-  active(choice: ThemeChoice, dark: boolean) {
-    const id = choice.mode === 'fixed' ? choice.id : dark ? choice.dark : choice.light;
+  active(choice: ThemeChoice, systemDark: boolean) {
+    const wantDark = choice.mode === 'dark' ? true : choice.mode === 'light' ? false : systemDark;
+    const { fileId, themeId, themeName } = this.pickTarget(choice.theme, wantDark);
     try {
-      return { theme: this.resolve(id), problem: undefined };
+      return { theme: this.resolve(fileId), themeId, themeName, problem: undefined };
     } catch (error) {
-      const fallback = dark ? DEFAULT_DARK : DEFAULT_LIGHT;
-      return { theme: this.resolve(fallback), problem: `Theme ${id} ${errorMessage(error)}; using ${fallback}` };
+      const fallback = wantDark ? DEFAULT_DARK : DEFAULT_LIGHT;
+      return {
+        theme: this.resolve(fallback),
+        themeId: DEFAULT_THEME,
+        themeName: 'Normie',
+        problem: `Theme ${choice.theme} ${errorMessage(error)}; using ${fallback}`,
+      };
     }
   }
 
-  /** Whether a theme id names a file that exists. */
+  /** Whether a theme file id exists on disk. */
   has(id: string) {
     return this.fileOf(id) !== undefined;
   }
 
-  private ids(): Map<string, ThemeSummary['source']> {
-    const ids = new Map<string, ThemeSummary['source']>();
+  /** Whether a grouped Theme id (or legacy file id) exists in the catalog. */
+  hasTheme(id: string): boolean {
+    if (this.has(id)) {
+      return true;
+    }
+    if (BUNDLED_THEME_GROUPS.some((g) => g.id === id && (this.has(g.light) || this.has(g.dark)))) {
+      return true;
+    }
+    return this.list().themes.some((t) => t.id === id);
+  }
+
+  private pickTarget(id: string, wantDark: boolean) {
+    const group = BUNDLED_THEME_GROUPS.find((g) => g.id === id);
+    if (group) {
+      const primary = wantDark ? group.dark : group.light;
+      const secondary = wantDark ? group.light : group.dark;
+      const fileId = this.has(primary) || !this.has(secondary) ? primary : secondary;
+      return { fileId, themeId: group.id, themeName: group.name };
+    }
+    const all = this.list().themes;
+    const found = all.find((t) => t.id === id) ?? all.find((t) => t.light?.id === id || t.dark?.id === id);
+    if (found) {
+      const variant = wantDark ? (found.dark ?? found.light) : (found.light ?? found.dark);
+      if (variant) {
+        return { fileId: variant.id, themeId: found.id, themeName: found.name };
+      }
+    }
+    return { fileId: id, themeId: id, themeName: id };
+  }
+
+  private ids(): Map<string, ThemeFileSummary['source']> {
+    const ids = new Map<string, ThemeFileSummary['source']>();
     for (const [dir, source] of [
       [this.bundledDir, 'bundled'],
       [this.userDir, 'user'],

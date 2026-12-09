@@ -57,3 +57,13 @@ _Avoid_: Queue, drafts
 **Send Later**:
 Scheduling a message in the **Outbox** to go out at a chosen time.
 _Avoid_: Scheduled send, delayed send
+
+### Appearance
+
+**Theme**:
+A named color palette for the app, providing a light look, a dark look, or both.
+_Avoid_: Color scheme, skin, theme file
+
+**Color Mode**:
+Whether the app renders in **Light**, **Dark**, or follows **System**. A **Theme** with only one look renders in that look without changing the saved **Color Mode**.
+_Avoid_: Appearance mode, dark mode toggle
