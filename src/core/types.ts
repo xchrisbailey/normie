@@ -332,3 +332,15 @@ export type CoreNotice =
   | { type: 'arrived'; keys: Array<string> }
   /** A message couldn't be sent and was taken out of the Outbox; the renderer reopens it. */
   | { type: 'send-failed'; id: number; error: string };
+
+/** Where updating Normie stands (main's updater, shown by the renderer). */
+export type UpdateState =
+  | { type: 'idle' }
+  | { type: 'checking' }
+  | { type: 'current'; version: string }
+  | { type: 'downloading' }
+  /** Downloaded and waiting for a restart; `name` is the release's name, such as "Normie 0.2.0". */
+  | { type: 'ready'; name: string }
+  | { type: 'error'; message: string }
+  /** Updates don't run here: a build from source (dev or installed), or an app outside the Applications folder. */
+  | { type: 'off'; reason: 'source' | 'location' };

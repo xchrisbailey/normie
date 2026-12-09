@@ -28,10 +28,16 @@ import type { PasswordAccountInput } from './auth/password-accounts';
 import { verifyPasswordAccount } from './auth/verify';
 import { BUDGETS } from '../core/budgets';
 import { mergeKeymap } from '../renderer/commands/keymap';
-import { menuSections } from '../renderer/commands/menu';
+import { APP_SECTION, menuSections } from '../renderer/commands/menu';
+import type { MenuEntry } from '../renderer/commands/menu';
 import { runBench } from './bench';
 import { runSmoke } from './smoke';
 import { ThemeStore } from './themes';
+import { startUpdates } from './updates';
+import type { Updater } from './updates';
+import { stubUpdateFeed } from './update-feed';
+import type { StubUpdateFeed } from './update-feed';
+import type { UpdateState } from '../core/types';
 import { ACTIONS } from '../renderer/commands/registry';
 import { themeTokens } from '../renderer/theme-tokens';
 
@@ -56,6 +62,10 @@ let syncProc: UtilityProcess | undefined;
 let win: BrowserWindow | undefined;
 /** Times the sync process was asked to check for changes, for smoke. */
 let polls = 0;
+
+let updater: Updater | undefined;
+/** Smoke's own update feed, which it switches between "up to date" and "an update that won't download". */
+let smokeFeed: StubUpdateFeed | undefined;
 
 /** Ask every Account's engine to check its server for changes now. */
 function pollSync() {
@@ -278,8 +288,8 @@ const openedAtLogin = process.platform === 'darwin' && app.isPackaged && app.get
 // --- The menu bar item: open Normie, the Inbox count, start at login, quit.
 
 /** Which build this is (set by electron.vite.config.mts): commit and build time. */
-declare const __NORMIE_BUILD__: { commit: string; time: string } | undefined;
-const buildInfo = __NORMIE_BUILD__ === undefined ? { commit: 'dev', time: '' } : __NORMIE_BUILD__;
+declare const __NORMIE_BUILD__: { commit: string; time: string; release: boolean } | undefined;
+const buildInfo = __NORMIE_BUILD__ === undefined ? { commit: 'dev', time: '', release: false } : __NORMIE_BUILD__;
 const buildLabel = `${buildInfo.commit}${buildInfo.time ? `, built ${new Date(buildInfo.time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : ''}`;
 
 let tray: Tray | undefined;
@@ -319,6 +329,7 @@ function updateTray() {
       { label: 'Open Normie', click: openWindow },
       { label: inboxCount === 1 ? '1 Thread in the Inbox' : `${inboxCount} Threads in the Inbox`, enabled: false },
       { type: 'separator' },
+      ...(updater?.state().type === 'ready' ? [{ label: 'Restart to Update', click: () => updater?.install() }, { type: 'separator' as const }] : []),
       { label: 'Start at Login', type: 'checkbox', checked: loginItem(), enabled: app.isPackaged, click: (i) => setLoginItem(i.checked) },
       { type: 'separator' },
       { label: `Build ${buildLabel}`, enabled: false },
@@ -525,6 +536,7 @@ async function onRendererReady(info: { rows: number; view: 'list' | 'empty' }) {
       userFile: (name) => path.join(app.getPath('userData'), name),
       noRealAccounts,
       polls: () => polls,
+      updateFeed: (mode) => expected(smokeFeed, 'the smoke update feed').serve(mode),
     },
     Math.round(performance.now() - launchedAt),
   );
@@ -585,6 +597,57 @@ ipcMain.on('notify', (_e, n: { key: string; title: string; body: string }) => {
 });
 
 ipcMain.on('mail:check', pollSync);
+
+ipcMain.handle('update:get', (): UpdateState => updater?.state() ?? { type: 'idle' });
+ipcMain.handle('update:check', async (): Promise<UpdateState> => {
+  if (!updater) {
+    return { type: 'idle' };
+  }
+  const state = updater.state();
+  // Squirrel can't replace an app running from the DMG or from where macOS moved it to open it, so offer the move.
+  if (state.type === 'off' && state.reason === 'location' && win) {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question',
+      message: 'Move Normie to the Applications folder?',
+      detail: 'Normie can only update itself from the Applications folder. It reopens from there after the move.',
+      buttons: ['Move to Applications', 'Not Now'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response === 0) {
+      quitting = true;
+      try {
+        app.moveToApplicationsFolder();
+      } catch (error) {
+        quitting = false;
+        return { type: 'error', message: errorMessage(error) };
+      }
+    }
+    return state;
+  }
+  return updater.check();
+});
+ipcMain.handle('update:install', () => updater?.install() ?? false);
+
+/** Updates start once the app is up: smoke points them at its own feed, which it has to start first. */
+async function startUpdater() {
+  if (smoke) {
+    smokeFeed = await stubUpdateFeed();
+  }
+  updater = startUpdates({
+    feed: smokeFeed?.url ?? process.env.NORMIE_UPDATE_FEED,
+    release: buildInfo.release,
+    background: !smoke && !bench && !coldStartRun,
+    onState: (s) => {
+      win?.webContents.send('update:state', s);
+      updateTray();
+    },
+    // The window only hides on close unless Normie is quitting, which would stop the install.
+    beforeInstall: () => {
+      quitting = true;
+    },
+  });
+}
 
 ipcMain.on('open-link', (_e, url: unknown) => {
   if (typeof url === 'string' && /^(https?|mailto):/i.test(url)) {
@@ -684,21 +747,42 @@ ipcMain.handle('keymap:get', () => keymap);
 ipcMain.handle('snippets:get', () => snippets);
 ipcMain.handle('splits:get', () => splitsFile);
 
+function menuItems(entries: Array<MenuEntry>) {
+  return entries.map((e) => {
+    const item: MenuItemConstructorOptions = { label: e.label, click: () => win?.webContents.send('menu:action', e.ids) };
+    if (e.accelerator) {
+      item.accelerator = e.accelerator;
+      item.registerAccelerator = e.registerAccelerator;
+    }
+    return item;
+  });
+}
+
 /** Native menus: the standard Mac menus plus Go, Thread and View built from the registry, with the user's keys. */
 function buildMenu() {
-  const fromRegistry: Array<MenuItemConstructorOptions> = menuSections(mergeKeymap(ACTIONS, keymap.file).actions).map((s) => ({
-    label: s.label,
-    submenu: s.entries.map((e) => {
-      const item: MenuItemConstructorOptions = { label: e.label, click: () => win?.webContents.send('menu:action', e.ids) };
-      if (e.accelerator) {
-        item.accelerator = e.accelerator;
-        item.registerAccelerator = e.registerAccelerator;
-      }
-      return item;
-    }),
-  }));
+  const sections = menuSections(mergeKeymap(ACTIONS, keymap.file).actions);
+  const appSection = sections.find((s) => s.label === APP_SECTION);
+  const fromRegistry: Array<MenuItemConstructorOptions> = sections
+    .filter((s) => s !== appSection)
+    .map((s) => ({ label: s.label, submenu: menuItems(s.entries) }));
+  // The standard app menu, with the update commands under About, where Mac apps keep them.
+  const appMenu: MenuItemConstructorOptions = {
+    label: app.name,
+    submenu: [
+      { role: 'about' },
+      ...menuItems(appSection?.entries ?? []),
+      { type: 'separator' },
+      { role: 'services' },
+      { type: 'separator' },
+      { role: 'hide' },
+      { role: 'hideOthers' },
+      { role: 'unhide' },
+      { type: 'separator' },
+      { role: 'quit' },
+    ],
+  };
   const template: Array<MenuItemConstructorOptions> = [
-    ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : [{ role: 'fileMenu' as const }]),
+    ...(process.platform === 'darwin' ? [appMenu] : [{ role: 'fileMenu' as const }]),
     // Undo is ours: in a text field it undoes typing; elsewhere it's Undo Send.
     {
       label: 'Edit',
@@ -744,6 +828,7 @@ app.once('ready', () => {
   initAccounts();
   startData();
   createWindow();
+  startUpdater().catch(logError);
   // If the renderer never reports a first frame, still start sync.
   setTimeout(startSync, 5000);
   if (smoke || bench || coldStartRun) {

@@ -18,6 +18,7 @@ import { Palette } from './Palette';
 import type { FrameHandle } from './MailFrame';
 import { blockedMessages, Reader } from './Reader';
 import { SyncBadge } from './SyncBadge';
+import { UpdateBadge, updateNote } from './UpdateBadge';
 import { ThreadCache } from './thread-cache';
 import { toNotify } from './notify';
 import { KeyHelp } from './KeyHelp';
@@ -507,6 +508,17 @@ function Inbox({ core }: { core: CoreClient | null }) {
     'filter.all': () => filterAccount(0),
     'split.next': () => stepSplit(1),
     'split.prev': () => stepSplit(-1),
+    'update.check': () => {
+      setNote('Checking for updates…');
+      void window.normie.checkForUpdates().then((s) => setNote(updateNote(s)));
+    },
+    'update.install': () => {
+      void window.normie.installUpdate().then((ok) => {
+        if (!ok) {
+          setNote('No update is ready to install. Check for Updates looks for one.');
+        }
+      });
+    },
     'app.loginItem': () => {
       void window.normie
         .toggleLoginItem()
@@ -925,7 +937,12 @@ function Inbox({ core }: { core: CoreClient | null }) {
         summaries={summaries}
         onOpenSplit={openSplit}
         actions={keymap.actions}
-        sync={<SyncBadge core={core} />}
+        sync={
+          <>
+            <UpdateBadge onInstall={() => runAction(['update.install'])} />
+            <SyncBadge core={core} />
+          </>
+        }
         onInbox={() => {
           closeSearch();
           openSplit('inbox');

@@ -800,6 +800,15 @@ body {
   font-size: calc(12px * var(--fs));
   font-variant-numeric: tabular-nums;
 }
+.update-badge {
+  color: var(--accent);
+  font-size: calc(12px * var(--fs));
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
 .sync-note {
   color: var(--fg2);
   font-size: calc(12px * var(--fs));
