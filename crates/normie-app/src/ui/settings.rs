@@ -2,9 +2,7 @@
 
 use crate::app::NormieApp;
 use crate::ui::theme::ThemePalette;
-use normie_core::config::{
-    Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily,
-};
+use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextStyle, Tx, col, el, row, text,
@@ -83,11 +81,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
                 )
                 .child(text("Settings").font(title_style).color(palette.fg)),
         )
-        .child(
-            text("Esc to close")
-                .font(note_style)
-                .color(palette.fg3),
-        );
+        .child(text("Esc to close").font(note_style).color(palette.fg3));
 
     let mut tabs = row()
         .key("settings-tabs")
@@ -110,15 +104,19 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
                 .px(12.0)
                 .py(6.0)
                 .radius(6.0)
-                .fill(if active { palette.sel } else { Color::TRANSPARENT })
+                .fill(if active {
+                    palette.sel
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |app: &mut NormieApp| {
                     app.settings_tab = tab;
                 })
-                .child(
-                    text(tab.label())
-                        .font(label_style)
-                        .color(if active { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text(tab.label()).font(label_style).color(if active {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
 
@@ -162,19 +160,14 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(
-            col()
-                .w_full()
-                .items_center()
-                .py(24.0)
-                .px(24.0)
-                .child(
-                    col()
-                        .key("settings-body")
-                        .w_full()
-                        .max_w(720.0)
-                        .gap(28.0)
-                        .child(body_content),
-                ),
+            col().w_full().items_center().py(24.0).px(24.0).child(
+                col()
+                    .key("settings-body")
+                    .w_full()
+                    .max_w(720.0)
+                    .gap(28.0)
+                    .child(body_content),
+            ),
         );
 
     col()
@@ -391,7 +384,12 @@ fn appearance_tab(
         note_style,
     );
 
-    let theme_ids: Vec<String> = state.theme_list.themes.iter().map(|t| t.id.clone()).collect();
+    let theme_ids: Vec<String> = state
+        .theme_list
+        .themes
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
     let mut grid = row()
         .key("settings-theme-grid")
         .role("listbox")
@@ -441,7 +439,11 @@ fn appearance_tab(
         );
     }
 
-    col().w_full().gap(28.0).child(look_section).child(theme_section)
+    col()
+        .w_full()
+        .gap(28.0)
+        .child(look_section)
+        .child(theme_section)
 }
 
 fn handle_theme_grid_key(
@@ -482,7 +484,9 @@ fn setting_row(
     body_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
-    let mut left = col().gap(2.0).child(text(label).font(body_style).color(palette.fg));
+    let mut left = col()
+        .gap(2.0)
+        .child(text(label).font(body_style).color(palette.fg));
     if let Some(n) = note {
         left = left.child(text(n).font(note_style).color(palette.fg3));
     }
@@ -542,11 +546,11 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
                     cb(app, tx, value);
                 })
-                .child(
-                    text(label)
-                        .font(label_style)
-                        .color(if selected { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text(label).font(label_style).color(if selected {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
     container
@@ -601,11 +605,11 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
                     next.size = size;
                     app.set_appearance(next, Some(tx));
                 })
-                .child(
-                    text("A")
-                        .font(glyph_style)
-                        .color(if selected { palette.fg } else { palette.fg2 }),
-                ),
+                .child(text("A").font(glyph_style).color(if selected {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })),
         );
     }
     container
@@ -630,7 +634,11 @@ fn switch_control(
         .h(20.0)
         .padding(2.0)
         .radius(10.0)
-        .fill(if checked { palette.accent } else { palette.line2 })
+        .fill(if checked {
+            palette.accent
+        } else {
+            palette.line2
+        })
         .on_press_tx(on_toggle)
         .child(
             el().ml(thumb_offset)
@@ -801,7 +809,11 @@ fn draw_mini_variant(
         let ry = rows_top + r as f32 * (row_h + row_gap);
         if r == 0 {
             shape = emit_poly(shape, &rect_poly(pad, ry, inner_w, row_h), p.sel);
-            shape = emit_poly(shape, &circle_poly(pad + 7.0, ry + row_h * 0.5, 2.0, 8), p.accent);
+            shape = emit_poly(
+                shape,
+                &circle_poly(pad + 7.0, ry + row_h * 0.5, 2.0, 8),
+                p.accent,
+            );
         }
         let from_x = pad + 14.0;
         let from_w = (inner_w - 18.0) * 0.26;
@@ -810,7 +822,11 @@ fn draw_mini_variant(
 
         let subj_x = from_x + from_w + 5.0;
         let avail_subj = (pad + inner_w - 5.0 - subj_x).max(4.0);
-        let subj_w = if r == 2 { avail_subj * 0.45 } else { avail_subj };
+        let subj_w = if r == 2 {
+            avail_subj * 0.45
+        } else {
+            avail_subj
+        };
         shape = emit_poly(shape, &rect_poly(subj_x, bar_y, subj_w, 4.0), p.fg3);
     }
 

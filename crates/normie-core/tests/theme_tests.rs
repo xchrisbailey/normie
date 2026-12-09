@@ -12,10 +12,8 @@ struct TempThemeDir(PathBuf);
 impl TempThemeDir {
     fn new() -> Self {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "normie-theme-test-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("normie-theme-test-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -148,7 +146,11 @@ fn user_themes_override_bundled_and_group_custom_pairs() {
         Some("#010203")
     );
 
-    let acme = list.themes.iter().find(|t| t.id == "acme").expect("acme pair");
+    let acme = list
+        .themes
+        .iter()
+        .find(|t| t.id == "acme")
+        .expect("acme pair");
     assert_eq!(acme.name, "Acme");
     assert_eq!(acme.source, ThemeSource::User);
     assert_eq!(acme.light.as_ref().unwrap().id, "acme-light");

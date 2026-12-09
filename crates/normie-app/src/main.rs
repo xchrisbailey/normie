@@ -3,6 +3,7 @@
 use normie_app::app::{NormieApp, app_spec};
 use normie_app::commands::{color_scheme_of, configure_app_menus};
 use normie_app::credentials::{RuneCredentialStore, StartupAccounts, load_startup_accounts};
+use normie_app::reader::webview;
 use normie_app::smoke;
 use normie_core::config::load_settings_or_default;
 use normie_core::credentials::CredentialStore;
@@ -30,6 +31,19 @@ fn main() -> ExitCode {
         }
         println!("[normie-smoke] ok");
         return ExitCode::SUCCESS;
+    }
+
+    if args.iter().any(|a| a == "--webview-selftest") {
+        match webview::run_webview_selftest() {
+            Ok(summary) => {
+                println!("[normie-webview-selftest] PASS {summary}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("[normie-webview-selftest] FAILED: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let use_fake = args.iter().any(|a| a == "--fake");

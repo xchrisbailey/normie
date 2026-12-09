@@ -1,6 +1,8 @@
 use normie_app::app::{NormieApp, app_spec};
 use normie_app::ui::settings::SettingsTab;
-use normie_core::config::{Appearance, ColorMode, Density, FontChoice, FontFamily, load_settings_or_default};
+use normie_core::config::{
+    Appearance, ColorMode, Density, FontChoice, FontFamily, load_settings_or_default,
+};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::store::Store;
 use normie_core::themes::ThemeType;
@@ -212,9 +214,7 @@ fn live_watcher_reloads_settings_and_user_themes_into_normie_app() {
         if !batch.is_empty() {
             app.apply_watch_events(&batch, None);
         }
-        if app.theme_id == "sunrise"
-            && app.theme_list.themes.iter().any(|t| t.id == "sunrise")
-        {
+        if app.theme_id == "sunrise" && app.theme_list.themes.iter().any(|t| t.id == "sunrise") {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
