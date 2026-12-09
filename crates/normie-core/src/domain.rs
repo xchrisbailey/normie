@@ -61,6 +61,22 @@ pub struct Identity {
     pub name: Option<String>,
 }
 
+impl Identity {
+    /// Converts this [`Identity`] into an [`Address`] for Composer/MIME headers.
+    pub fn to_address(&self) -> Address {
+        Address {
+            name: self.name.clone().filter(|n| !n.trim().is_empty()),
+            address: self.address.clone(),
+        }
+    }
+}
+
+impl From<&Identity> for Address {
+    fn from(value: &Identity) -> Self {
+        value.to_address()
+    }
+}
+
 /// One mailbox the user signs into on one mail server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +87,32 @@ pub struct Account {
     pub status: AccountStatus,
     #[serde(default)]
     pub identities: Vec<Identity>,
+}
+
+impl Account {
+    /// Returns this Account's configured [`Identity`] list, falling back to its login email.
+    pub fn effective_identities(&self) -> Vec<Identity> {
+        if self.identities.is_empty() {
+            vec![Identity {
+                account_id: self.id.clone(),
+                address: self.email.clone(),
+                name: None,
+            }]
+        } else {
+            self.identities.clone()
+        }
+    }
+
+    /// Returns this Account's default sending [`Address`] (first `Identity`, or `email` if none).
+    pub fn default_identity_address(&self) -> Address {
+        self.identities
+            .first()
+            .map(Identity::to_address)
+            .unwrap_or_else(|| Address {
+                name: None,
+                address: self.email.clone(),
+            })
+    }
 }
 
 /// A saved filter over the `Unified Inbox`, shown as a tab.
@@ -100,6 +142,16 @@ pub struct Mailbox {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MailboxRole>,
+}
+
+/// Available `Label`s for one [`Account`] and whether applying one moves the `Thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSet {
+    /// True on folder-only servers where applying a `Label` moves the `Thread`.
+    pub moves: bool,
+    /// Sorted user `Label` names for this `Account`.
+    pub names: Vec<String>,
 }
 
 /// Server capability flags driving [`MailProvider`](normie_sync) behavior.

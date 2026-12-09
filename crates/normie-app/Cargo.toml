@@ -13,6 +13,7 @@ hex.workspace = true
 libc.workspace = true
 normie-core.workspace = true
 normie-sync.workspace = true
+reqwest.workspace = true
 rune.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -22,6 +23,11 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 ureq.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+rusqlite.workspace = true
+url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

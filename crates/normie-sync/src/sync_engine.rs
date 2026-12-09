@@ -1,7 +1,9 @@
 //! Per-`Account` background Tokio sync + `IDLE` loop (`src/core/sync-engine.ts` parity).
 
 use crate::mime::extract_text;
-use crate::provider::{AsyncMailProvider, ChangesOptions, SyncError};
+use crate::provider::{
+    AsyncMailProvider, ChangesOptions, ServerQuery, SyncError, search_server_with_async_provider,
+};
 use crate::smtp::build_draft_mime;
 use normie_core::domain::{
     AccountId, AccountKind, Address, Caps, ChangeResult, MailEvent, Mailbox, MailboxRole,
@@ -226,11 +228,26 @@ impl SyncEngine {
         if exists {
             return Ok(());
         }
-        let boxes = {
+        let (mut boxes, caps) = {
             let mut prov = self.provider.lock().await;
             prov.create_mailbox(path).await?;
-            prov.list_mailboxes().await?
+            let boxes = prov.list_mailboxes().await?;
+            let caps = prov.caps();
+            (boxes, caps)
         };
+        if !caps.labels {
+            if path.eq_ignore_ascii_case("Archive")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Archive))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Archive);
+            } else if path.eq_ignore_ascii_case("Trash")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Trash))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Trash);
+            }
+        }
         self.store
             .set_mailboxes(&self.cfg.account_id, &boxes)
             .map_err(|e| SyncError::Other(e.to_string()))?;
@@ -275,10 +292,25 @@ impl SyncEngine {
                             Err(err) => Err(err),
                         }
                     } else {
-                        let mut prov = self.provider.lock().await;
-                        prov.edit(&change.mailbox, &change.uids, &change.edit)
-                            .await
-                            .map(|()| None)
+                        let mut ensure_err = None;
+                        if let Some(labels) = change.edit.add_labels.as_deref() {
+                            for label in labels {
+                                if !label.starts_with('\\')
+                                    && let Err(err) = self.ensure_mailbox(label).await
+                                {
+                                    ensure_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = ensure_err {
+                            Err(err)
+                        } else {
+                            let mut prov = self.provider.lock().await;
+                            prov.edit(&change.mailbox, &change.uids, &change.edit)
+                                .await
+                                .map(|()| None)
+                        }
                     };
 
                 match res {
@@ -341,7 +373,10 @@ impl SyncEngine {
         Ok(outcome)
     }
 
-    async fn synced_mailboxes(&self) -> Vec<String> {
+    /// Returns the mailboxes kept in sync for this `Account`.
+    ///
+    /// Gmail syncs `All Mail`; folder-only servers sync `Inbox`, `Sent`, `Archive`, `Trash`, user label folders, and `Snoozed`.
+    pub async fn synced_mailboxes(&self) -> Vec<String> {
         let meta = self.state.lock().await;
         let Some(ref primary) = meta.primary else {
             return Vec::new();
@@ -359,6 +394,11 @@ impl SyncEngine {
                 && !out.contains(&path)
             {
                 out.push(path);
+            }
+        }
+        for mb in &meta.mailboxes {
+            if mb.role.is_none() && !out.contains(&mb.path) {
+                out.push(mb.path.clone());
             }
         }
         if let Some(snoozed) = meta
@@ -545,6 +585,38 @@ impl SyncEngine {
                 Err(err)
             }
         }
+    }
+
+    /// Searches the server on demand for older or un-synced messages matching `query`, persists
+    /// them into `Store`, and returns the number of newly fetched messages.
+    pub async fn search_server(&self, query: &ServerQuery) -> Result<usize, SyncError> {
+        if query.is_empty() {
+            return Ok(0);
+        }
+        let cached_boxes = {
+            let meta = self.state.lock().await;
+            meta.mailboxes.clone()
+        };
+        let outcome = {
+            let mut prov = self.provider.lock().await;
+            let boxes = if cached_boxes.is_empty() {
+                prov.list_mailboxes().await?
+            } else {
+                cached_boxes
+            };
+            search_server_with_async_provider(
+                prov.as_mut(),
+                &self.cfg.account_id,
+                &boxes,
+                &self.store,
+                query,
+            )
+            .await?
+        };
+        if outcome.inbox_changed {
+            self.emit_inbox_changed();
+        }
+        Ok(outcome.fetched)
     }
 
     async fn sync_all_mailboxes(&self) -> Result<usize, SyncError> {

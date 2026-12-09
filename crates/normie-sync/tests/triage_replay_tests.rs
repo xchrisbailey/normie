@@ -401,3 +401,257 @@ async fn transient_error_retries_with_backoff_and_permanent_rejection_rolls_back
 
     handle.stop().await;
 }
+
+#[tokio::test]
+async fn gmail_label_apply_remove_create_and_undo_syncs_to_mock_imap() {
+    let server = MockImapServer::start_gmail().await.unwrap();
+    let base_ms = now_ms() - 60_000;
+
+    let uid1 = server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            sample_rfc5322(
+                "Ada <ada@example.com>",
+                "me@gmail.com",
+                "Label Test",
+                "<lbl-1@example.com>",
+                "Body",
+            ),
+            vec![],
+            vec!["\\Inbox".to_string()],
+            Some(9301),
+            base_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "gmail:me@gmail.com";
+
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@gmail.com".to_string(),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id, AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    let key = thread_row_key(acct_id, "9301");
+
+    // Create & apply two labels ("Receipts" and "Work/Urgent") -> creates mailboxes and applies X-GM-LABELS.
+    let add_rec = store
+        .record_action(
+            &key,
+            &ThreadAction::Label {
+                label: "Receipts".to_string(),
+                on: true,
+            },
+            base_ms,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    let add_urg = store
+        .record_action(
+            &key,
+            &ThreadAction::Label {
+                label: "Work/Urgent".to_string(),
+                on: true,
+            },
+            base_ms + 10,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+
+    let out = engine.replay_at(base_ms + 100).await.unwrap();
+    assert_eq!(out.applied, 2);
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("CREATE") && c.contains("Receipts")),
+        "expected CREATE for new Gmail label Receipts, cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("CREATE") && c.contains("Work/Urgent")),
+        "expected CREATE for new Gmail label Work/Urgent, cmds={cmds:?}"
+    );
+    let snap = server
+        .message_snapshot("[Gmail]/All Mail", uid1)
+        .await
+        .unwrap();
+    assert!(snap.labels.contains(&"Receipts".to_string()));
+    assert!(snap.labels.contains(&"Work/Urgent".to_string()));
+
+    // Remove "Receipts" -> -X-GM-LABELS while preserving "Work/Urgent".
+    let rem_rec = store
+        .record_action(
+            &key,
+            &ThreadAction::Label {
+                label: "Receipts".to_string(),
+                on: false,
+            },
+            base_ms + 200,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    engine.replay_at(base_ms + 300).await.unwrap();
+    let snap2 = server
+        .message_snapshot("[Gmail]/All Mail", uid1)
+        .await
+        .unwrap();
+    assert!(!snap2.labels.contains(&"Receipts".to_string()));
+    assert!(snap2.labels.contains(&"Work/Urgent".to_string()));
+
+    // Undo removal of "Receipts", then undo addition of "Work/Urgent".
+    store.undo_changes(&[rem_rec.changes[0].id]).unwrap();
+    engine.replay_at(base_ms + 400).await.unwrap();
+    let snap3 = server
+        .message_snapshot("[Gmail]/All Mail", uid1)
+        .await
+        .unwrap();
+    assert!(snap3.labels.contains(&"Receipts".to_string()));
+    assert!(snap3.labels.contains(&"Work/Urgent".to_string()));
+
+    store
+        .undo_changes(&[add_urg.changes[0].id, add_rec.changes[0].id])
+        .unwrap();
+    engine.replay_at(base_ms + 500).await.unwrap();
+    let snap4 = server
+        .message_snapshot("[Gmail]/All Mail", uid1)
+        .await
+        .unwrap();
+    assert!(!snap4.labels.contains(&"Receipts".to_string()));
+    assert!(!snap4.labels.contains(&"Work/Urgent".to_string()));
+    assert!(snap4.labels.contains(&"\\Inbox".to_string()));
+}
+
+#[tokio::test]
+async fn icloud_folder_label_move_create_replace_and_undo_syncs_to_mock_imap() {
+    let server = MockImapServer::start_icloud().await.unwrap();
+    let base_ms = now_ms() - 60_000;
+
+    let uid1 = server
+        .deliver_message(
+            "INBOX",
+            sample_rfc5322(
+                "Bob <bob@example.com>",
+                "me@icloud.com",
+                "Folder Label Sync",
+                "<ic-lbl-1@icloud.com>",
+                "Label me",
+            ),
+            vec![],
+            vec![],
+            None,
+            base_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@icloud.com";
+
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@icloud.com".to_string(),
+        auth: ImapAuth::Password("secret".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id, AccountKind::Imap, "me@icloud.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    let rows = store.unified_inbox(10).unwrap();
+    let key = rows[0].key.clone();
+    let thr_key = rows[0].thread_key.clone();
+
+    // Create & apply "Receipts" -> creates IMAP folder and moves from INBOX to "Receipts".
+    let mv1 = store
+        .record_action(
+            &key,
+            &ThreadAction::Label {
+                label: "Receipts".to_string(),
+                on: true,
+            },
+            base_ms,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    engine.replay_at(base_ms + 100).await.unwrap();
+    assert!(server.message_snapshot("INBOX", uid1).await.is_none());
+    assert_eq!(server.mailbox_uids("Receipts").await.len(), 1);
+    assert_eq!(
+        store
+            .thread_row(acct_id, &thr_key)
+            .unwrap()
+            .unwrap()
+            .tags
+            .labels,
+        vec!["Receipts".to_string()]
+    );
+
+    // Replace with newly created "Travel" -> moves from "Receipts" to "Travel".
+    let mv2 = store
+        .record_action(
+            &key,
+            &ThreadAction::Label {
+                label: "Travel".to_string(),
+                on: true,
+            },
+            base_ms + 200,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    engine.replay_at(base_ms + 300).await.unwrap();
+    assert!(server.mailbox_uids("Receipts").await.is_empty());
+    assert_eq!(server.mailbox_uids("Travel").await.len(), 1);
+
+    // Syncing again preserves the folder-labeled thread in SQLite with single label "Travel".
+    engine.sync_once().await.unwrap();
+    let row_synced = store.thread_row(acct_id, &thr_key).unwrap().unwrap();
+    assert_eq!(row_synced.tags.labels, vec!["Travel".to_string()]);
+
+    // Undo "Travel" -> moves back to "Receipts"; undo "Receipts" -> moves back to INBOX.
+    store.undo_changes(&[mv2.changes[0].id]).unwrap();
+    engine.replay_at(base_ms + 400).await.unwrap();
+    assert!(server.mailbox_uids("Travel").await.is_empty());
+    assert_eq!(server.mailbox_uids("Receipts").await.len(), 1);
+    assert_eq!(
+        store
+            .thread_row(acct_id, &thr_key)
+            .unwrap()
+            .unwrap()
+            .tags
+            .labels,
+        vec!["Receipts".to_string()]
+    );
+
+    store.undo_changes(&[mv1.changes[0].id]).unwrap();
+    engine.replay_at(base_ms + 500).await.unwrap();
+    assert!(server.mailbox_uids("Receipts").await.is_empty());
+    assert_eq!(server.mailbox_uids("INBOX").await.len(), 1);
+    assert_eq!(store.unified_inbox(10).unwrap().len(), 1);
+}

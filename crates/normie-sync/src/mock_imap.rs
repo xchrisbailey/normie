@@ -1,8 +1,10 @@
 //! Reusable in-process Tokio mock IMAP server harness for integration tests.
 
+use crate::provider::matches_raw_message;
 use base64::Engine as _;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use mail_parser::MessageParser;
+use normie_core::search::parse_search_query;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -188,6 +190,41 @@ impl MockImapState {
             next_gmail_id: 2_000_000_000,
         }
     }
+
+    /// Generic folder-only IMAP server without `SPECIAL-USE` or `X-GM-EXT-1`, supporting `MOVE` + `UIDPLUS`.
+    pub fn generic_imap() -> Self {
+        let mut mailboxes = BTreeMap::new();
+        for (path, uv) in [
+            ("INBOX", 300),
+            ("Sent", 301),
+            ("Archive", 302),
+            ("Trash", 303),
+            ("Work", 304),
+        ] {
+            mailboxes.insert(
+                path.to_string(),
+                MockMailbox::new(path, vec!["\\HasNoChildren".to_string()], uv),
+            );
+        }
+        Self {
+            capabilities: vec![
+                "IMAP4rev1".to_string(),
+                "IDLE".to_string(),
+                "UIDPLUS".to_string(),
+                "MOVE".to_string(),
+                "CONDSTORE".to_string(),
+                "AUTH=PLAIN".to_string(),
+            ],
+            mailboxes,
+            expected_user: None,
+            expected_password: None,
+            rejected_error: None,
+            fail_next_select: None,
+            fail_store_or_move: VecDeque::new(),
+            recorded_commands: Vec::new(),
+            next_gmail_id: 3_000_000_000,
+        }
+    }
 }
 
 /// An in-process TCP mock IMAP server for deterministic protocol and sync testing.
@@ -215,6 +252,11 @@ impl MockImapServer {
     /// Starts an iCloud/generic-configured mock IMAP server bound to `127.0.0.1:0`.
     pub async fn start_icloud() -> std::io::Result<Self> {
         Self::start_with_state(MockImapState::icloud()).await
+    }
+
+    /// Starts a generic folder-only mock IMAP server (no `SPECIAL-USE`, with `MOVE`) bound to `127.0.0.1:0`.
+    pub async fn start_generic_imap() -> std::io::Result<Self> {
+        Self::start_with_state(MockImapState::generic_imap()).await
     }
 
     /// Starts a mock IMAP server with custom initial state.
@@ -269,9 +311,35 @@ impl MockImapServer {
         self.state.lock().await.rejected_error = error;
     }
 
+    /// Configures expected username and password for `LOGIN` checks.
+    pub async fn set_expected_credentials(&self, user: Option<String>, password: Option<String>) {
+        let mut st = self.state.lock().await;
+        st.expected_user = user;
+        st.expected_password = password;
+    }
+
     /// Forces the next `SELECT`/`EXAMINE` command to fail with `NO`.
     pub async fn fail_next_select(&self, reason: Option<String>) {
         self.state.lock().await.fail_next_select = reason;
+    }
+
+    /// Creates or updates a mailbox with explicit IMAP attributes.
+    pub async fn add_mailbox(&self, path: &str, attributes: Vec<String>) {
+        let mut st = self.state.lock().await;
+        let uv = (st.mailboxes.len() as u32 + 1) * 100;
+        st.mailboxes
+            .insert(path.to_string(), MockMailbox::new(path, attributes, uv));
+    }
+
+    /// Returns a snapshot of all messages currently stored in `mailbox`, ordered by UID.
+    pub async fn mailbox_messages(&self, mailbox: &str) -> Vec<MockMessage> {
+        self.state
+            .lock()
+            .await
+            .mailboxes
+            .get(mailbox)
+            .map(|mb| mb.messages.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Queues faults applied sequentially to subsequent `UID STORE`, `UID MOVE`, or `UID COPY` calls.
@@ -576,6 +644,28 @@ async fn handle_connection(
                     writer
                         .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] {err}\r\n").as_bytes())
                         .await?;
+                } else if st.expected_user.is_some() || st.expected_password.is_some() {
+                    let parsed = parse_login_args(args);
+                    let user_ok = match (&st.expected_user, &parsed) {
+                        (Some(exp), Some((got, _))) => got == exp,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    let pass_ok = match (&st.expected_password, &parsed) {
+                        (Some(exp), Some((_, got))) => got == exp,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if user_ok && pass_ok {
+                        let caps = st.capabilities.join(" ");
+                        writer
+                            .write_all(format!("{tag} OK [CAPABILITY {caps}] Logged in\r\n").as_bytes())
+                            .await?;
+                    } else {
+                        writer
+                            .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").as_bytes())
+                            .await?;
+                    }
                 } else {
                     let caps = st.capabilities.join(" ");
                     writer
@@ -751,8 +841,14 @@ async fn handle_connection(
                                     }
                                     IdlePush::Flags { mailbox, seq, uid, flags, labels, modseq } if mailbox == sel => {
                                         let fl = flags.join(" ");
-                                        let lb = labels.iter().map(|l| format_label(l)).collect::<Vec<_>>().join(" ");
-                                        writer.write_all(format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) X-GM-LABELS ({lb}) MODSEQ ({modseq}))\r\n").as_bytes()).await?;
+                                        let has_gm = state.lock().await.capabilities.iter().any(|c| c == "X-GM-EXT-1");
+                                        let line = if has_gm {
+                                            let lb = labels.iter().map(|l| format_label(l)).collect::<Vec<_>>().join(" ");
+                                            format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) X-GM-LABELS ({lb}) MODSEQ ({modseq}))\r\n")
+                                        } else {
+                                            format!("* {seq} FETCH (UID {uid} FLAGS ({fl}) MODSEQ ({modseq}))\r\n")
+                                        };
+                                        writer.write_all(line.as_bytes()).await?;
                                         writer.flush().await?;
                                     }
                                     IdlePush::Expunge { mailbox, seq, .. } if mailbox == sel => {
@@ -897,7 +993,13 @@ async fn handle_uid_search(
     let mut since_ms: Option<i64> = None;
     let mut before_ms: Option<i64> = None;
     let mut header_msg_id: Option<String> = None;
-    let mut text_query: Option<String> = None;
+    let mut gm_raw_query: Option<String> = None;
+    let mut from_queries: Vec<String> = Vec::new();
+    let mut to_queries: Vec<String> = Vec::new();
+    let mut subject_queries: Vec<String> = Vec::new();
+    let mut text_queries: Vec<String> = Vec::new();
+    let mut want_seen: Option<bool> = None;
+    let mut want_flagged: Option<bool> = None;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -921,9 +1023,44 @@ async fn handle_uid_search(
                 }
                 i += 3;
             }
-            "X-GM-RAW" | "TEXT" | "SUBJECT" if i + 1 < tokens.len() => {
-                text_query = Some(tokens[i + 1].to_ascii_lowercase());
+            "X-GM-RAW" if i + 1 < tokens.len() => {
+                gm_raw_query = Some(tokens[i + 1].clone());
                 i += 2;
+            }
+            "FROM" if i + 1 < tokens.len() => {
+                from_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "TO" if i + 1 < tokens.len() => {
+                to_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "SUBJECT" if i + 1 < tokens.len() => {
+                subject_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "TEXT" if i + 1 < tokens.len() => {
+                text_queries.push(tokens[i + 1].to_ascii_lowercase());
+                i += 2;
+            }
+            "UNSEEN" => {
+                want_seen = Some(false);
+                i += 1;
+            }
+            "SEEN" => {
+                want_seen = Some(true);
+                i += 1;
+            }
+            "FLAGGED" => {
+                want_flagged = Some(true);
+                i += 1;
+            }
+            "UNFLAGGED" => {
+                want_flagged = Some(false);
+                i += 1;
+            }
+            "ALL" => {
+                i += 1;
             }
             _ => {
                 i += 1;
@@ -931,6 +1068,7 @@ async fn handle_uid_search(
         }
     }
 
+    let gm_parsed = gm_raw_query.as_deref().map(parse_search_query);
     let mut hits = Vec::new();
     for (&uid, msg) in &mb.messages {
         if let Some(ref allowed) = uid_filter
@@ -948,18 +1086,89 @@ async fn handle_uid_search(
         {
             continue;
         }
+        if let Some(seen) = want_seen {
+            let is_seen = msg.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+            if is_seen != seen {
+                continue;
+            }
+        }
+        if let Some(flagged) = want_flagged {
+            let is_flagged = msg
+                .flags
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("\\Flagged"));
+            if is_flagged != flagged {
+                continue;
+            }
+        }
         if let Some(ref mid) = header_msg_id {
             let raw_str = String::from_utf8_lossy(&msg.raw);
             if !raw_str.contains(mid.as_str()) {
                 continue;
             }
         }
-        if let Some(ref q) = text_query {
-            let raw_str = String::from_utf8_lossy(&msg.raw).to_ascii_lowercase();
-            if !raw_str.contains(q.as_str()) {
-                continue;
-            }
+        if let Some(ref parsed_gm) = gm_parsed
+            && !matches_raw_message(
+                mbox_name,
+                &msg.raw,
+                &msg.flags,
+                &msg.labels,
+                Some(msg.internal_date_ms),
+                parsed_gm,
+            )
+        {
+            continue;
         }
+
+        let raw_lower = String::from_utf8_lossy(&msg.raw).to_ascii_lowercase();
+        let parsed_headers = MessageParser::default().parse_headers(&msg.raw);
+        let from_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.from())
+            .map(|l| {
+                l.mailboxes()
+                    .map(|mb| format!("{} {}", mb.name().unwrap_or(""), mb.address().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let to_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.to())
+            .map(|l| {
+                l.mailboxes()
+                    .map(|mb| format!("{} {}", mb.name().unwrap_or(""), mb.address().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let subj_header = parsed_headers
+            .as_ref()
+            .and_then(|m| m.subject())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !from_queries
+            .iter()
+            .all(|q| from_header.contains(q.as_str()))
+        {
+            continue;
+        }
+        if !to_queries.iter().all(|q| to_header.contains(q.as_str())) {
+            continue;
+        }
+        if !subject_queries
+            .iter()
+            .all(|q| subj_header.contains(q.as_str()))
+        {
+            continue;
+        }
+        if !text_queries.iter().all(|q| raw_lower.contains(q.as_str())) {
+            continue;
+        }
+
         hits.push(uid.to_string());
     }
 
@@ -1425,6 +1634,40 @@ fn format_label(label: &str) -> String {
     } else {
         format!("\"{}\"", escape_quoted(label))
     }
+}
+
+fn parse_imap_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                if let Some((_, next_ch)) = chars.next() {
+                    out.push(next_ch);
+                }
+            } else if ch == '"' {
+                return Some((out, &rest[idx + 1..]));
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        Some((trimmed[..end].to_string(), &trimmed[end..]))
+    }
+}
+
+fn parse_login_args(args: &str) -> Option<(String, String)> {
+    let (user, rest) = parse_imap_token(args)?;
+    let (pass, _) = parse_imap_token(rest)?;
+    Some((user, pass))
 }
 
 fn parse_select_args(args: &str) -> (String, bool) {

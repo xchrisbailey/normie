@@ -91,6 +91,20 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                     false,
                 ))
                 .child(toolbar_btn(
+                    "reader-reply-all",
+                    "Reply All",
+                    "Reply All · a".to_string(),
+                    "compose.replyAll",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-forward",
+                    "Forward",
+                    "Forward · f".to_string(),
+                    "compose.forward",
+                    false,
+                ))
+                .child(toolbar_btn(
                     "reader-star",
                     if is_starred { "Unstar" } else { "Star" },
                     if is_starred {
@@ -128,6 +142,13 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                     is_muted,
                 ))
                 .child(toolbar_btn(
+                    "reader-label",
+                    "Apply Label",
+                    "Label · l".to_string(),
+                    "thread.label",
+                    false,
+                ))
+                .child(toolbar_btn(
                     "reader-delete",
                     "Delete",
                     "Delete · #".to_string(),
@@ -149,11 +170,15 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
         open.subject.as_str()
     };
 
-    let subject_header = el()
+    let applied_labels = selected_row
+        .map(|r| r.tags.labels.as_slice())
+        .unwrap_or(&[]);
+    let mut subject_col = col()
         .key("reader-subject")
         .w_full()
         .px(28.0)
         .py(14.0)
+        .gap(8.0)
         .fill(palette.ground)
         .child(
             text(subject_text)
@@ -161,6 +186,23 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                 .color(palette.fg)
                 .wrap(),
         );
+    if !applied_labels.is_empty() {
+        let mut chips = row().key("reader-labels").gap(6.0).center_y();
+        for lbl in applied_labels {
+            chips = chips.child(
+                el().key(format!("reader-label-chip-{lbl}"))
+                    .label(format!("Label: {lbl}"))
+                    .px(7.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(palette.well)
+                    .border(1.0, palette.line)
+                    .child(text(lbl).font(mono_style).color(palette.fg2)),
+            );
+        }
+        subject_col = subject_col.child(chips);
+    }
+    let subject_header = subject_col;
 
     let mut root = col()
         .key("reader-root")

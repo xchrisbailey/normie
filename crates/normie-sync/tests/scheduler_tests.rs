@@ -1,9 +1,7 @@
 use normie_core::domain::{Address, OutboxState, OutgoingMessage};
 use normie_core::store::Store;
 use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};
-use normie_sync::scheduler::{
-    MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent,
-};
+use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent};
 use normie_sync::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -69,6 +69,8 @@ fn reader_key_handoff_forwards_shortcuts_and_keeps_copy_select_all_native() {
         ("I", true, false),
         ("e", false, false),
         ("r", false, false),
+        ("a", false, false),
+        ("f", false, false),
         ("Escape", false, false),
         (" ", false, false),
         (" ", true, false),

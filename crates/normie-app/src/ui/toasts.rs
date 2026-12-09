@@ -82,7 +82,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
 
     Some(
         el().key("toasts-region")
-            .pin(None, Some(0.0), Some(20.0), Some(0.0))
+            .pin(Some(0.0), None, Some(0.0), Some(20.0))
             .child(row().w_full().justify_center().child(stack)),
     )
 }

@@ -25,7 +25,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     tools = tools.child(sync_badge::view(state, palette, label_style));
     if show_hints {
         tools = tools.child(
-            text("j/k move · Tab/] split · 0-9 acct · ⌘K")
+            text("j/k move · / search · Tab/] split · ⌘K")
                 .key("key-hints")
                 .font(mono_style)
                 .color(palette.fg3),
@@ -159,6 +159,19 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                                 .truncate(),
                         );
 
+                    for lbl in &r.tags.labels {
+                        row_el = row_el.child(
+                            el().key(format!("label-{}-{}-{}", r.account_id, r.thread_key, lbl))
+                                .label(format!("Label: {lbl}"))
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(p.well)
+                                .border(1.0, p.line)
+                                .child(text(lbl).font(mono_style).color(p.fg2)),
+                        );
+                    }
+
                     if r.tags.muted {
                         row_el = row_el.child(
                             text("Muted")
@@ -238,8 +251,8 @@ fn needs_sign_in_banner(
             .center_y()
             .fill(palette.sel)
             .border(1.0, palette.accent)
-            .on_press(move |app: &mut NormieApp| {
-                app.retry_sign_in(&acct_id);
+            .on_press_tx(move |app: &mut NormieApp, tx| {
+                app.retry_sign_in(&acct_id, Some(tx));
             })
             .child(text(button_label).font(bold_style).color(palette.accent));
         if let Some(reason) = state.sign_in_errors.get(&acct.id) {

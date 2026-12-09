@@ -181,10 +181,7 @@ async fn handle_connection(
             state.lock().await.auth_attempts.push(mech.clone());
 
             let ok = match (&config.auth, mech.as_str()) {
-                (
-                    MockSmtpAuthMode::XOauth2 { user, token },
-                    "XOAUTH2",
-                ) => {
+                (MockSmtpAuthMode::XOauth2 { user, token }, "XOAUTH2") => {
                     let b64 = if let Some(init) = initial {
                         init.to_string()
                     } else {
@@ -200,10 +197,7 @@ async fn handle_connection(
                     let expected = format!("user={user}\x01auth=Bearer {token}\x01\x01");
                     decoded == expected
                 }
-                (
-                    MockSmtpAuthMode::PlainOrLogin { user, password },
-                    "PLAIN",
-                ) => {
+                (MockSmtpAuthMode::PlainOrLogin { user, password }, "PLAIN") => {
                     let b64 = if let Some(init) = initial {
                         init.to_string()
                     } else {
@@ -220,10 +214,7 @@ async fn handle_connection(
                     let expected_b = format!("{user}\0{user}\0{password}");
                     decoded == expected_a || decoded == expected_b
                 }
-                (
-                    MockSmtpAuthMode::PlainOrLogin { user, password },
-                    "LOGIN",
-                ) => {
+                (MockSmtpAuthMode::PlainOrLogin { user, password }, "LOGIN") => {
                     write_half.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
                     write_half.flush().await?;
                     let u_b64 = read_line_crlf(&mut reader).await?.unwrap_or_default();
@@ -317,9 +308,7 @@ async fn handle_connection(
                     rcpt_to: to,
                     raw_data,
                 });
-                write_half
-                    .write_all(b"250 2.0.0 OK queued\r\n")
-                    .await?;
+                write_half.write_all(b"250 2.0.0 OK queued\r\n").await?;
             }
             write_half.flush().await?;
         } else if upper == "RSET" {

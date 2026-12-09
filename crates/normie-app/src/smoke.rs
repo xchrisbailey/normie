@@ -17,14 +17,17 @@ use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
+use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
 use normie_core::splits::load_splits_file;
 use normie_core::store::{MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
+use normie_sync::accounts::AccountManager;
+use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -315,7 +318,20 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
     const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
     let work_account_id = WORK_ACCOUNT_ID;
-    store
+    let w1_raw = concat!(
+        "From: CEO <ceo@acme.com>\r\n",
+        "Reply-To: CEO Office <ceo-replies@acme.com>\r\n",
+        "To: Alias <alias@acme.com>, Partner <partner@acme.com>\r\n",
+        "Cc: Work <work@acme.com>, Legal <legal@acme.com>\r\n",
+        "Subject: Board update\r\n",
+        "Message-ID: <board-1@acme.com>\r\n",
+        "References: <board-0@acme.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Please review the Q4 board deck.\r\n"
+    );
+    let w1_msg_id = store
         .with_writer(|conn| {
             let tx = conn.transaction()?;
             tx.execute(
@@ -332,14 +348,23 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 [WORK_ACCOUNT_ID],
             )?;
             tx.execute(
+                "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
+                 VALUES (?1, 'INBOX', 1, 'w-m1', 'w-1', '<board-1@acme.com>', 'Board update', '{\"name\":\"CEO\",\"address\":\"ceo@acme.com\"}', '[{\"name\":\"Alias\",\"address\":\"alias@acme.com\"},{\"name\":\"Partner\",\"address\":\"partner@acme.com\"}]', 1699990000000, '[]', '[\"\\\\Inbox\"]', 1, 1, 'Please review', 1, 0, 0)",
+                [WORK_ACCOUNT_ID],
+            )?;
+            let w1_msg_id = tx.last_insert_rowid();
+            tx.execute(
                 "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
                  VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
                 [WORK_ACCOUNT_ID],
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(w1_msg_id)
         })
         .map_err(|e| format!("seed second smoke account: {e}"))?;
+    store
+        .store_message_body_raw(w1_msg_id, w1_raw.as_bytes())
+        .map_err(|e| format!("store smoke w1 body: {e}"))?;
 
     let expected_rows = store
         .unified_inbox(100)
@@ -353,10 +378,12 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
+    let accounts_path = tmp.dir.join("accounts.json");
     let splits_path = tmp.dir.join("splits.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
+    let init_accounts_path = accounts_path.clone();
     let init_splits_path = splits_path.clone();
     let init_themes_dir = themes_dir.clone();
 
@@ -452,6 +479,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
                     identities: Vec::new(),
                 },
             ])
+            .with_accounts_path(init_accounts_path)
             .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
@@ -716,6 +744,19 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Escape must close Key Help and restore Reader NativeView".to_string());
     }
 
+    // `l` Label picker above Reader also unmounts NativeView and restores it on Escape.
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open
+        || rt.find("label-picker-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'l' above Reader must open Label picker and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.label_picker.open || rt.native_views().len() != 1 {
+        return Err("Escape must close Label picker and restore Reader NativeView".to_string());
+    }
+
     // Escape closes Reader back to Unified Inbox.
     send_key(&mut rt, Key::Escape);
     if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
@@ -834,6 +875,65 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_text(&mut rt, "z");
     if rt.state.rows.len() != rows_before_mute {
         return Err("pressing 'z' must undo held Delete and restore Thread".to_string());
+    }
+
+    // Verify Label picker (`l`), fuzzy filtering, creating/applying Labels, badges, and Undo (`z`).
+    let labels_before = rt.state.rows[rt.state.selected].tags.labels.clone();
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open || rt.find("label-picker-modal").is_none() {
+        return Err("pressing 'l' must open Label picker modal".to_string());
+    }
+    for ch in "rece".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-item-Receipts").is_none()
+        || rt.find("label-picker-item-Travel").is_some()
+    {
+        return Err("typing in Label picker must fuzzy-filter Labels".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.label_picker.open
+        || !rt.state.rows[rt.state.selected]
+            .tags
+            .labels
+            .contains(&"Receipts".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-Receipts",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err("applying Label from picker must update Thread and render chip".to_string());
+    }
+
+    send_text(&mut rt, "l");
+    for ch in "SmokeUrgent".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-create").is_none() {
+        return Err("typing an unknown Label must offer a Create option".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt.state.rows[rt.state.selected]
+        .tags
+        .labels
+        .contains(&"SmokeUrgent".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-SmokeUrgent",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err(
+            "creating and applying a new Label must update Thread and render chip".to_string(),
+        );
+    }
+    send_text(&mut rt, "z");
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].tags.labels != labels_before {
+        return Err("pressing 'z' must undo newly created/applied Labels".to_string());
     }
 
     // Exercise permanent server rejection rollback + visible toast notification.
@@ -1236,6 +1336,58 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("newly created Split tab must appear live in header tab bar".to_string());
     }
 
+    // Verify `/` opens Search overlay, live FTS5 filtering works, j/k/Arrow selection works,
+    // Escape dismisses cleanly, and Enter opens matching Thread in Reader.
+    send_text(&mut rt, "/");
+    if !rt.state.search.open
+        || rt.find("search-modal").is_none()
+        || rt.find("search-input").is_none()
+    {
+        return Err("pressing '/' must open search-modal with search-input".to_string());
+    }
+    for ch in ["b", "u", "d", "g", "e", "t"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search results for 'budget'".to_string());
+    }
+    if rt.state.search.results.len() > 1 {
+        send_key(&mut rt, Key::Down);
+        if rt.state.search.selected != 1 {
+            return Err("Down arrow in Search must move selected result to 1".to_string());
+        }
+        send_key(&mut rt, Key::Up);
+        if rt.state.search.selected != 0 {
+            return Err("Up arrow in Search must move selected result back to 0".to_string());
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.search.open || rt.find("search-modal").is_some() {
+        return Err("Escape must dismiss Search overlay cleanly".to_string());
+    }
+
+    // Reopen `/`, filter for `Weekly`, and press Enter to open in Reader.
+    send_text(&mut rt, "/");
+    for ch in ["W", "e", "e", "k", "l", "y"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("expected FTS5 search result for 'Weekly'".to_string());
+    }
+    let weekly_search_key = rt.state.search.results[0].key.clone();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.search.open
+        || rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(weekly_search_key.as_str())
+    {
+        return Err(
+            "Enter on Search result must close Search and open Thread in Reader".to_string(),
+        );
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() {
+        return Err("Escape in Reader opened from Search must return to Inbox".to_string());
+    }
+
     // Verify 'c' opens pure Rune TextEdit Composer, Cmd+Enter queues in Outbox with undo toast,
     // and clicking Undo within the hold window cancels send and restores the draft in Composer.
     send_text(&mut rt, "c");
@@ -1412,6 +1564,131 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Discard button must close Composer and delete local draft".to_string());
     }
 
+    // Exercise Settings -> Accounts multi-Identity management and Reply (r), Reply All (a), Forward (f)
+    // with automatic secondary Identity selection and Composer Identity switcher.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Identities: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts settings tab: {e}"))?;
+    rt.try_click("account-identities-btn-fake:work@acme.com")
+        .map_err(|e| format!("open Identities editor for work account: {e}"))?;
+    rt.try_click("identity-add-btn")
+        .map_err(|e| format!("add second identity row: {e}"))?;
+    if let Some(ed) = rt.state.identity_editor.as_mut() {
+        ed.rows[1].name = rune::TextEdit::new("Work Alias");
+        ed.rows[1].address = rune::TextEdit::new("alias@acme.com");
+    }
+    rt.frame(1.0 / 60.0);
+    rt.try_click("identity-save-btn")
+        .map_err(|e| format!("save Identities: {e}"))?;
+    if rt.find("identity-editor").is_some() {
+        return Err("saving valid Identities must close identity-editor".to_string());
+    }
+    let saved_accounts =
+        read_accounts_file(&accounts_path).map_err(|e| format!("read accounts.json: {e}"))?;
+    if saved_accounts.len() != 1
+        || saved_accounts[0]
+            .identities
+            .as_ref()
+            .is_none_or(|ids| ids.len() != 2 || ids[1].address != "alias@acme.com")
+    {
+        return Err("accounts.json did not persist secondary Identity".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Filter to Account 2 (work@acme.com), where row 0 is 'w-1' addressed To: alias@acme.com.
+    send_text(&mut rt, "2");
+    if rt.state.rows.first().map(|r| r.thread_key.as_str()) != Some("w-1") {
+        return Err("expected w-1 as first row for Account 2 in smoke".to_string());
+    }
+    // Reply ('r') -> auto-selects secondary Identity alias@acme.com, populates Reply-To & threading headers.
+    send_text(&mut rt, "r");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'r' must open Reply Composer".to_string())?;
+        if c.title != "Reply"
+            || c.from.address != "alias@acme.com"
+            || c.to.text != "CEO Office <ceo-replies@acme.com>"
+            || c.subject.text != "Re: Board update"
+            || c.in_reply_to.as_deref() != Some("<board-1@acme.com>")
+            || c.references.as_deref()
+                != Some(
+                    [
+                        "<board-0@acme.com>".to_string(),
+                        "<board-1@acme.com>".to_string(),
+                    ]
+                    .as_slice(),
+                )
+        {
+            return Err(format!("Reply context mismatch in smoke: {c:?}"));
+        }
+    }
+    // Composer Identity switcher switches From manually.
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Composer Identity switcher: {e}"))?;
+    rt.try_click("composer-identity-option-1")
+        .map_err(|e| format!("pick primary work Identity: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "work@acme.com")
+    {
+        return Err("Composer Identity switcher did not switch From address".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Reply All ('a') -> includes Partner and Legal while excluding both owned Identities (work@ & alias@).
+    send_text(&mut rt, "a");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'a' must open Reply All Composer".to_string())?;
+        if c.title != "Reply All"
+            || c.from.address != "alias@acme.com"
+            || c.to.text != "CEO Office <ceo-replies@acme.com>, Partner <partner@acme.com>"
+            || c.cc.text != "Legal <legal@acme.com>"
+        {
+            return Err(format!("Reply All context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Forward ('f') from Reader -> blank recipients, Fwd: subject, forwarded block, no threading headers.
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("Enter must open w-1 in Reader".to_string());
+    }
+    send_text(&mut rt, "f");
+    {
+        let c =
+            rt.state.composer.as_ref().ok_or_else(|| {
+                "pressing 'f' inside Reader must open Forward Composer".to_string()
+            })?;
+        if c.title != "Forward"
+            || !c.to.text.is_empty()
+            || !c.cc.text.is_empty()
+            || c.subject.text != "Fwd: Board update"
+            || c.in_reply_to.is_some()
+            || c.references.is_some()
+            || !c
+                .body
+                .text
+                .contains("---------- Forwarded message ---------")
+            || !c.body.text.contains("Please review the Q4 board deck.")
+        {
+            return Err(format!("Forward context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    send_key(&mut rt, Key::Escape); // close Reader
+    send_text(&mut rt, "0"); // restore All Accounts filter
+
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
@@ -1498,5 +1775,260 @@ pub fn run_smoke_suite() -> Result<(), String> {
         );
     }
 
+    verify_account_onboarding_and_removal_smoke()?;
+
+    Ok(())
+}
+
+fn start_smoke_mock_smtp(
+    expected_user: &str,
+    expected_pass: &str,
+) -> Result<(u16, Arc<AtomicBool>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind smoke smtp: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("smoke smtp addr: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking smoke smtp: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let user = expected_user.to_string();
+    let pass = expected_pass.to_string();
+
+    thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let u = user.clone();
+                    let p = pass.clone();
+                    thread::spawn(move || {
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        let _ = writer.write_all(b"220 smoke.smtp.local ESMTP\r\n");
+                        let _ = writer.flush();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim();
+                            let upper = trimmed.to_ascii_uppercase();
+                            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                                let _ =
+                                    writer.write_all(b"250-smoke.smtp.local\r\n250 AUTH PLAIN\r\n");
+                            } else if upper.starts_with("AUTH PLAIN ") {
+                                let b64 = trimmed["AUTH PLAIN ".len()..].trim();
+                                let decoded = base64_decode_plain(b64);
+                                let parts: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
+                                let ok = parts.len() >= 3
+                                    && parts[1] == u.as_bytes()
+                                    && parts[2] == p.as_bytes();
+                                if ok {
+                                    let _ = writer.write_all(b"235 2.7.0 OK\r\n");
+                                } else {
+                                    let _ = writer.write_all(b"535 5.7.8 Invalid credentials\r\n");
+                                }
+                            } else if upper == "QUIT" {
+                                let _ = writer.write_all(b"221 Bye\r\n");
+                                let _ = writer.flush();
+                                break;
+                            } else {
+                                let _ = writer.write_all(b"250 OK\r\n");
+                            }
+                            let _ = writer.flush();
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok((port, stop))
+}
+
+fn base64_decode_plain(input: &str) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut val = 0u32;
+    let mut valb = -8i32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let Some(pos) = TABLE.iter().position(|&c| c == b) else {
+            continue;
+        };
+        val = (val << 6) + (pos as u32);
+        valb += 6;
+        if valb >= 0 {
+            out.push(((val >> valb) & 0xFF) as u8);
+            valb -= 8;
+        }
+    }
+    out
+}
+
+fn verify_account_onboarding_and_removal_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .map_err(|e| format!("smoke account tokio rt: {e}"))?,
+    );
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("smoke@example.com".to_string());
+    imap_state.expected_password = Some("smoke-pass".to_string());
+    let imap = rt_tokio
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .map_err(|e| format!("start smoke mock imap: {e}"))?;
+    let (smtp_port, smtp_stop) = start_smoke_mock_smtp("smoke@example.com", "smoke-pass")?;
+
+    let store = Store::open(&tmp.db).map_err(|e| format!("open smoke account store: {e}"))?;
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(RuneCredentialStore::memory());
+    let mgr = AccountManager::new(&tmp.dir, Arc::clone(&cred_store), store.clone())
+        .map_err(|e| format!("init AccountManager: {e}"))?;
+
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create themes dir: {e}"))?;
+    let settings_path = tmp.dir.join("settings.json");
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .expect("init smoke NormieApp for accounts")
+            .with_credential_store(cred_store.clone())
+            .with_account_manager(mgr)
+            .with_sync_runtime(Arc::clone(&rt_tokio))
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for accounts smoke: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open accounts tab: {e}"))?;
+    if rt.find("settings-accounts-empty").is_none() {
+        return Err("expected empty Accounts note before onboarding".to_string());
+    }
+
+    rt.try_click("settings-add-imap")
+        .map_err(|e| format!("open Add IMAP Account modal: {e}"))?;
+    if rt.find("add-account-modal").is_none() {
+        return Err("add-account-modal did not open".to_string());
+    }
+    rt.try_click("add-account-mode-gmail")
+        .map_err(|e| format!("switch Add Account modal to Gmail tab: {e}"))?;
+    rt.try_click("add-account-mode-icloud")
+        .map_err(|e| format!("switch Add Account modal to iCloud tab: {e}"))?;
+    rt.try_click("add-account-mode-imap")
+        .map_err(|e| format!("switch Add Account modal back to IMAP tab: {e}"))?;
+
+    rt.try_click("add-account-email")
+        .map_err(|e| format!("focus add-account-email: {e}"))?;
+    for ch in "smoke@example.com".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-password")
+        .map_err(|e| format!("focus add-account-password: {e}"))?;
+    for ch in "smoke-pass".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-host")
+        .map_err(|e| format!("focus add-account-imap-host: {e}"))?;
+    for ch in "127.0.0.1".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-port")
+        .map_err(|e| format!("focus add-account-imap-port: {e}"))?;
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Backspace);
+    }
+    for ch in imap.port().to_string().chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-imap-sec-none")
+        .map_err(|e| format!("select IMAP None security: {e}"))?;
+
+    rt.try_click("add-account-smtp-host")
+        .map_err(|e| format!("focus add-account-smtp-host: {e}"))?;
+    for ch in "127.0.0.1".chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-smtp-port")
+        .map_err(|e| format!("focus add-account-smtp-port: {e}"))?;
+    for _ in 0..5 {
+        send_key(&mut rt, Key::Backspace);
+    }
+    for ch in smtp_port.to_string().chars() {
+        let s = ch.to_string();
+        send_text(&mut rt, &s);
+    }
+    rt.try_click("add-account-smtp-sec-none")
+        .map_err(|e| format!("select SMTP None security: {e}"))?;
+
+    rt.try_click("add-account-submit")
+        .map_err(|e| format!("submit Add Account form: {e}"))?;
+
+    let acct_id = "imap:smoke@example.com@127.0.0.1";
+    if rt.state.add_account.open {
+        return Err(format!(
+            "Add Account modal stayed open after valid submit: {:?}",
+            rt.state.add_account.error
+        ));
+    }
+    if !rt
+        .state
+        .accounts
+        .iter()
+        .any(|a| a.id == acct_id && a.status == AccountStatus::Connected)
+    {
+        return Err("onboarded Account missing from NormieApp state".to_string());
+    }
+    if rt.find(&format!("settings-account-{acct_id}")).is_none() {
+        return Err("onboarded Account row missing in Settings -> Accounts".to_string());
+    }
+
+    rt.try_click(&format!("settings-account-remove-{acct_id}"))
+        .map_err(|e| format!("click Remove on Account row: {e}"))?;
+    rt.try_click(&format!("settings-account-remove-confirm-{acct_id}"))
+        .map_err(|e| format!("confirm Remove forever on Account row: {e}"))?;
+
+    if !rt.state.accounts.is_empty() || rt.find("settings-accounts-empty").is_none() {
+        return Err("removed Account still present in Settings -> Accounts".to_string());
+    }
+    let persisted = read_accounts_file(&accounts_file_path(&tmp.dir))
+        .map_err(|e| format!("read accounts.json after removal: {e}"))?;
+    if !persisted.is_empty() {
+        return Err("accounts.json still contains removed Account".to_string());
+    }
+
+    smtp_stop.store(true, Ordering::Relaxed);
     Ok(())
 }

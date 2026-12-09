@@ -54,6 +54,7 @@ fn reader_forwards_triage_and_undo_keys() {
         ("#", false),
         ("u", false),
         ("m", false),
+        ("l", false),
         ("z", false),
     ] {
         assert!(
@@ -238,4 +239,228 @@ fn native_menus_dispatch_star_read_delete_mute_and_undo() {
     let reopened = Store::open(&tmp.db).unwrap();
     let rows = reopened.unified_inbox(100).unwrap();
     assert_eq!(rows.len(), initial_count - 1);
+}
+
+#[test]
+fn label_picker_applies_creates_removes_and_undoes_in_inbox_and_reader() {
+    let tmp = TempDirGuard::new("normie-label-app");
+    let store = Store::open(&tmp.db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Seed a folder-only account thread as well so folder move + undo is exercised in UI.
+    let icloud = "imap:bob@icloud.com";
+    store
+        .upsert_account(
+            icloud,
+            normie_core::domain::AccountKind::Imap,
+            "bob@icloud.com",
+        )
+        .unwrap();
+    store
+        .set_mailboxes(
+            icloud,
+            &[
+                normie_core::domain::Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(normie_core::domain::MailboxRole::Inbox),
+                },
+                normie_core::domain::Mailbox {
+                    path: "Archive".to_string(),
+                    role: Some(normie_core::domain::MailboxRole::Archive),
+                },
+                normie_core::domain::Mailbox {
+                    path: "Projects".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .apply_changes(
+            icloud,
+            "INBOX",
+            &normie_core::store::ApplyChangesBatch {
+                state: Some(normie_core::domain::SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 2,
+                    highest_modseq: None,
+                }),
+                reset: true,
+                headers: vec![normie_core::domain::RemoteHeader {
+                    uid: 1,
+                    remote_id: "INBOX:1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<ic-1@icloud.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "iCloud Folder Item".to_string(),
+                    from: Some(normie_core::domain::Address {
+                        name: Some("Bob".to_string()),
+                        address: "bob@example.com".to_string(),
+                    }),
+                    to: vec![normie_core::domain::Address {
+                        name: None,
+                        address: "bob@icloud.com".to_string(),
+                    }],
+                    date: 1_699_999_000_000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..normie_core::store::ApplyChangesBatch::default()
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+    let store_check = store.clone();
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let first_acct = rt.state.rows[0].account_id.clone();
+    let first_thr = rt.state.rows[0].thread_key.clone();
+    assert!(rt.state.rows[0].tags.labels.is_empty());
+
+    // 1. Open Label picker via 'l' in Unified Inbox, navigate with ArrowDown/Up, filter "trav" and apply "Travel".
+    send_text(&mut rt, "l", false);
+    assert!(rt.state.has_modal_overlay());
+    assert!(rt.find("label-picker-modal").is_some());
+    assert!(rt.find("label-picker-item-Receipts").is_some());
+    assert!(rt.find("label-picker-item-Travel").is_some());
+
+    assert_eq!(rt.state.label_picker.selected, 0);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.label_picker.selected, 1);
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.label_picker.selected, 0);
+
+    for ch in "trav".chars() {
+        send_text(&mut rt, &ch.to_string(), false);
+    }
+    assert!(rt.find("label-picker-item-Travel").is_some());
+    assert!(rt.find("label-picker-item-Receipts").is_none());
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.has_modal_overlay());
+    assert_eq!(rt.state.rows[0].tags.labels, vec!["Travel".to_string()]);
+    assert!(
+        rt.find(&format!("label-{first_acct}-{first_thr}-Travel"))
+            .is_some()
+    );
+
+    // 2. Open Label picker again, create brand-new Label "Urgent", and apply it (multi-label).
+    send_text(&mut rt, "l", false);
+    for ch in "Urgent".chars() {
+        send_text(&mut rt, &ch.to_string(), false);
+    }
+    assert!(rt.find("label-picker-create").is_some());
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.rows[0].tags.labels,
+        vec!["Travel".to_string(), "Urgent".to_string()]
+    );
+    assert!(
+        rt.find(&format!("label-{first_acct}-{first_thr}-Urgent"))
+            .is_some()
+    );
+    assert!(
+        store_check
+            .labels(&first_acct)
+            .unwrap()
+            .names
+            .contains(&"Urgent".to_string())
+    );
+
+    // 3. Undo twice ('z') reverts "Urgent" then "Travel".
+    send_text(&mut rt, "z", false);
+    assert_eq!(rt.state.rows[0].tags.labels, vec!["Travel".to_string()]);
+    send_text(&mut rt, "z", false);
+    assert!(rt.state.rows[0].tags.labels.is_empty());
+
+    // 4. Open Reader, press 'l', verify NativeView hides under modal, apply "Receipts", then toggle off & undo.
+    assert!(dispatch_command(&mut rt.state, "list.open", None));
+    rt.frame(1.0 / 60.0);
+    send_text(&mut rt, "l", false);
+    assert!(rt.state.has_modal_overlay());
+    assert!(rt.find("reader-hidden-under-modal").is_some());
+    assert!(rt.find("label-picker-modal").is_some());
+    for ch in "Receipts".chars() {
+        send_text(&mut rt, &ch.to_string(), false);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.has_modal_overlay());
+    assert!(rt.find("reader-label-chip-Receipts").is_some());
+
+    // Toggle "Receipts" off via 'l' -> filter "Receipts" -> Enter.
+    send_text(&mut rt, "l", false);
+    for ch in "Receipts".chars() {
+        send_text(&mut rt, &ch.to_string(), false);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.rows[0].tags.labels.is_empty());
+
+    // Undo restores "Receipts" in Reader; close Reader.
+    send_text(&mut rt, "z", false);
+    assert_eq!(rt.state.rows[0].tags.labels, vec!["Receipts".to_string()]);
+    assert!(dispatch_command(&mut rt.state, "reader.close", None));
+    rt.frame(1.0 / 60.0);
+
+    // 5. Folder-only account: select iCloud thread, press 'l', create "FolderNew", moves out of Inbox; 'z' restores.
+    let ic_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.account_id == icloud)
+        .unwrap();
+    rt.state.select_index(ic_idx, None);
+    let count_before = rt.state.rows.len();
+    send_text(&mut rt, "l", false);
+    for ch in "FolderNew".chars() {
+        send_text(&mut rt, &ch.to_string(), false);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.rows.len(), count_before - 1);
+
+    send_text(&mut rt, "z", false);
+    assert_eq!(rt.state.rows.len(), count_before);
 }
