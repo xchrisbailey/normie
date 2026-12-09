@@ -11,10 +11,8 @@ struct TempWatchDir(PathBuf);
 impl TempWatchDir {
     fn new() -> Self {
         let id = WATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "normie-watch-test-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("normie-watch-test-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }

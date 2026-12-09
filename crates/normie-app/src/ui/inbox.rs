@@ -111,8 +111,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                         .gap(10.0)
                         .center_y()
                         .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
-                        .on_press(move |app: &mut NormieApp| {
-                            app.selected = i;
+                        .on_press_tx(move |app: &mut NormieApp, tx| {
+                            app.open_thread_at(i, Some(tx));
                         })
                         .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
                         .child(

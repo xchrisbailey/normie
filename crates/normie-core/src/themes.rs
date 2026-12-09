@@ -286,7 +286,11 @@ fn strip_comments(input: &str) -> String {
                 while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                     i += 1;
                 }
-                i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
                 continue;
             }
         }
@@ -377,7 +381,12 @@ pub fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, f32)> {
             let a = u8::from_str_radix(&format!("{}{}", b[3] as char, b[3] as char), 16).ok()?;
             Some((r, g, bl, f32::from(a) / 255.0))
         }
-        6 => Some((hex_byte(&h[0..2])?, hex_byte(&h[2..4])?, hex_byte(&h[4..6])?, 1.0)),
+        6 => Some((
+            hex_byte(&h[0..2])?,
+            hex_byte(&h[2..4])?,
+            hex_byte(&h[4..6])?,
+            1.0,
+        )),
         8 => Some((
             hex_byte(&h[0..2])?,
             hex_byte(&h[2..4])?,
@@ -568,7 +577,10 @@ impl ThemeTokens {
             ThemeType::Dark => "#cccccc",
             ThemeType::Light => "#3b3b3b",
         };
-        let ground = flatten_hex(first(&["editor.background"]).unwrap_or(default_bg), default_bg);
+        let ground = flatten_hex(
+            first(&["editor.background"]).unwrap_or(default_bg),
+            default_bg,
+        );
         let toward = match theme_type {
             ThemeType::Dark => "#ffffff",
             ThemeType::Light => "#000000",
@@ -605,11 +617,7 @@ impl ThemeTokens {
         let mut ansi_hex: Vec<String> = Vec::with_capacity(16);
         for (i, suffix) in ANSI_SUFFIXES.iter().enumerate() {
             let key = format!("terminal.ansi{suffix}");
-            ansi_hex.push(
-                set(&key)
-                    .unwrap_or(default_ansi[i])
-                    .to_string(),
-            );
+            ansi_hex.push(set(&key).unwrap_or(default_ansi[i]).to_string());
         }
 
         let accent = first_opaque(
@@ -671,7 +679,8 @@ impl ThemeTokens {
 
         let mut ansi = [Rgba8::rgb(0, 0, 0); 16];
         for (i, hex) in ansi_hex.iter().enumerate() {
-            ansi[i] = Rgba8::from_hex(hex).unwrap_or(Rgba8::from_hex(&fg).unwrap_or(Rgba8::rgb(255, 255, 255)));
+            ansi[i] = Rgba8::from_hex(hex)
+                .unwrap_or(Rgba8::from_hex(&fg).unwrap_or(Rgba8::rgb(255, 255, 255)));
         }
 
         Self {
@@ -787,9 +796,7 @@ const TOKEN_KEYS: &[&str] = &[
 pub fn preview_colors(colors: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     colors
         .iter()
-        .filter(|(k, _)| {
-            TOKEN_KEYS.contains(&k.as_str()) || k.starts_with("terminal.ansi")
-        })
+        .filter(|(k, _)| TOKEN_KEYS.contains(&k.as_str()) || k.starts_with("terminal.ansi"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -902,7 +909,12 @@ pub fn group_themes(files: &[ThemeFileSummary]) -> Vec<ThemeSummary> {
         });
     }
 
-    themes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    themes.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     themes
 }
 
@@ -1015,7 +1027,11 @@ impl ThemeStore {
                 problem: None,
             },
             Err(err) => {
-                let fallback = if want_dark { DEFAULT_DARK } else { DEFAULT_LIGHT };
+                let fallback = if want_dark {
+                    DEFAULT_DARK
+                } else {
+                    DEFAULT_LIGHT
+                };
                 let theme = self.resolve(fallback).unwrap_or_else(|_| ResolvedTheme {
                     id: fallback.to_string(),
                     name: "Normie".to_string(),
@@ -1054,15 +1070,12 @@ impl ThemeStore {
         }
 
         let all = self.list().themes;
-        let found = all
-            .iter()
-            .find(|t| t.id == id)
-            .or_else(|| {
-                all.iter().find(|t| {
-                    t.light.as_ref().is_some_and(|v| v.id == id)
-                        || t.dark.as_ref().is_some_and(|v| v.id == id)
-                })
-            });
+        let found = all.iter().find(|t| t.id == id).or_else(|| {
+            all.iter().find(|t| {
+                t.light.as_ref().is_some_and(|v| v.id == id)
+                    || t.dark.as_ref().is_some_and(|v| v.id == id)
+            })
+        });
 
         if let Some(found) = found {
             let variant = if want_dark {

@@ -46,7 +46,10 @@ pub struct ConfigWatcher {
 
 impl ConfigWatcher {
     /// Starts watching `user_data_dir` with [`DEFAULT_DEBOUNCE`] (100ms).
-    pub fn start_default<F>(user_data_dir: impl AsRef<Path>, on_events: F) -> Result<Self, WatchError>
+    pub fn start_default<F>(
+        user_data_dir: impl AsRef<Path>,
+        on_events: F,
+    ) -> Result<Self, WatchError>
     where
         F: Fn(Vec<WatchEvent>) + Send + 'static,
     {

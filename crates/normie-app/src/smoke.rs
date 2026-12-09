@@ -256,6 +256,129 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("retried fake Account did not persist credential".to_string());
     }
 
+    // Verify Reader open (Enter on The Normie Weekly), Shadow DOM + CSP default blocking,
+    // `i` session unlock, `Shift+I` permanent sender allowlist, `Cmd+K` Palette + `?` KeyHelp
+    // overlays unmounting NativeView cleanly above Reader, and `Escape` close.
+    if rt.state.rows[0].subject != "The Normie Weekly" {
+        return Err(format!(
+            "expected first seeded thread to be 'The Normie Weekly', got '{}'",
+            rt.state.rows[0].subject
+        ));
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("pressing Enter on selected Thread must open Reader".to_string());
+    }
+    if rt.find("reader-bar").is_none()
+        || rt.find("reader-subject").is_none()
+        || rt.find("images-bar").is_none()
+        || rt.find("reader-webview").is_none()
+    {
+        return Err(
+            "Reader view missing expected chrome, images-bar, or reader-webview".to_string(),
+        );
+    }
+    if rt.native_views().len() != 1 {
+        return Err(format!(
+            "expected 1 NativeView when Reader is open, got {}",
+            rt.native_views().len()
+        ));
+    }
+    let snapshot_blocked = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot on open".to_string())?;
+    if !snapshot_blocked.contains("img-src data:; font-src data:")
+        || !snapshot_blocked.contains(r#"<template class="msg-html-template">"#)
+        || snapshot_blocked.contains("<script")
+        || snapshot_blocked.contains("tracker.example")
+        || snapshot_blocked.contains("javascript:")
+    {
+        return Err("Reader HTML snapshot failed default CSP / sanitization check".to_string());
+    }
+
+    // `i` unlocks remote images for active Thread and reloads CSP.
+    send_text(&mut rt, "i");
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after pressing 'i'".to_string());
+    }
+    let snapshot_after_i = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot after 'i'".to_string())?;
+    if !snapshot_after_i.contains("img-src data: https: http:")
+        || !snapshot_after_i.contains("tracker.example")
+    {
+        return Err("Reader HTML snapshot did not unlock remote images on 'i'".to_string());
+    }
+
+    // Move to next Thread with `j` and back to `The Normie Weekly` with `k`, then `Shift+I`.
+    send_text(&mut rt, "j");
+    if rt.state.selected != 1 {
+        return Err("pressing 'j' inside Reader must advance to next Thread".to_string());
+    }
+    send_text(&mut rt, "k");
+    if rt.state.selected != 0 || rt.find("images-bar").is_none() {
+        return Err(
+            "pressing 'k' back to The Normie Weekly must restore blocked images-bar".to_string(),
+        );
+    }
+    send_shift_text(&mut rt, "I");
+    if !rt
+        .state
+        .store
+        .is_image_sender_allowed("weekly@example.com")
+        .map_err(|e| format!("query image_senders: {e}"))?
+    {
+        return Err("Shift+I must persist sender in image_senders SQLite table".to_string());
+    }
+    if rt.find("images-bar").is_some() {
+        return Err("images-bar should hide after Shift+I permanent sender allow".to_string());
+    }
+
+    // `Cmd+K` opens central Command Palette modal above Reader, unmounting NativeView so typing works cleanly.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open
+        || rt.find("palette-modal").is_none()
+        || rt.find("palette-input").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("Cmd+K above Reader must open palette and unmount NativeView".to_string());
+    }
+    send_text(&mut rt, "b");
+    send_text(&mut rt, "a");
+    if rt.state.palette.query.text != "ba" {
+        return Err(format!(
+            "typing into central palette above Reader failed, got '{}'",
+            rt.state.palette.query.text
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.native_views().len() != 1 {
+        return Err("Escape must close palette and restore Reader NativeView".to_string());
+    }
+
+    // `?` Key Help overlay above Reader also unmounts NativeView and restores it on Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open
+        || rt.find("key-help-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'?' above Reader must open Key Help and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.native_views().len() != 1 {
+        return Err("Escape must close Key Help and restore Reader NativeView".to_string());
+    }
+
+    // Escape closes Reader back to Unified Inbox.
+    send_key(&mut rt, Key::Escape);
+    if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
+        return Err("Escape inside Reader must return to Unified Inbox".to_string());
+    }
+
     // Verify j / k / Up / Down navigation.
     if rt.state.selected != 0 {
         return Err("initial selection must be 0".to_string());
