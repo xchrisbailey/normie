@@ -136,7 +136,7 @@ pub const DEFAULT_ACTIONS: &[ActionDef] = &[
     ActionDef {
         id: "compose.replyAll",
         name: "Reply All",
-        default_keys: &["Shift-R"],
+        default_keys: &["a", "Shift-R"],
         contexts: LIST_READER,
     },
     ActionDef {

@@ -6,6 +6,7 @@ pub mod keymap;
 pub mod mime;
 pub mod paths;
 pub mod reader_cache;
+pub mod reply;
 pub mod safe_storage;
 pub mod sanitize;
 pub mod search;

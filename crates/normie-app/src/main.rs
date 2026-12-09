@@ -12,7 +12,7 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::load_keymap_or_default;
 use normie_core::paths::{PathInputs, resolve_db_path, resolve_user_data_dir};
-use normie_core::safe_storage::AccountRecord;
+use normie_core::safe_storage::{AccountRecord, accounts_file_path};
 use normie_core::store::Store;
 use normie_core::watcher::ConfigWatcher;
 use normie_sync::accounts::AccountManager;
@@ -228,6 +228,7 @@ fn main() -> ExitCode {
         )
         .expect("failed to load Unified Inbox from SQLite")
         .with_accounts(startup_accounts.accounts)
+        .with_accounts_path(accounts_file_path(&user_data_dir))
         .with_account_records(startup_records)
         .with_sign_in_errors(startup_accounts.sign_in_errors)
         .with_credential_store(cred_store)

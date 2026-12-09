@@ -91,6 +91,20 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
                     false,
                 ))
                 .child(toolbar_btn(
+                    "reader-reply-all",
+                    "Reply All",
+                    "Reply All · a".to_string(),
+                    "compose.replyAll",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-forward",
+                    "Forward",
+                    "Forward · f".to_string(),
+                    "compose.forward",
+                    false,
+                ))
+                .child(toolbar_btn(
                     "reader-star",
                     if is_starred { "Unstar" } else { "Star" },
                     if is_starred {

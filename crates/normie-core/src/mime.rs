@@ -1,10 +1,11 @@
 //! RFC 5322 / MIME parsing: text/HTML extraction, `cid:` inline image resolution,
 //! attachment metadata, and attachment byte extraction using `mail-parser`.
 
-use crate::domain::AttachmentInfo;
+use crate::domain::{Address, AttachmentInfo, AttachmentPayload, parse_addresses};
+use crate::reply::Original;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mail_parser::{Message, MessageParser, MessagePart, PartKind};
+use mail_parser::{HeaderName, Mailbox as MpMailbox, Message, MessageParser, MessagePart, PartKind};
 use std::collections::HashMap;
 
 /// Maximum total inline image bytes embedded as `data:` URIs per message (8 MiB).
@@ -284,6 +285,121 @@ pub fn extract_attachment_content(raw: &[u8], index: usize) -> Option<Attachment
         filename,
         content_type,
         content,
+    })
+}
+
+fn format_message_id_header(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        trimmed.to_string()
+    } else {
+        format!("<{trimmed}>")
+    }
+}
+
+fn map_mp_mailbox(mbox: MpMailbox<'_>) -> Option<Address> {
+    let address = mbox.address()?.trim();
+    if address.is_empty() {
+        return None;
+    }
+    let name = mbox
+        .name()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToString::to_string);
+    Some(Address {
+        name,
+        address: address.to_string(),
+    })
+}
+
+fn map_address_list(list: Option<mail_parser::AddressList<'_>>) -> Vec<Address> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    list.mailboxes().filter_map(map_mp_mailbox).collect()
+}
+
+fn extract_delivered_to(message: &Message<'_>) -> Vec<Address> {
+    let mut out = Vec::new();
+    for hdr in message
+        .headers()
+        .all(HeaderName::Other("Delivered-To".into()))
+    {
+        if let Some(addr_list) = hdr.value().as_address() {
+            out.extend(addr_list.mailboxes().filter_map(map_mp_mailbox));
+        } else if let Some(text) = hdr.value().as_text() {
+            out.extend(parse_addresses(text).addresses);
+        }
+    }
+    out
+}
+
+/// Parses raw RFC 5322 bytes into an [`Original`] context for Reply / Reply All / Forward.
+pub fn parse_original_from_raw(raw: &[u8], with_attachments: bool) -> Option<Original> {
+    if raw.is_empty() {
+        return None;
+    }
+    let msg = MessageParser::default().parse(raw)?;
+    let message_id = msg
+        .message_id()
+        .map(format_message_id_header)
+        .filter(|s| !s.is_empty() && s != "<>");
+    let mut references: Vec<String> = msg
+        .references()
+        .map(|list| list.iter().map(format_message_id_header).collect())
+        .unwrap_or_default();
+    if references.is_empty()
+        && let Some(in_reply) = msg
+            .in_reply_to()
+            .and_then(|list| list.iter().next())
+            .map(format_message_id_header)
+    {
+        references.push(in_reply);
+    }
+
+    let from = map_address_list(msg.from()).into_iter().next();
+    let reply_to = map_address_list(msg.reply_to());
+    let to = map_address_list(msg.to());
+    let cc = map_address_list(msg.cc());
+    let delivered_to = extract_delivered_to(&msg);
+    let subject = msg.subject().unwrap_or_default().to_string();
+    let date_ms = msg.date().map_or(0, |dt| dt.to_timestamp() * 1000);
+    let text = extract_text_with_html_fallback(&msg);
+
+    let attachments = if with_attachments {
+        msg.attachments()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                let content_type = part_content_type(&part);
+                if is_inline_cid_image(&part, &content_type) {
+                    return None;
+                }
+                let filename = part_filename(&part, index);
+                let content_base64 = STANDARD.encode(part.decoded().as_ref());
+                Some(AttachmentPayload {
+                    filename,
+                    content_type,
+                    content_base64,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Some(Original {
+        message_id,
+        references,
+        from,
+        reply_to,
+        to,
+        cc,
+        delivered_to,
+        subject,
+        date_ms,
+        text,
+        attachments,
     })
 }
 
