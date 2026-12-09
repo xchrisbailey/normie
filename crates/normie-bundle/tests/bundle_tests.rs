@@ -2,7 +2,7 @@ use normie_bundle::bundle::{
     BundleConfig, NotaryConfig, assemble_app_bundle, notarytool_submit_args, package_release,
     should_include_shipit, write_latest_mac_manifest,
 };
-use normie_bundle::icon::render_icns_from_svg;
+use normie_bundle::icon::{render_icns_from_icon, render_icns_from_svg};
 use normie_bundle::plist::{BundleMetadata, is_empty_entitlements, render_info_plist};
 use normie_bundle::shipit::{build_shipit_binary, resolve_launch_target};
 use normie_bundle::sign::{
@@ -71,13 +71,14 @@ fn repo_entitlements_file_is_empty_dict_without_allow_jit() {
 }
 
 #[test]
-fn renders_app_icon_icns_from_repo_svg_without_electron() {
-    let svg_path = repo_root().join("build/icon.svg");
-    let dir = std::env::temp_dir().join(format!("normie-icon-test-{}", std::process::id()));
+fn renders_app_icon_icns_from_repo_png_without_electron() {
+    let png_path = repo_root().join("build/icon.png");
+    let dir = std::env::temp_dir().join(format!("normie-icon-png-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let icns_path = dir.join("AppIcon.icns");
 
-    render_icns_from_svg(&svg_path, &icns_path).expect("render AppIcon.icns");
+    render_icns_from_icon(&png_path, &icns_path).expect("render AppIcon.icns from PNG");
 
     let bytes = std::fs::read(&icns_path).expect("read AppIcon.icns");
     assert!(bytes.len() > 1024, "AppIcon.icns should be non-trivial");
@@ -91,7 +92,48 @@ fn renders_app_icon_icns_from_repo_svg_without_electron() {
         .status()
         .expect("run iconutil");
     assert!(status.success(), "iconutil roundtrip failed");
-    assert!(iconset_dir.join("icon_512x512@2x.png").is_file());
+    let largest = iconset_dir.join("icon_512x512@2x.png");
+    assert!(largest.is_file());
+    assert!(iconset_dir.join("icon_16x16.png").is_file());
+
+    let sips_out = Command::new("/usr/bin/sips")
+        .args(["-g", "hasAlpha"])
+        .arg(&largest)
+        .output()
+        .expect("run sips");
+    assert!(sips_out.status.success(), "sips hasAlpha failed");
+    assert!(
+        String::from_utf8_lossy(&sips_out.stdout).contains("hasAlpha: yes"),
+        "roundtripped icon_512x512@2x.png should preserve alpha"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renders_app_icon_icns_from_svg_fixture_without_electron() {
+    let dir = std::env::temp_dir().join(format!("normie-icon-svg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let svg_path = dir.join("fixture.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#224466"/></svg>"##,
+    )
+    .expect("write svg fixture");
+
+    let icns_path = dir.join("AppIcon.icns");
+    render_icns_from_icon(&svg_path, &icns_path).expect("render AppIcon.icns via icon helper");
+
+    let icns_direct_path = dir.join("AppIconDirect.icns");
+    render_icns_from_svg(&svg_path, &icns_direct_path)
+        .expect("render AppIcon.icns via svg helper");
+
+    for path in [&icns_path, &icns_direct_path] {
+        let bytes = std::fs::read(path).expect("read AppIcon.icns");
+        assert!(bytes.len() > 1024, "AppIcon.icns should be non-trivial");
+        assert_eq!(&bytes[..4], b"icns", "valid Apple ICNS header");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -318,7 +360,7 @@ fn assembles_and_verifies_ad_hoc_normie_app_with_shipit_zip_and_dmg() {
     let config = BundleConfig {
         version: "0.2.0".to_string(),
         app_binary: dummy_normie_bin.clone(),
-        svg_icon: repo_root().join("build/icon.svg"),
+        icon: repo_root().join("build/icon.png"),
         entitlements: Some(repo_root().join("build/entitlements.mac.plist")),
         out_dir: out_dir.clone(),
         include_shipit: true,

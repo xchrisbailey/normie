@@ -1,6 +1,5 @@
 // Draws the menu bar's envelope as PNGs, so there's no binary design file to keep: a template image (black with
-// alpha), which macOS tints for light and dark menu bars. The app icon is build/icon.svg; scripts/render-icon.mjs
-// turns it into build/icon.png.
+// alpha), which macOS tints for light and dark menu bars. The app icon is build/icon.png.
 //   node scripts/make-icons.mjs
 import { writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';

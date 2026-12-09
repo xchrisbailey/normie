@@ -1,7 +1,7 @@
 //! macOS `.app` bundle assembly, `.zip` / `.dmg` creation, notarization, and stapling.
 
 use crate::error::BundleError;
-use crate::icon::render_icns_from_svg;
+use crate::icon::render_icns_from_icon;
 use crate::plist::{
     BundleMetadata, PKG_INFO_BYTES, render_info_plist, render_squirrel_framework_info_plist,
 };
@@ -33,7 +33,7 @@ pub struct NotaryConfig {
 pub struct BundleConfig {
     pub version: String,
     pub app_binary: PathBuf,
-    pub svg_icon: PathBuf,
+    pub icon: PathBuf,
     pub entitlements: Option<PathBuf>,
     pub out_dir: PathBuf,
     pub include_shipit: bool,
@@ -284,10 +284,10 @@ pub fn assemble_app_bundle(config: &BundleConfig) -> Result<AssembledBundle, Bun
             config.app_binary.display()
         )));
     }
-    if !config.svg_icon.is_file() {
+    if !config.icon.is_file() {
         return Err(BundleError::InvalidConfig(format!(
-            "SVG icon not found at {}",
-            config.svg_icon.display()
+            "app icon not found at {}",
+            config.icon.display()
         )));
     }
 
@@ -329,7 +329,7 @@ pub fn assemble_app_bundle(config: &BundleConfig) -> Result<AssembledBundle, Bun
     set_executable(&exe_dest)?;
 
     let icns_dest = resources.join(&meta.icon_file);
-    render_icns_from_svg(&config.svg_icon, &icns_dest)?;
+    render_icns_from_icon(&config.icon, &icns_dest)?;
 
     let info_plist_path = contents.join("Info.plist");
     std::fs::write(&info_plist_path, render_info_plist(&meta)).map_err(|source| {

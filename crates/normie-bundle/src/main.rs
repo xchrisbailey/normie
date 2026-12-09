@@ -5,7 +5,7 @@ use normie_bundle::bundle::{
     verify_gatekeeper,
 };
 use normie_bundle::error::BundleError;
-use normie_bundle::icon::render_icns_from_svg;
+use normie_bundle::icon::render_icns_from_icon;
 use normie_bundle::sign::{NORMIE_TEAM_ID, SigningPolicy};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,12 +16,12 @@ fn print_usage() {
 Usage:
   normie-bundle app [OPTIONS]       Assemble and sign Normie.app
   normie-bundle package [OPTIONS]   Assemble, sign, optionally notarize, and build .zip + .dmg
-  normie-bundle icon --svg <PATH> --out <PATH>
+  normie-bundle icon --icon <PATH> --out <PATH>
 
 Options:
   --version <SEMVER>        Bundle version (default: workspace version)
   --binary <PATH>           Path to compiled Normie Mach-O executable
-  --svg <PATH>              Path to SVG icon (default: build/icon.svg)
+  --icon <PATH>             Path to PNG or SVG icon (default: build/icon.png; alias: --svg)
   --entitlements <PATH>     Path to entitlements plist (default: build/entitlements.mac.plist)
   --out-dir <DIR>           Output directory (default: dist)
   --include-shipit          Force bundling v0.2.0 ShipIt trampoline
@@ -47,7 +47,7 @@ Options:
 struct CliOpts {
     version: Option<String>,
     binary: Option<PathBuf>,
-    svg: Option<PathBuf>,
+    icon: Option<PathBuf>,
     entitlements: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     include_shipit: Option<bool>,
@@ -80,7 +80,7 @@ fn parse_opts(args: &[String]) -> Result<CliOpts, BundleError> {
         match args[i].as_str() {
             "--version" => opts.version = Some(next_val(args, &mut i, "--version")?),
             "--binary" => opts.binary = Some(PathBuf::from(next_val(args, &mut i, "--binary")?)),
-            "--svg" => opts.svg = Some(PathBuf::from(next_val(args, &mut i, "--svg")?)),
+            "--icon" | "--svg" => opts.icon = Some(PathBuf::from(next_val(args, &mut i, "--icon")?)),
             "--entitlements" => {
                 opts.entitlements = Some(PathBuf::from(next_val(args, &mut i, "--entitlements")?));
             }
@@ -136,10 +136,10 @@ fn build_bundle_config(opts: &CliOpts) -> Result<BundleConfig, BundleError> {
             "--binary <PATH> is required (e.g. target/release/normie-app)".into(),
         )
     })?;
-    let svg_icon = opts
-        .svg
+    let icon = opts
+        .icon
         .clone()
-        .unwrap_or_else(|| PathBuf::from("build/icon.svg"));
+        .unwrap_or_else(|| PathBuf::from("build/icon.png"));
     let entitlements_path = opts
         .entitlements
         .clone()
@@ -166,7 +166,7 @@ fn build_bundle_config(opts: &CliOpts) -> Result<BundleConfig, BundleError> {
     Ok(BundleConfig {
         version,
         app_binary,
-        svg_icon,
+        icon,
         entitlements,
         out_dir,
         include_shipit,
@@ -235,11 +235,11 @@ fn run() -> Result<(), BundleError> {
     let opts = parse_opts(&args[1..])?;
     match subcommand {
         "icon" => {
-            let svg = opts.svg.unwrap_or_else(|| PathBuf::from("build/icon.svg"));
+            let icon = opts.icon.unwrap_or_else(|| PathBuf::from("build/icon.png"));
             let out = opts.icon_out.ok_or_else(|| {
                 BundleError::InvalidConfig("--out <PATH> is required".to_string())
             })?;
-            render_icns_from_svg(&svg, &out)?;
+            render_icns_from_icon(&icon, &out)?;
             println!("rendered {}", out.display());
         }
         "app" => {

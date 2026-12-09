@@ -10,7 +10,7 @@ on:
     paths:
       - .github/workflows/release-rust.yml
       - build/entitlements.mac.plist
-      - build/icon.svg
+      - build/icon.png
       - crates/normie-bundle/**
       - Cargo.toml
   workflow_dispatch:
@@ -91,7 +91,7 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --binary target/release/normie-app \
             --shipit-bin target/release/shipit \
-            --svg build/icon.svg \
+            --icon build/icon.png \
             --entitlements build/entitlements.mac.plist \
             --out-dir dist \
             --require-developer-id \
