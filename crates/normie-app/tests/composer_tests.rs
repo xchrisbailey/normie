@@ -860,3 +860,77 @@ fn reply_reply_all_forward_auto_select_secondary_identity_and_switch_in_composer
     }
     send_key(&mut rt, Key::Escape);
 }
+
+#[test]
+fn composer_modal_centers_in_window_and_fits_footer_buttons_inside_card() {
+    let tmp = TempDir::new("composer-geom");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    send_text(&mut rt, "c");
+    assert!(rt.state.composer.is_some());
+
+    let footer_keys = [
+        "composer-attach-btn",
+        "composer-snippets-btn",
+        "composer-discard-btn",
+        "composer-remind-btn",
+        "composer-send-later-btn",
+        "composer-send-btn",
+    ];
+
+    for (expected_w, col_width) in [
+        (720.0_f32, normie_core::config::ColumnWidth::Standard),
+        (600.0_f32, normie_core::config::ColumnWidth::Narrow),
+    ] {
+        rt.state.appearance.width = col_width;
+        rt.invalidate();
+        rt.frame(0.05);
+
+        let (modal, _) = rt.presented("composer-modal").expect("composer-modal");
+        assert!(
+            (modal[2] - expected_w).abs() < 1.0,
+            "expected modal width {expected_w}, got {}",
+            modal[2]
+        );
+        let modal_center = modal[0] + modal[2] * 0.5;
+        assert!(
+            (modal_center - 640.0).abs() < 2.0,
+            "expected centered modal (~640), got center {modal_center} ({modal:?})"
+        );
+
+        let mut prev_right = modal[0];
+        for key in footer_keys {
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing footer button {key}"));
+            assert!(
+                rect[0] >= prev_right - 0.5,
+                "footer button {key} overlapped previous element: {rect:?} vs prev_right={prev_right}"
+            );
+            assert!(
+                rect[0] + rect[2] <= modal[0] + modal[2] + 0.5,
+                "footer button {key} overflowed modal: btn_right={} > modal_right={}",
+                rect[0] + rect[2],
+                modal[0] + modal[2]
+            );
+            prev_right = rect[0] + rect[2];
+        }
+    }
+}

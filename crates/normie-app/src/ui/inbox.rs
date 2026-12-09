@@ -193,11 +193,10 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
 
                     if r.starred {
                         row_el = row_el.child(
-                            text("★")
-                                .key(format!("star-{}-{}", r.account_id, r.thread_key))
+                            el().key(format!("star-{}-{}", r.account_id, r.thread_key))
                                 .label("Starred")
-                                .font(label_style)
-                                .color(p.accent),
+                                .center()
+                                .child(icons::svg_icon(&icons::STAR_FILLED_ICON, 13.0, p.ansi[3])),
                         );
                     }
 
@@ -281,7 +280,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             )
             .virtual_rows_version(ver);
 
-        el().key("inbox-scroll")
+        col()
+            .key("inbox-scroll")
             .w_full()
             .max_w(col_w)
             .grow(1.0)

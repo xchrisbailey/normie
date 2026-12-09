@@ -76,6 +76,12 @@ pub static STAR_ICON: Icon = Icon {
     body: r#"<path d="M12 3.5l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.8l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static STAR_FILLED_ICON: Icon = Icon {
+    name: "normie.star.filled",
+    view: 24.0,
+    body: r#"<path d="M12 3.5l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.8l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z" fill="currentColor" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static CLOCK_ICON: Icon = Icon {
     name: "normie.split.clock",
     view: 24.0,

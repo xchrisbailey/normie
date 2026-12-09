@@ -373,12 +373,15 @@ fn settings_splits_tab_creates_edits_reorders_and_deletes_splits_live() {
     assert!(rt.find("split-row-important").is_some());
 
     // Create a custom "Receipts" Split matching label "Receipts".
+    rt.try_click("split-new-btn").unwrap();
     rt.try_click("split-form-name").unwrap();
     send_type(&mut rt, "Receipts");
     rt.try_click("split-form-label").unwrap();
     send_type(&mut rt, "Receipts");
     rt.try_click("split-form-notify").unwrap();
     rt.try_click("split-form-save").unwrap();
+    rt.scroll_to_top();
+    rt.frame(1.0 / 60.0);
 
     assert!(rt.find("split-row-receipts").is_some());
     assert!(

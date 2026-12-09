@@ -1,7 +1,7 @@
 use normie_app::app::{NormieApp, app_spec};
 use normie_app::ui::settings::SettingsTab;
 use normie_core::config::{
-    Appearance, ColorMode, Density, FontChoice, FontFamily, load_settings_or_default,
+    Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily, load_settings_or_default,
 };
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
@@ -505,4 +505,91 @@ fn live_watcher_reloads_snippets_json_into_normie_app() {
 
     assert_eq!(app.snippets.len(), 1);
     assert_eq!(app.snippets[0].text, "Thanks so much!");
+}
+
+#[test]
+fn settings_mail_and_splits_stack_cleanly_within_column_bounds() {
+    let tmp = TempAppDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!("App::init overrides")))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .unwrap()
+            .with_accounts(vec![Account {
+                id: "fake:me@example.com".to_string(),
+                kind: AccountKind::Fake,
+                email: "me@example.com".to_string(),
+                status: AccountStatus::Connected,
+                identities: Vec::new(),
+            }])
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    click_key(&mut rt, "settings-open-btn");
+
+    for width in [ColumnWidth::Standard, ColumnWidth::Narrow] {
+        rt.state.appearance.width = width;
+        rt.invalidate();
+
+        for (tab_key, list_key, btn_key, form_key) in [
+            (
+                "settings-tab-mail",
+                "settings-snippets-list",
+                "snippet-new-btn",
+                "settings-snippet-form",
+            ),
+            (
+                "settings-tab-splits",
+                "settings-splits-list",
+                "split-new-btn",
+                "settings-split-form",
+            ),
+        ] {
+            click_key(&mut rt, tab_key);
+            let (body, _) = rt.presented("settings-body").expect("settings-body");
+            let (list, _) = rt.presented(list_key).expect(list_key);
+            let (btn, _) = rt.presented(btn_key).expect(btn_key);
+            let (form, _) = rt.presented(form_key).expect(form_key);
+
+            for (name, r) in [(list_key, list), (btn_key, btn), (form_key, form)] {
+                assert!(
+                    r[0] >= body[0] - 0.5 && r[0] + r[2] <= body[0] + body[2] + 0.5,
+                    "{width:?} {name} horizontally out of bounds: {r:?} vs body {body:?}"
+                );
+            }
+            assert!(
+                list[1] + list[3] <= form[1] + 0.5,
+                "{width:?} {list_key} overlapped {form_key}: list_bottom={} > form_top={}",
+                list[1] + list[3],
+                form[1]
+            );
+            if tab_key == "settings-tab-splits" {
+                assert!(
+                    rt.scroll_max_f64("settings-scroll")
+                        .is_some_and(|(_, max_y)| max_y > 0.0),
+                    "{width:?} settings-scroll must have positive vertical scroll range on Splits"
+                );
+            }
+        }
+        click_key(&mut rt, "settings-tab-appearance");
+        assert!(
+            rt.scroll_max_f64("settings-scroll")
+                .is_some_and(|(_, max_y)| max_y > 0.0),
+            "{width:?} settings-scroll must have positive vertical scroll range on Appearance"
+        );
+    }
 }

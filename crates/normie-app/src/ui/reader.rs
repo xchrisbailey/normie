@@ -46,8 +46,8 @@ pub fn view(
             .label(a11y_label)
             .focusable(true)
             .cursor(Cursor::Pointer)
+            .h(28.0)
             .px(8.0)
-            .py(5.0)
             .gap(4.0)
             .center_y()
             .radius(6.0)
@@ -134,12 +134,12 @@ pub fn view(
                         .child(toolbar_btn(
                             "reader-star",
                             if is_starred { "Unstar" } else { "Star" },
-                            None,
-                            if is_starred {
-                                "★".to_string()
+                            Some(if is_starred {
+                                &icons::STAR_FILLED_ICON
                             } else {
-                                "☆".to_string()
-                            },
+                                &icons::STAR_ICON
+                            }),
+                            String::new(),
                             "thread.star",
                             is_starred,
                         ))

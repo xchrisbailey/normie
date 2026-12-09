@@ -201,7 +201,7 @@ pub fn view(
         ),
     };
 
-    let body = el()
+    let body = col()
         .key("settings-scroll")
         .w_full()
         .grow(1.0)
@@ -490,33 +490,37 @@ fn mail_tab(
         .family(Family::Mono);
     let mut list_col = col()
         .key("settings-snippets-list")
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .gap(8.0)
         .child(
             row()
                 .w_full()
+                .gap(12.0)
                 .justify_between()
                 .center_y()
                 .child(
                     col()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(text("Snippets").font(heading_style).color(palette.fg))
                         .child(
                             text("Reusable text in snippets.json. Type ;trigger then Tab in the Composer, or open the Snippet picker.")
                                 .font(note_style)
-                                .color(palette.fg3),
+                                .color(palette.fg3)
+                                .wrap(),
                         ),
                 )
-                .child(action_pill(
+                .child(action_pill_tx(
                     "snippet-new-btn".to_string(),
                     "+ New Snippet",
                     "New Snippet".to_string(),
                     true,
                     palette,
                     label_style,
-                    |app| {
+                    |app, tx| {
                         app.snippet_editor.reset();
+                        tx.scroll_to_bottom_instant("settings-scroll");
                     },
                 )),
         );
@@ -531,9 +535,10 @@ fn mail_tab(
                 .fill(palette.paper)
                 .border(1.0, palette.line)
                 .child(
-                    text("No Snippets yet. Add one on the right or edit snippets.json directly.")
+                    text("No Snippets yet. Create one below or edit snippets.json directly.")
                         .font(note_style)
-                        .color(palette.fg3),
+                        .color(palette.fg3)
+                        .wrap(),
                 ),
         );
     } else {
@@ -600,15 +605,16 @@ fn mail_tab(
                         row()
                             .gap(6.0)
                             .center_y()
-                            .child(action_pill(
+                            .child(action_pill_tx(
                                 format!("snippet-edit-{trig}"),
                                 "Edit",
                                 format!("Edit snippet {trig}"),
                                 true,
                                 palette,
                                 note_style,
-                                move |app| {
+                                move |app, tx| {
                                     app.snippet_editor.load_snippet(&trig_edit);
+                                    tx.scroll_to_bottom_instant("settings-scroll");
                                 },
                             ))
                             .child(action_pill(
@@ -648,8 +654,8 @@ fn mail_tab(
 
     let mut form = col()
         .key("settings-snippet-form")
-        .w(360.0)
-        .padding(14.0)
+        .w_full()
+        .padding(16.0)
         .gap(10.0)
         .radius(10.0)
         .fill(palette.paper)
@@ -713,7 +719,8 @@ fn mail_tab(
             text(err)
                 .key("snippet-form-error")
                 .font(note_style)
-                .color(palette.ansi[1]),
+                .color(palette.ansi[1])
+                .wrap(),
         );
     }
 
@@ -755,17 +762,12 @@ fn mail_tab(
     }
     form = form.child(form_actions);
 
-    let columns = row()
-        .w_full()
-        .gap(24.0)
-        .items_start()
-        .child(list_col)
-        .child(form);
     let mut root = col()
         .key("settings-snippets-section")
         .w_full()
-        .gap(16.0)
-        .child(columns);
+        .gap(20.0)
+        .child(list_col)
+        .child(form);
     if !state.snippet_problems.is_empty() {
         root = root.child(
             text(format!(
@@ -773,7 +775,8 @@ fn mail_tab(
                 state.snippet_problems.join("; ")
             ))
             .font(note_style)
-            .color(palette.ansi[1]),
+            .color(palette.ansi[1])
+            .wrap(),
         );
     }
     root
@@ -1134,14 +1137,14 @@ fn describe_split_entry(entry: &SplitEntry) -> String {
     }
 }
 
-fn action_pill(
+fn action_pill_tx(
     key: String,
     label: &str,
     a11y: String,
     enabled: bool,
     palette: &ThemePalette,
     note_style: TextStyle,
-    on_press: impl Fn(&mut NormieApp) + 'static,
+    on_press: impl Fn(&mut NormieApp, &mut Tx) + 'static,
 ) -> El {
     let mut btn = el()
         .key(key)
@@ -1165,9 +1168,31 @@ fn action_pill(
                 .color(if enabled { palette.fg } else { palette.fg3 }),
         );
     if enabled {
-        btn = btn.on_press(on_press);
+        btn = btn.on_press_tx(on_press);
     }
     btn
+}
+
+fn action_pill(
+    key: String,
+    label: &str,
+    a11y: String,
+    enabled: bool,
+    palette: &ThemePalette,
+    note_style: TextStyle,
+    on_press: impl Fn(&mut NormieApp) + 'static,
+) -> El {
+    action_pill_tx(
+        key,
+        label,
+        a11y,
+        enabled,
+        palette,
+        note_style,
+        move |app, _tx| {
+            on_press(app);
+        },
+    )
 }
 
 fn field_input(
@@ -1202,38 +1227,38 @@ fn splits_tab(
     label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
-    let mut list_col = col()
-        .key("settings-splits-list")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Splits").font(heading_style).color(palette.fg))
-                        .child(
-                            text("Tabs over the Unified Inbox, saved to splits.json.")
-                                .font(note_style)
-                                .color(palette.fg3),
-                        ),
-                )
-                .child(action_pill(
-                    "split-new-btn".to_string(),
-                    "+ New Split",
-                    "New Split".to_string(),
-                    true,
-                    palette,
-                    label_style,
-                    |app| {
-                        app.split_editor.reset();
-                    },
-                )),
-        );
+    let mut list_col = col().key("settings-splits-list").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .justify_between()
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text("Splits").font(heading_style).color(palette.fg))
+                    .child(
+                        text("Tabs over the Unified Inbox, saved to splits.json.")
+                            .font(note_style)
+                            .color(palette.fg3)
+                            .wrap(),
+                    ),
+            )
+            .child(action_pill_tx(
+                "split-new-btn".to_string(),
+                "+ New Split",
+                "New Split".to_string(),
+                true,
+                palette,
+                label_style,
+                |app, tx| {
+                    app.split_editor.reset();
+                    tx.scroll_to_bottom_instant("settings-scroll");
+                },
+            )),
+    );
 
     let min_movable = usize::from(state.split_entries.first().is_some_and(|e| e.id == "inbox"));
     let last_idx = state.split_entries.len().saturating_sub(1);
@@ -1289,6 +1314,7 @@ fn splits_tab(
                     col()
                         .gap(2.0)
                         .grow(1.0)
+                        .min_w(0.0)
                         .child(
                             text(display_name.clone())
                                 .font(label_style)
@@ -1322,15 +1348,16 @@ fn splits_tab(
                                 app.move_split(&id_down, 1);
                             },
                         ))
-                        .child(action_pill(
+                        .child(action_pill_tx(
                             format!("split-edit-{id}"),
                             "Edit",
                             format!("Edit {display_name}"),
                             true,
                             palette,
                             note_style,
-                            move |app| {
+                            move |app, tx| {
                                 app.split_editor.load_entry(&entry_edit);
+                                tx.scroll_to_bottom_instant("settings-scroll");
                             },
                         ))
                         .child(action_pill(
@@ -1386,8 +1413,8 @@ fn splits_tab(
 
     let mut form = col()
         .key("settings-split-form")
-        .w(360.0)
-        .padding(14.0)
+        .w_full()
+        .padding(16.0)
         .gap(10.0)
         .radius(10.0)
         .fill(palette.paper)
@@ -1537,7 +1564,8 @@ fn splits_tab(
         form = form.child(
             text("Built-in Split rules are fixed; you can rename it or toggle notifications.")
                 .font(note_style)
-                .color(palette.fg3),
+                .color(palette.fg3)
+                .wrap(),
         );
     }
 
@@ -1563,7 +1591,8 @@ fn splits_tab(
             text(err)
                 .key("split-form-error")
                 .font(note_style)
-                .color(palette.ansi[1]),
+                .color(palette.ansi[1])
+                .wrap(),
         );
     }
 
@@ -1582,7 +1611,7 @@ fn splits_tab(
             .py(7.0)
             .radius(6.0)
             .fill(palette.accent)
-            .on_press(|app: &mut NormieApp| {
+            .on_press_tx(|app: &mut NormieApp, tx| {
                 let res = app.split_editor.to_entry().and_then(|entry| {
                     if let Some(orig) = app.split_editor.editing_id.clone() {
                         app.update_split(&orig, entry)
@@ -1591,7 +1620,10 @@ fn splits_tab(
                     }
                 });
                 match res {
-                    Ok(()) => app.split_editor.reset(),
+                    Ok(()) => {
+                        app.split_editor.reset();
+                        tx.scroll_to_instant("settings-scroll", 0.0, 0.0);
+                    }
                     Err(err) => app.split_editor.error = Some(err),
                 }
             })
@@ -1612,13 +1644,7 @@ fn splits_tab(
     }
     form = form.child(form_actions);
 
-    let columns = row()
-        .w_full()
-        .gap(24.0)
-        .items_start()
-        .child(list_col)
-        .child(form);
-    let mut root = col().w_full().gap(16.0).child(columns);
+    let mut root = col().w_full().gap(20.0).child(list_col).child(form);
     if !state.split_problems.is_empty() {
         root = root.child(
             text(format!(
@@ -1626,7 +1652,8 @@ fn splits_tab(
                 state.split_problems.join("; ")
             ))
             .font(note_style)
-            .color(palette.ansi[1]),
+            .color(palette.ansi[1])
+            .wrap(),
         );
     }
     root

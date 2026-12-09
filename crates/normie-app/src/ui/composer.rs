@@ -725,12 +725,12 @@ fn header_field_row(
 ) -> El {
     row()
         .w_full()
-        .px(16.0)
-        .py(6.0)
-        .gap(12.0)
+        .px(20.0)
+        .py(7.0)
+        .gap(10.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
-        .child(text(label).font(label_style).color(palette.fg3).w(60.0))
+        .child(text(label).font(label_style).color(palette.fg3).w(56.0))
         .child(input)
 }
 
@@ -953,7 +953,7 @@ fn suggestions_dropdown(
         .role("listbox")
         .label("Contact suggestions")
         .w_full()
-        .px(16.0)
+        .px(20.0)
         .py(4.0)
         .gap(2.0)
         .fill(palette.well)
@@ -1138,7 +1138,7 @@ fn snippet_picker_view(
     col()
         .key("composer-snippet-picker")
         .w_full()
-        .px(16.0)
+        .px(20.0)
         .py(10.0)
         .gap(8.0)
         .fill(palette.well)
@@ -1222,7 +1222,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .key("composer-header")
         .w_full()
         .h(44.0)
-        .px(16.0)
+        .px(20.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
@@ -1243,15 +1243,20 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 .child(text("Esc").font(mono_style).color(palette.fg2)),
         );
 
-    let mut from_control = el().key("composer-from-btn").grow(1.0).py(4.0).child(
-        text(if identities_count > 1 {
-            format!("{from_text} ▾")
-        } else {
-            from_text
-        })
-        .font(body_style)
-        .color(palette.fg),
-    );
+    let mut from_control = el()
+        .key("composer-from-btn")
+        .grow(1.0)
+        .min_w(0.0)
+        .py(4.0)
+        .child(
+            text(if identities_count > 1 {
+                format!("{from_text} ▾")
+            } else {
+                from_text
+            })
+            .font(body_style)
+            .color(palette.fg),
+        );
     if identities_count > 1 {
         from_control = from_control
             .role("button")
@@ -1312,7 +1317,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         let mut picker = col()
             .key("composer-identity-picker")
             .w_full()
-            .px(16.0)
+            .px(20.0)
             .py(6.0)
             .gap(4.0)
             .fill(palette.well)
@@ -1421,6 +1426,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .key("composer-subject")
         .label("Subject")
         .grow(1.0)
+        .min_w(0.0)
         .py(4.0)
         .color(palette.fg)
         .placeholder("Subject", palette.fg3)
@@ -1490,11 +1496,11 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         body_input = body_input.autofocus();
     }
 
-    let body_wrap = el()
+    let body_wrap = col()
         .key("composer-body-scroll")
         .w_full()
         .h(260.0)
-        .px(16.0)
+        .px(20.0)
         .py(12.0)
         .scroll(ScrollSpec::default())
         .child(body_input);
@@ -1505,7 +1511,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         let mut strip = row()
             .key("composer-attachments")
             .w_full()
-            .px(16.0)
+            .px(20.0)
             .py(8.0)
             .gap(8.0)
             .wrap()
@@ -1558,130 +1564,88 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
     let status_el = if let Some(err) = &composer.error {
         text(err)
             .key("composer-error")
+            .w_full()
             .font(label_style)
-            .color(Color {
-                r: 0.94,
-                g: 0.35,
-                b: 0.35,
-                a: 1.0,
-            })
-            .grow(1.0)
+            .color(palette.ansi[1])
+            .wrap()
     } else {
-        text("Markdown · ;name ⇥ snippet · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · ⌘⇧A Attach · Esc Draft")
+        text("Markdown · ;snippet ⇥ · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft")
+            .w_full()
             .font(mono_style)
             .color(palette.fg3)
-            .grow(1.0)
+            .wrap()
     };
 
-    let footer = row()
-        .key("composer-footer")
+    let footer_btn = |key: &'static str, a11y_label: &'static str, active: bool| {
+        el().key(key)
+            .role("button")
+            .label(a11y_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(if active { palette.sel } else { palette.well })
+            .border(1.0, if active { palette.accent } else { palette.line })
+    };
+
+    let footer_actions = row()
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .justify_between()
-        .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
-        .child(status_el)
         .child(
             row()
-                .gap(8.0)
+                .gap(6.0)
                 .center_y()
                 .child(
-                    el().key("composer-attach-btn")
-                        .role("button")
-                        .label("Attach")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
+                    footer_btn("composer-attach-btn", "Attach", false)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.pick_composer_attachments(Some(tx));
                         })
                         .child(text("Attach").font(label_style).color(palette.fg2)),
                 )
                 .child(
-                    el().key("composer-snippets-btn")
-                        .role("button")
-                        .label("Snippets")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(if composer.snippet_picker_open {
-                            palette.sel
-                        } else {
-                            palette.well
-                        })
-                        .border(
-                            1.0,
-                            if composer.snippet_picker_open {
-                                palette.accent
+                    footer_btn(
+                        "composer-snippets-btn",
+                        "Snippets",
+                        composer.snippet_picker_open,
+                    )
+                    .on_press_tx(|app: &mut NormieApp, tx| {
+                        if let Some(c) = app.composer.as_mut() {
+                            c.snippet_picker_open = !c.snippet_picker_open;
+                            c.snippet_query.clear();
+                            c.snippet_selected = 0;
+                            if c.snippet_picker_open {
+                                tx.focus("composer-snippet-search", false);
                             } else {
-                                palette.line
-                            },
-                        )
-                        .on_press_tx(|app: &mut NormieApp, tx| {
-                            if let Some(c) = app.composer.as_mut() {
-                                c.snippet_picker_open = !c.snippet_picker_open;
-                                c.snippet_query.clear();
-                                c.snippet_selected = 0;
-                                if c.snippet_picker_open {
-                                    tx.focus("composer-snippet-search", false);
-                                } else {
-                                    tx.focus("composer-body", false);
-                                }
+                                tx.focus("composer-body", false);
                             }
-                        })
-                        .child(text("Snippets").font(label_style).color(palette.fg2)),
-                )
+                        }
+                    })
+                    .child(text("Snippets").font(label_style).color(palette.fg2)),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
                 .child(
-                    el().key("composer-discard-btn")
-                        .role("button")
-                        .label("Discard")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
+                    footer_btn("composer-discard-btn", "Discard", false)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.discard_composer(Some(tx));
                         })
                         .child(text("Discard").font(label_style).color(palette.fg2)),
                 )
                 .child(
-                    el().key("composer-remind-btn")
-                        .role("button")
-                        .label("Reminder…")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
+                    footer_btn("composer-remind-btn", "Reminder…", false)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.open_composer_reminder(Some(tx));
                         })
                         .child(text("Reminder…").font(label_style).color(palette.fg2)),
                 )
                 .child(
-                    el().key("composer-send-later-btn")
-                        .role("button")
-                        .label("Send Later…")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
+                    footer_btn("composer-send-later-btn", "Send Later…", false)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.open_composer_send_later(Some(tx));
                         })
@@ -1694,26 +1658,38 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .px(14.0)
-                        .py(6.0)
+                        .py(5.0)
                         .radius(6.0)
                         .fill(palette.accent)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.send_composer(Some(tx));
                         })
-                        .child(text("Send").font(bold_style).color(palette.paper)),
+                        .child(text("Send").font(bold_style).color(palette.accent_fg)),
                 ),
         );
+
+    let footer = col()
+        .key("composer-footer")
+        .w_full()
+        .px(20.0)
+        .py(10.0)
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+        .child(footer_actions)
+        .child(status_el);
 
     let border_color = if composer.drop_hover {
         palette.accent
     } else {
         palette.line2
     };
+    let modal_w = state.appearance.column_width_px().min(720.0);
     let mut dialog = col()
         .key("composer-modal")
         .role("dialog")
         .label("Compose")
-        .w(680.0)
+        .w_full()
+        .max_w(modal_w)
         .radius(12.0)
         .fill(palette.paper)
         .border(if composer.drop_hover { 2.0 } else { 1.0 }, border_color)
@@ -1738,7 +1714,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         let reminder_line = row()
             .key("composer-reminder-line")
             .w_full()
-            .px(16.0)
+            .px(20.0)
             .py(8.0)
             .gap(8.0)
             .center_y()
@@ -1788,13 +1764,10 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
 
     el().key("composer-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .px(24.0)
+        .py(24.0)
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.45,
-        })
+        .fill(palette.scrim)
         .child(dialog)
 }
 

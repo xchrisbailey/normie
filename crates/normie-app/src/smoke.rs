@@ -1308,6 +1308,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .map_err(|e| format!("open settings for Splits: {e}"))?;
     rt.try_click("settings-tab-splits")
         .map_err(|e| format!("open Splits settings tab: {e}"))?;
+    rt.try_click("split-new-btn")
+        .map_err(|e| format!("click split-new-btn: {e}"))?;
     rt.try_click("split-form-name")
         .map_err(|e| format!("focus split-form-name: {e}"))?;
     for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
@@ -1320,6 +1322,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     rt.try_click("split-form-save")
         .map_err(|e| format!("save new Split: {e}"))?;
+    rt.scroll_to_top();
+    rt.frame(1.0 / 60.0);
     if rt.find("split-row-receipts").is_none() {
         return Err("created 'receipts' Split missing from Settings Splits list".to_string());
     }
