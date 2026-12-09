@@ -10,3 +10,4 @@ tooling = ["rune/tooling"]
 normie-core.workspace = true
 normie-sync.workspace = true
 rune.workspace = true
+serde_json.workspace = true

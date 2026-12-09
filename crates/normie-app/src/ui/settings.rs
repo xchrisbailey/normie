@@ -382,8 +382,8 @@ fn appearance_tab(
             ],
             state.color_mode,
             label_style,
-            move |app, tx, next_mode| {
-                app.set_color_mode(next_mode, system_dark, Some(tx));
+            move |app, _tx, next_mode| {
+                app.set_color_mode(next_mode);
             },
         ),
         palette,
