@@ -1,4 +1,14 @@
 #!/bin/sh
-# Nothing reaches GitHub without the checks passing: typecheck, tests, process boundaries, smoke.
-# (npm run bench is the slower, occasional check: run it when a change touches the key path, memory or startup.)
+# Nothing reaches GitHub without the checks passing.
+set -e
+
+branch=$(git rev-parse --abbrev-ref HEAD)
+if [ "$branch" = "rust" ]; then
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo run -p normie-app -- --smoke
+  cargo run --release -p normie-bench -- --smoke
+  exit 0
+fi
+
 exec npm run verify
