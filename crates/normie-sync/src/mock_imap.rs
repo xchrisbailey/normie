@@ -659,11 +659,16 @@ async fn handle_connection(
                     if user_ok && pass_ok {
                         let caps = st.capabilities.join(" ");
                         writer
-                            .write_all(format!("{tag} OK [CAPABILITY {caps}] Logged in\r\n").as_bytes())
+                            .write_all(
+                                format!("{tag} OK [CAPABILITY {caps}] Logged in\r\n").as_bytes(),
+                            )
                             .await?;
                     } else {
                         writer
-                            .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").as_bytes())
+                            .write_all(
+                                format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")
+                                    .as_bytes(),
+                            )
                             .await?;
                     }
                 } else {

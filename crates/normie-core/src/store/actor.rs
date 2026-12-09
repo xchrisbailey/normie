@@ -3870,10 +3870,9 @@ fn undo_changes_tx(tx: &Connection, ids: &[i64]) -> rusqlite::Result<UndoResult>
                             "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
                         )?;
                         let actual: Vec<u32> = stmt
-                            .query_map(
-                                params![c.account_id, c.thread_key, inv.mailbox],
-                                |r| Ok(r.get::<_, i64>(0)? as u32),
-                            )?
+                            .query_map(params![c.account_id, c.thread_key, inv.mailbox], |r| {
+                                Ok(r.get::<_, i64>(0)? as u32)
+                            })?
                             .collect::<rusqlite::Result<_>>()?;
                         if !actual.is_empty() {
                             inv.uids = actual;

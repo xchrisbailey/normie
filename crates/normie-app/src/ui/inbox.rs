@@ -49,11 +49,15 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .child(text("Settings").font(label_style).color(palette.fg)),
     );
 
+    // The window is full-size-content: the traffic lights sit over this bar's leading edge, and
+    // the bar stands in for the titlebar, so it drags the window.
     let header = row()
         .key("top-bar")
         .w_full()
         .h(44.0)
-        .px(16.0)
+        .pl(16.0 + cx.titlebar_inset())
+        .pr(16.0)
+        .window_drag()
         .gap(12.0)
         .center_y()
         .justify_between()

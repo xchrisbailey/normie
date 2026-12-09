@@ -4195,11 +4195,12 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let system_dark = cx.system_dark();
     state.set_last_system_dark(system_dark);
     let palette = state.active_palette(system_dark);
+    let titlebar_inset = cx.titlebar_inset();
     if state.settings_open {
-        return settings::view(state, palette, system_dark);
+        return settings::view(state, palette, system_dark, titlebar_inset);
     }
     let mut root = if let Some(open) = &state.reader {
-        reader::view(state, open, palette)
+        reader::view(state, open, palette, titlebar_inset)
     } else {
         let mut inbox_el = inbox::view(state, cx, palette);
         if let Some(toast_el) = toasts::view(state, palette) {

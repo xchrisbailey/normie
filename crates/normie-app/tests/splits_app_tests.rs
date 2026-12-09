@@ -459,3 +459,69 @@ fn settings_splits_tab_creates_edits_reorders_and_deletes_splits_live() {
     assert!(!rt.state.splits.iter().any(|s| s.id == "receipts"));
     assert_eq!(rt.state.active_split_id, "inbox");
 }
+
+/// The window is full-size-content on macOS, so the traffic lights sit over the top-left of the
+/// content. Each top bar starts its first control past them (`Cx::titlebar_inset`, which a
+/// headless run reports for the default chrome) and drags the window like a titlebar.
+#[test]
+fn top_bars_keep_their_first_control_clear_of_the_traffic_lights() {
+    let (tmp, store, accounts) = seed_two_accounts();
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    let splits_path = tmp.splits_path.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!("App::init overrides")))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                None,
+                themes_dir,
+            )
+            .unwrap()
+            .with_accounts(accounts)
+            .with_splits_path(splits_path)
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let lights = rune::Chrome::DEFAULT.titlebar_inset();
+    assert!(
+        lights > 0.0,
+        "headless runs report macOS traffic lights over the content"
+    );
+    let left = |rt: &rune::Runtime<NormieApp>, key: &str| {
+        rt.presented(key)
+            .map(|(r, _)| r[0])
+            .unwrap_or_else(|| panic!("{key} isn't shown"))
+    };
+
+    let tab = left(&rt, "split-tab-inbox");
+    assert!(
+        tab >= lights,
+        "Inbox tab starts at {tab}, under the traffic lights (to {lights})"
+    );
+
+    rt.key(key_ev(Key::Enter, false));
+    rt.frame(0.1);
+    assert!(rt.state.reader.is_some(), "Enter opens the reader");
+    let back = left(&rt, "reader-back");
+    assert!(
+        back >= lights,
+        "reader Back starts at {back}, under the traffic lights (to {lights})"
+    );
+    rt.key(key_ev(Key::Escape, false));
+    rt.frame(0.2);
+
+    rt.try_click("settings-open-btn").unwrap();
+    rt.frame(0.3);
+    assert!(rt.state.settings_open);
+    let close = left(&rt, "settings-close-btn");
+    assert!(
+        close >= lights,
+        "Settings Back starts at {close}, under the traffic lights (to {lights})"
+    );
+}

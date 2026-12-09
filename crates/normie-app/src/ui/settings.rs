@@ -58,7 +58,13 @@ impl SettingsTab {
 }
 
 /// Builds the Settings panel view over the active [`ThemePalette`].
-pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El {
+/// `titlebar_inset` is `Cx::titlebar_inset`: the traffic lights' width over the header's leading edge.
+pub fn view(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    system_dark: bool,
+    titlebar_inset: f32,
+) -> El {
     let base_size = f32::from(state.appearance.size);
     let title_style = TextStyle::new((base_size + 3.0).min(18.0), 600.0).family(Family::Sans);
     let heading_style = TextStyle::new(base_size + 1.0, 600.0).family(Family::Sans);
@@ -70,7 +76,9 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
         .key("settings-header")
         .w_full()
         .h(48.0)
-        .px(20.0)
+        .pl(20.0 + titlebar_inset)
+        .pr(20.0)
+        .window_drag()
         .gap(12.0)
         .center_y()
         .justify_between()

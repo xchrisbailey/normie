@@ -9,7 +9,13 @@ use crate::ui::toasts::ToastKind;
 use rune::{El, Family, TextStyle, col, el, row, text};
 
 /// Builds the Reader element tree when a `Thread` is open.
-pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El {
+/// `titlebar_inset` is `Cx::titlebar_inset`: the traffic lights' width over the toolbar's leading edge.
+pub fn view(
+    state: &NormieApp,
+    open: &OpenReader,
+    palette: &ThemePalette,
+    titlebar_inset: f32,
+) -> El {
     let base_size = f32::from(state.appearance.size);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
     let subject_style = TextStyle::new((base_size + 5.0).max(18.0), 600.0).family(Family::Sans);
@@ -55,7 +61,9 @@ pub fn view(state: &NormieApp, open: &OpenReader, palette: &ThemePalette) -> El 
         .label("Thread")
         .w_full()
         .h(44.0)
-        .px(16.0)
+        .pl(16.0 + titlebar_inset)
+        .pr(16.0)
+        .window_drag()
         .gap(8.0)
         .center_y()
         .justify_between()
