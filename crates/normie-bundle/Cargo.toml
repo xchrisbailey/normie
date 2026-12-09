@@ -8,5 +8,14 @@ name = "shipit"
 path = "src/bin/shipit.rs"
 
 [dependencies]
+hex.workspace = true
 resvg = "0.50"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

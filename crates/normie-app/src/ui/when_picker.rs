@@ -78,7 +78,7 @@ impl WhenPickerState {
         match &self.mode {
             WhenPickerMode::Snooze { .. } => "Snooze until",
             WhenPickerMode::SendLater => "Send at",
-            WhenPickerMode::Reminder => "Remind me if no reply by",
+            WhenPickerMode::Reminder => "Reminder if no reply by",
         }
     }
 

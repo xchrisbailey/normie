@@ -330,6 +330,116 @@ fn settings_general_launch_at_login_toggles_and_surfaces_approval_state() {
 }
 
 #[test]
+fn startup_enables_launch_at_login_by_default_when_packaged_and_preserves_explicit_disable() {
+    use normie_core::config::load_settings_or_default;
+
+    let tmp = TempDir::new();
+    let settings_path = tmp.dir.join("settings.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+
+    // 1. Unpackaged launch leaves login item disabled.
+    let unpackaged_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let mut unpackaged_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::System,
+        "normie".to_string(),
+        Some(settings_path.clone()),
+        themes_dir.clone(),
+    )
+    .unwrap()
+    .with_login_item_backend(
+        Arc::clone(&unpackaged_backend) as Arc<dyn normie_app::shell::LoginItemBackend>
+    );
+    unpackaged_app.sync_launch_at_login_on_startup(false);
+    assert_eq!(unpackaged_app.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(
+        unpackaged_backend.current_status(),
+        LoginItemStatus::Disabled
+    );
+
+    // 2. First packaged launch with no launchAtLogin preference enables launch at login by default.
+    let first_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let first_backend_init = Arc::clone(&first_backend);
+    let store1 = Store::open(&tmp.db).unwrap();
+    let sp1 = settings_path.clone();
+    let td1 = themes_dir.clone();
+    let mut rt1 = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            let mut app = NormieApp::with_config(
+                store1,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::System,
+                "normie".to_string(),
+                Some(sp1),
+                td1,
+            )
+            .unwrap()
+            .with_login_item_backend(first_backend_init);
+            app.sync_launch_at_login_on_startup(true);
+            app
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt1.frame(0.0);
+    assert_eq!(rt1.state.login_item_status, LoginItemStatus::Enabled);
+    assert_eq!(first_backend.current_status(), LoginItemStatus::Enabled);
+
+    // 3. User disables Launch at Login in Settings -> persisted to settings.json.
+    rt1.try_click("settings-open-btn").unwrap();
+    rt1.try_click("settings-tab-general").unwrap();
+    rt1.try_click("settings-launch-at-login").unwrap();
+    assert_eq!(rt1.state.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(first_backend.current_status(), LoginItemStatus::Disabled);
+    let persisted = load_settings_or_default(&settings_path);
+    assert_eq!(persisted.launch_at_login, Some(false));
+
+    // 4. Subsequent packaged launch honors persisted launchAtLogin = false and stays Disabled.
+    let second_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    let loaded = load_settings_or_default(&settings_path);
+    let mut second_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        loaded.appearance,
+        loaded.color_mode,
+        loaded.theme,
+        Some(settings_path.clone()),
+        themes_dir.clone(),
+    )
+    .unwrap()
+    .with_launch_at_login(loaded.launch_at_login)
+    .with_login_item_backend(
+        Arc::clone(&second_backend) as Arc<dyn normie_app::shell::LoginItemBackend>
+    );
+    second_app.sync_launch_at_login_on_startup(true);
+    assert_eq!(second_app.login_item_status, LoginItemStatus::Disabled);
+    assert_eq!(second_backend.current_status(), LoginItemStatus::Disabled);
+
+    // 5. Benign error on packaged startup does not fail or surface an error banner.
+    let err_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    err_backend.set_next_enable_result(Err(LoginItemError::Unsupported(
+        "benign startup refusal".to_string(),
+    )));
+    let mut err_app = NormieApp::with_config(
+        Store::open(&tmp.db).unwrap(),
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::System,
+        "normie".to_string(),
+        None,
+        themes_dir,
+    )
+    .unwrap()
+    .with_login_item_backend(err_backend);
+    err_app.sync_launch_at_login_on_startup(true);
+    assert_eq!(err_app.login_item_status, LoginItemStatus::Disabled);
+    assert!(err_app.login_item_note.is_none());
+}
+
+#[test]
 fn tray_events_reopen_window_refresh_menu_and_background_scheduler_runs_while_window_closed() {
     use normie_core::domain::{Address, OutgoingMessage};
     use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};

@@ -1100,7 +1100,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     if rt.state.rows.len() != count_before_palette - 1
         || rt.state.last_command.as_deref() != Some("thread.done")
     {
-        return Err("Executing 'Mark Done' from Cmd+K did not mark thread Done".to_string());
+        return Err("Executing 'Done' from Cmd+K did not mark thread Done".to_string());
     }
 
     // Verify '?' Key Help overlay opens, shows shortcuts, and closes with Escape.
@@ -1481,7 +1481,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     rt.try_click("composer-remind-btn")
         .map_err(|e| format!("click composer-remind-btn: {e}"))?;
     if !rt.state.when_picker.open || rt.find("when-picker-modal").is_none() {
-        return Err("Remind Me button must open WhenPicker modal".to_string());
+        return Err("Reminder button must open WhenPicker modal".to_string());
     }
     for ch in "in 2 hours".chars() {
         send_text(&mut rt, &ch.to_string());

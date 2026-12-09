@@ -10,9 +10,15 @@ use crate::sign::{
     SigningIdentity, SigningPolicy, query_keychain_identities, select_signing_identity,
     sign_app_inside_out, sign_dmg, verify_codesign_strict,
 };
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::Read as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Default GitHub repository slug used to build `latest-mac.json` download URLs.
+pub const DEFAULT_RELEASE_REPO: &str = "xchrisbailey/normie";
 
 /// Apple notarization credentials (App Store Connect API key).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +39,9 @@ pub struct BundleConfig {
     pub include_shipit: bool,
     pub shipit_bin: Option<PathBuf>,
     pub signing_policy: SigningPolicy,
+    pub release_repo: Option<String>,
+    pub download_base_url: Option<String>,
+    pub notes: Option<String>,
 }
 
 /// Output produced by [`assemble_app_bundle`].
@@ -49,6 +58,16 @@ pub struct PackagedRelease {
     pub bundle: AssembledBundle,
     pub zip_path: PathBuf,
     pub dmg_path: PathBuf,
+    pub manifest_path: PathBuf,
+}
+
+#[derive(Serialize)]
+struct LatestMacManifest {
+    version: String,
+    url: String,
+    sha256: String,
+    size: u64,
+    notes: String,
 }
 
 fn parse_bool_env(val: &str) -> Result<bool, BundleError> {
@@ -86,6 +105,86 @@ pub fn release_zip_path(out_dir: &Path, version: &str) -> PathBuf {
 /// Returns the canonical release dmg path (`Normie-<version>-arm64.dmg`).
 pub fn release_dmg_path(out_dir: &Path, version: &str) -> PathBuf {
     out_dir.join(format!("Normie-{version}-arm64.dmg"))
+}
+
+/// Computes SHA-256 (lowercase hex) and size of `zip_path` and writes `latest-mac.json` in `out_dir`.
+pub fn write_latest_mac_manifest(
+    out_dir: &Path,
+    version: &str,
+    zip_path: &Path,
+    release_repo: Option<&str>,
+    download_base_url: Option<&str>,
+    notes: Option<&str>,
+) -> Result<PathBuf, BundleError> {
+    std::fs::create_dir_all(out_dir).map_err(|source| BundleError::Io {
+        path: out_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut file = std::fs::File::open(zip_path).map_err(|source| BundleError::Io {
+        path: zip_path.to_path_buf(),
+        source,
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|source| BundleError::Io {
+            path: zip_path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| BundleError::Io {
+            path: zip_path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha256 = hex::encode(hasher.finalize());
+
+    let clean_version = version
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| version.trim().strip_prefix('V'))
+        .unwrap_or_else(|| version.trim())
+        .to_string();
+    let zip_filename = zip_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            BundleError::InvalidConfig(format!("invalid zip filename at {}", zip_path.display()))
+        })?;
+
+    let url = if let Some(base) = download_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{}/{}", base.trim_end_matches('/'), zip_filename)
+    } else {
+        let repo = release_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_RELEASE_REPO);
+        format!("https://github.com/{repo}/releases/download/v{clean_version}/{zip_filename}")
+    };
+
+    let manifest = LatestMacManifest {
+        version: clean_version,
+        url,
+        sha256,
+        size,
+        notes: notes.unwrap_or("").to_string(),
+    };
+    let manifest_path = out_dir.join("latest-mac.json");
+    let mut json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| BundleError::InvalidConfig(format!("failed to serialize manifest: {e}")))?;
+    json.push('\n');
+    std::fs::write(&manifest_path, json).map_err(|source| BundleError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    Ok(manifest_path)
 }
 
 fn set_executable(path: &Path) -> Result<(), BundleError> {
@@ -467,9 +566,19 @@ pub fn package_release(
         verify_gatekeeper(&bundle.app_path, Some(&dmg_path))?;
     }
 
+    let manifest_path = write_latest_mac_manifest(
+        &config.out_dir,
+        &config.version,
+        &zip_path,
+        config.release_repo.as_deref(),
+        config.download_base_url.as_deref(),
+        config.notes.as_deref(),
+    )?;
+
     Ok(PackagedRelease {
         bundle,
         zip_path,
         dmg_path,
+        manifest_path,
     })
 }

@@ -748,3 +748,137 @@ async fn send_later_persists_across_store_restart_and_delivers_via_smtp() {
     handle.stop().await;
     reopened.close().unwrap();
 }
+
+#[tokio::test]
+async fn outbox_appends_to_sent_when_saves_sent_is_false_and_skips_when_true() {
+    use normie_core::credentials::{CredentialStore, InMemoryCredentialStore};
+    use normie_sync::accounts::AccountManager;
+    use normie_sync::scheduler::SentAppender;
+
+    let db = TempDb::new("sent_append");
+    let env_dir = db.0.parent().unwrap().to_path_buf();
+    let store = Store::open(&db.0).unwrap();
+    let gmail_imap = MockImapServer::start_gmail().await.unwrap();
+    let icloud_imap = MockImapServer::start_icloud().await.unwrap();
+    let smtp = MockSmtpServer::start(MockSmtpConfig::default())
+        .await
+        .unwrap();
+
+    let gm_acct = "gmail:me@gmail.com";
+    let gm_engine = Arc::new(SyncEngine::new(
+        SyncEngineConfig::new(gm_acct, AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(ImapConfig {
+            host: "127.0.0.1".to_string(),
+            port: gmail_imap.port(),
+            security: ImapSecurity::Plaintext,
+            user: "me@gmail.com".to_string(),
+            auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+            saves_sent: true,
+            tls_config: None,
+            idle_timeout: Duration::from_secs(60),
+        })),
+        store.clone(),
+        SyncObserver::default(),
+    ));
+    gm_engine.start().await.unwrap();
+
+    let ic_acct = "imap:me@icloud.com";
+    let ic_engine = Arc::new(SyncEngine::new(
+        SyncEngineConfig::new(ic_acct, AccountKind::Imap, "me@icloud.com"),
+        Box::new(ImapProvider::new(ImapConfig {
+            host: "127.0.0.1".to_string(),
+            port: icloud_imap.port(),
+            security: ImapSecurity::Plaintext,
+            user: "me@icloud.com".to_string(),
+            auth: ImapAuth::Password("secret".to_string()),
+            saves_sent: false,
+            tls_config: None,
+            idle_timeout: Duration::from_secs(60),
+        })),
+        store.clone(),
+        SyncObserver::default(),
+    ));
+    ic_engine.start().await.unwrap();
+
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let mgr = AccountManager::new(&env_dir, cred_store, store.clone()).unwrap();
+    mgr.register_sync_engine(gm_acct, Arc::clone(&gm_engine));
+    mgr.register_sync_engine(ic_acct, Arc::clone(&ic_engine));
+
+    let router = Arc::new(MapSmtpRouter::new());
+    let transport = Arc::new(MailSendTransport::new(SmtpConfig {
+        host: "127.0.0.1".to_string(),
+        port: smtp.port(),
+        security: SmtpSecurity::Plaintext,
+        auth: SmtpAuth::None,
+        tls_config: None,
+        timeout: Duration::from_secs(5),
+    }));
+    router.insert(
+        gm_acct,
+        Arc::clone(&transport) as Arc<dyn normie_sync::smtp::SmtpSender>,
+    );
+    router.insert(ic_acct, transport);
+
+    let scheduler = Scheduler::new(
+        store.clone(),
+        Arc::clone(&router) as Arc<dyn normie_sync::scheduler::AccountSmtpRouter>,
+        SchedulerConfig::default(),
+    )
+    .with_sent_appender(Arc::new(mgr));
+
+    let t0 = now_ms();
+    let mut gm_msg = test_message("Gmail Outbound");
+    gm_msg.account_id = gm_acct.to_string();
+    gm_msg.from.address = "me@gmail.com".to_string();
+    store
+        .enqueue_outbox(&gm_msg, "<gm-sent@example.com>", t0, t0)
+        .unwrap();
+
+    let mut ic_msg = test_message("iCloud Outbound");
+    ic_msg.account_id = ic_acct.to_string();
+    ic_msg.from.address = "me@icloud.com".to_string();
+    store
+        .enqueue_outbox(&ic_msg, "<ic-sent@example.com>", t0, t0)
+        .unwrap();
+
+    let (sent, had_retry) = scheduler.run_due_outbox(t0).await.unwrap();
+    assert_eq!(sent, 2);
+    assert!(!had_retry);
+    assert!(store.list_outbox().unwrap().is_empty());
+
+    // saves_sent = false -> appended with \Seen to Sent Messages
+    let ic_sent = icloud_imap.mailbox_messages("Sent Messages").await;
+    assert_eq!(ic_sent.len(), 1);
+    assert!(ic_sent[0].flags.contains(&"\\Seen".to_string()));
+    let ic_raw = String::from_utf8_lossy(&ic_sent[0].raw);
+    assert!(ic_raw.contains("Subject: iCloud Outbound"));
+
+    // saves_sent = true -> skipped APPEND
+    assert!(
+        gmail_imap
+            .mailbox_messages("[Gmail]/Sent Mail")
+            .await
+            .is_empty()
+    );
+
+    // Filing failure must NOT retry SMTP or unmark sent
+    struct FailingAppender;
+    #[async_trait::async_trait]
+    impl SentAppender for FailingAppender {
+        async fn append_sent(&self, _account_id: &str, _raw: &[u8]) -> Result<(), String> {
+            Err("simulated APPEND error".to_string())
+        }
+    }
+
+    let fail_scheduler = Scheduler::new(store.clone(), router, SchedulerConfig::default())
+        .with_sent_appender(Arc::new(FailingAppender));
+    store
+        .enqueue_outbox(&ic_msg, "<ic-fail-append@example.com>", t0, t0)
+        .unwrap();
+    let (sent2, had_retry2) = fail_scheduler.run_due_outbox(t0).await.unwrap();
+    assert_eq!(sent2, 1);
+    assert!(!had_retry2);
+    assert!(store.list_outbox().unwrap().is_empty());
+    assert_eq!(smtp.state().lock().await.received.len(), 3);
+}

@@ -424,3 +424,91 @@ async fn reauth_restores_needs_sign_in_for_gmail_and_imap_accounts() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn search_server_includes_post_startup_registered_accounts() {
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("late@example.com".to_string());
+    imap_state.expected_password = Some("late-pass".to_string());
+    let imap = MockImapServer::start_with_state(imap_state).await.unwrap();
+    let old_ms = 1_735_689_600_000; // before 90-day sync window
+    imap.deliver_message(
+        "Archive",
+        "From: Ada <ada@example.com>\r\n\
+         To: Late <late@example.com>\r\n\
+         Subject: Older Needles\r\n\
+         Date: Wed, 01 Jan 2025 10:00:00 +0000\r\n\
+         Message-ID: <old-needle@example.com>\r\n\
+         \r\n\
+         Searching for older-needle-token in Archive.\r\n"
+            .as_bytes()
+            .to_vec(),
+        vec!["\\Seen".to_string()],
+        vec![],
+        None,
+        old_ms,
+    )
+    .await;
+    let smtp = MockSmtpServer::start("late@example.com", "late-pass").await;
+
+    let env = TempEnv::new("search_post_startup");
+    let store = Store::open(&env.db).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    // 0 accounts at launch
+    let mgr = AccountManager::new(&env.dir, cred_store, store.clone()).unwrap();
+    assert!(mgr.list_accounts().is_empty());
+
+    let sq = normie_sync::provider::server_query("older-needle-token").unwrap();
+    assert_eq!(mgr.search_server(&sq, None).await.unwrap(), 0);
+
+    // Onboard account post-startup and start its SyncEngine via AccountManager
+    let record = mgr
+        .add_or_reauth_password(
+            PasswordAccountInput {
+                provider: PasswordProvider::Imap,
+                email: "late@example.com".to_string(),
+                user: None,
+                password: "late-pass".to_string(),
+                imap: Some(ServerEndpointInput {
+                    host: "127.0.0.1".to_string(),
+                    port: imap.port(),
+                    security: SecurityMode::None,
+                }),
+                smtp: Some(ServerEndpointInput {
+                    host: "127.0.0.1".to_string(),
+                    port: smtp.port,
+                    security: SecurityMode::None,
+                }),
+                saves_sent: false,
+            },
+            &LiveAccountVerifier::default(),
+        )
+        .await
+        .unwrap();
+
+    let sync_cfg = SyncEngineConfig {
+        poll_interval: Duration::from_secs(60),
+        debounce: Duration::from_millis(20),
+        backoff_base: Duration::from_millis(20),
+        ..SyncEngineConfig::new(&record.id, AccountKind::Imap, &record.email)
+    };
+    let _engine = mgr
+        .start_sync_for_record(&record, sync_cfg, SyncObserver::default(), None)
+        .await
+        .unwrap();
+
+    // Non-matching account filter yields 0; matching or None yields 1
+    assert_eq!(
+        mgr.search_server(&sq, Some("imap:other@example.com"))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(mgr.search_server(&sq, None).await.unwrap(), 1);
+    assert_eq!(
+        store.search("older-needle-token", None, 20).unwrap().len(),
+        1
+    );
+
+    mgr.stop_all_syncs().await;
+}

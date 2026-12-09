@@ -416,12 +416,17 @@ pub fn load_attachment_payload(path: &Path) -> Result<AttachmentPayload, String>
     })
 }
 
+/// On-demand remote RFC 5322 raw-message fetcher `(account_id, mailbox, uid)`.
+pub type RawMessageFetcher =
+    Arc<dyn Fn(&str, &str, u32) -> Result<Option<Vec<u8>>, SyncError> + Send + Sync>;
+
 /// Attachment resolution, Open, and Save service with injectable platform seams.
 #[derive(Clone)]
 pub struct AttachmentService {
     opener: Arc<dyn AttachmentOpener>,
     open_chooser: Arc<dyn AttachmentOpenChooser>,
     save_chooser: Arc<dyn AttachmentSaveChooser>,
+    remote_fetcher: Option<RawMessageFetcher>,
     temp_root: PathBuf,
     default_save_dir: Option<PathBuf>,
 }
@@ -445,9 +450,22 @@ impl AttachmentService {
             opener,
             open_chooser: Arc::new(SystemOpenChooser),
             save_chooser,
+            remote_fetcher: None,
             temp_root: std::env::temp_dir(),
             default_save_dir: default_downloads_dir(),
         }
+    }
+
+    /// Configures a remote [`RawMessageFetcher`] fallback used when no local [`MailProvider`]
+    /// matches the message's `Account`.
+    pub fn with_remote_fetcher(mut self, fetcher: RawMessageFetcher) -> Self {
+        self.remote_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Returns the configured remote [`RawMessageFetcher`], if any.
+    pub fn remote_fetcher(&self) -> Option<&RawMessageFetcher> {
+        self.remote_fetcher.as_ref()
     }
 
     /// Overrides the file-picker chooser used when attaching files in the Composer.
@@ -475,11 +493,26 @@ impl AttachmentService {
     }
 
     /// Reads attachment `(message_id, index)` bytes from local SQLite `bodies.raw`, or
-    /// fetches the missing RFC 5322 message body on demand via the matching [`MailProvider`].
+    /// fetches the missing RFC 5322 message body on demand via the matching [`MailProvider`]
+    /// or configured [`RawMessageFetcher`].
     pub fn resolve_attachment(
         &self,
         store: &Store,
         providers: &mut [Box<dyn MailProvider>],
+        message_id: i64,
+        index: usize,
+    ) -> Result<AttachmentContent, AttachmentError> {
+        self.resolve_attachment_with_fetcher(store, providers, None, message_id, index)
+    }
+
+    /// Reads attachment `(message_id, index)` bytes from local SQLite `bodies.raw`, or
+    /// fetches the missing RFC 5322 message body on demand via `providers` or `fetcher`
+    /// (falling back to the service's configured [`Self::with_remote_fetcher`]).
+    pub fn resolve_attachment_with_fetcher(
+        &self,
+        store: &Store,
+        providers: &mut [Box<dyn MailProvider>],
+        fetcher: Option<&RawMessageFetcher>,
         message_id: i64,
         index: usize,
     ) -> Result<AttachmentContent, AttachmentError> {
@@ -496,16 +529,23 @@ impl AttachmentService {
             .message_locator(message_id)?
             .ok_or(AttachmentError::NotFound)?;
 
-        let provider = find_provider_for_account(providers, &locator.account_id)
-            .ok_or(AttachmentError::NotFound)?;
-        let fetched = provider.fetch_bodies(&locator.mailbox, &[locator.uid])?;
-        let raw_msg = fetched
-            .into_iter()
-            .find(|m| m.uid == locator.uid)
-            .ok_or(AttachmentError::NotFound)?;
+        let raw = if let Some(provider) = find_provider_for_account(providers, &locator.account_id)
+        {
+            let fetched = provider.fetch_bodies(&locator.mailbox, &[locator.uid])?;
+            fetched
+                .into_iter()
+                .find(|m| m.uid == locator.uid)
+                .map(|m| m.raw)
+                .ok_or(AttachmentError::NotFound)?
+        } else if let Some(remote_fetch) = fetcher.or(self.remote_fetcher.as_ref()) {
+            remote_fetch(&locator.account_id, &locator.mailbox, locator.uid)?
+                .ok_or(AttachmentError::NotFound)?
+        } else {
+            return Err(AttachmentError::NotFound);
+        };
 
-        store.store_message_body_raw(message_id, &raw_msg.raw)?;
-        extract_attachment_content(&raw_msg.raw, index).ok_or(AttachmentError::NotFound)
+        store.store_message_body_raw(message_id, &raw)?;
+        extract_attachment_content(&raw, index).ok_or(AttachmentError::NotFound)
     }
 
     /// Writes `content` to a sanitized temporary path (`0600`), marks quarantine, and opens it

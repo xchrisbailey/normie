@@ -162,6 +162,8 @@ pub struct Settings {
     pub theme: String,
     pub color_mode: ColorMode,
     pub appearance: Appearance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch_at_login: Option<bool>,
 }
 
 impl Default for Settings {
@@ -170,11 +172,17 @@ impl Default for Settings {
             theme: "normie".to_string(),
             color_mode: ColorMode::System,
             appearance: Appearance::default(),
+            launch_at_login: None,
         }
     }
 }
 
 impl Settings {
+    /// Returns whether launch-at-login is desired (defaults to `true` per `docs/adr/0002-no-backend.md`).
+    pub fn launch_at_login_enabled(&self) -> bool {
+        self.launch_at_login.unwrap_or(true)
+    }
+
     /// Parses `settings.json`, supporting both Rust's flat fields and Electron v0.1.3's nested
     /// `theme: { theme, mode }` object, falling back to defaults for missing/invalid parts.
     pub fn from_json_str(raw: &str) -> Self {
@@ -227,6 +235,11 @@ impl Settings {
             settings.appearance = parsed_app.normalize();
         }
 
+        settings.launch_at_login = obj
+            .get("launchAtLogin")
+            .and_then(|v| v.as_bool())
+            .or_else(|| obj.get("openAtLogin").and_then(|v| v.as_bool()));
+
         settings
     }
 }
@@ -269,6 +282,12 @@ pub fn save_settings_atomic(path: &Path, settings: &Settings) -> Result<(), Conf
         "appearance".to_string(),
         serde_json::to_value(normalized_appearance)?,
     );
+    if let Some(launch_at_login) = settings.launch_at_login {
+        root.insert(
+            "launchAtLogin".to_string(),
+            serde_json::Value::Bool(launch_at_login),
+        );
+    }
 
     let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
     write_file_atomic(path, serialized.as_bytes())?;

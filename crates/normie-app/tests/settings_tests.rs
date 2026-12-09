@@ -206,6 +206,7 @@ fn live_watcher_reloads_settings_and_user_themes_into_normie_app() {
             theme: "sunrise".to_string(),
             color_mode: ColorMode::Dark,
             appearance: Appearance::default(),
+            launch_at_login: None,
         },
     )
     .unwrap();
@@ -393,8 +394,7 @@ fn settings_accounts_tab_creates_reorders_edits_removes_and_persists_identities(
     assert!(rt.find("identity-editor-error").is_some());
 
     // Replace invalid address with valid secondary address and make it Default.
-    rt.state.identity_editor.as_mut().unwrap().rows[1].name =
-        rune::TextEdit::new("Work Alias");
+    rt.state.identity_editor.as_mut().unwrap().rows[1].name = rune::TextEdit::new("Work Alias");
     rt.state.identity_editor.as_mut().unwrap().rows[1].address =
         rune::TextEdit::new("work@custom.example");
     rt.frame(1.0 / 60.0);
@@ -436,8 +436,7 @@ fn settings_accounts_tab_creates_reorders_edits_removes_and_persists_identities(
     click_key(&mut rt, "settings-open-btn");
     click_key(&mut rt, "settings-tab-accounts");
     click_key(&mut rt, "account-identities-btn-fake:me@example.com");
-    rt.state.identity_editor.as_mut().unwrap().rows[0].name =
-        rune::TextEdit::new("Work Updated");
+    rt.state.identity_editor.as_mut().unwrap().rows[0].name = rune::TextEdit::new("Work Updated");
     rt.frame(1.0 / 60.0);
     click_key(&mut rt, "identity-remove-1");
     click_key(&mut rt, "identity-save-btn");

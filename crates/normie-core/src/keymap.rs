@@ -165,7 +165,7 @@ pub const DEFAULT_ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         id: "thread.done",
-        name: "Mark Done",
+        name: "Done",
         default_keys: &["e"],
         contexts: LIST_READER,
     },
@@ -1053,7 +1053,7 @@ pub fn help_sections(actions: &[ResolvedAction]) -> Vec<HelpSection> {
                 keys: vec!["⌘⇧↩".to_string()],
             },
             HelpRow {
-                name: "Remind Me If No Reply".to_string(),
+                name: "Reminder If No Reply".to_string(),
                 keys: vec!["⌘⇧H".to_string()],
             },
             HelpRow {

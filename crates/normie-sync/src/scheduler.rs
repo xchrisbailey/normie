@@ -60,6 +60,12 @@ pub trait AccountSmtpRouter: Send + Sync {
     async fn sender_for(&self, account_id: &str) -> Option<Arc<dyn SmtpSender>>;
 }
 
+/// Appends a sent message copy to the `Account`'s `Sent` mailbox when `!caps.saves_sent`.
+#[async_trait]
+pub trait SentAppender: Send + Sync {
+    async fn append_sent(&self, account_id: &str, raw: &[u8]) -> Result<(), String>;
+}
+
 /// Thread-safe in-memory [`AccountSmtpRouter`] keyed by `AccountId`.
 #[derive(Default)]
 pub struct MapSmtpRouter {
@@ -153,6 +159,7 @@ pub struct Scheduler {
     config: SchedulerConfig,
     on_event: Arc<dyn Fn(SchedulerEvent) + Send + Sync>,
     on_replay: Arc<dyn Fn(&str) + Send + Sync>,
+    sent_appender: Option<Arc<dyn SentAppender>>,
 }
 
 impl Scheduler {
@@ -163,6 +170,7 @@ impl Scheduler {
             config,
             on_event: Arc::new(|_| {}),
             on_replay: Arc::new(|_| {}),
+            sent_appender: None,
         }
     }
 
@@ -175,6 +183,12 @@ impl Scheduler {
     /// Installs a replay callback invoked when waking a `Snooze` queues server-side changes.
     pub fn with_replay_callback(mut self, cb: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         self.on_replay = cb;
+        self
+    }
+
+    /// Installs a [`SentAppender`] used to `APPEND` `\Seen` copies to `Sent` when `!saves_sent`.
+    pub fn with_sent_appender(mut self, appender: Arc<dyn SentAppender>) -> Self {
+        self.sent_appender = Some(appender);
         self
     }
 
@@ -278,6 +292,14 @@ impl Scheduler {
             match sender.send(&built).await {
                 Ok(()) => {
                     self.store.mark_outbox_sent(item.id)?;
+                    if let Some(ref appender) = self.sent_appender
+                        && let Err(err) = appender.append_sent(&item.account_id, &built.raw).await
+                    {
+                        eprintln!(
+                            "[normie-scheduler] couldn't file a copy in Sent for {}: {err}",
+                            item.account_id
+                        );
+                    }
                     sent += 1;
                     (self.on_event)(SchedulerEvent::OutboxSent {
                         id: item.id,

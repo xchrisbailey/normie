@@ -1658,7 +1658,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 .child(
                     el().key("composer-remind-btn")
                         .role("button")
-                        .label("Remind Me…")
+                        .label("Reminder…")
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .px(12.0)
@@ -1669,7 +1669,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                         .on_press_tx(|app: &mut NormieApp, tx| {
                             app.open_composer_reminder(Some(tx));
                         })
-                        .child(text("Remind Me…").font(label_style).color(palette.fg2)),
+                        .child(text("Reminder…").font(label_style).color(palette.fg2)),
                 )
                 .child(
                     el().key("composer-send-later-btn")

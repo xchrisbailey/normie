@@ -202,7 +202,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
 
     let moves = state.label_picker.moves;
     let placeholder = if moves {
-        "Move to folder or create…"
+        "Add label or create…"
     } else {
         "Apply or create Label…"
     };

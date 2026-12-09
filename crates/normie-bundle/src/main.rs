@@ -35,6 +35,10 @@ Options:
   --apple-api-key-id <ID>   App Store Connect API key ID (or APPLE_API_KEY_ID)
   --apple-api-issuer <UUID> App Store Connect API issuer ID (or APPLE_API_ISSUER)
   --verify-gatekeeper       Run spctl + stapler validate checks after packaging
+  --release-repo <OWNER/REPO>
+                            GitHub repo slug for latest-mac.json URL (default: xchrisbailey/normie)
+  --download-base-url <URL> Override download base URL in latest-mac.json
+  --notes <TEXT>            Optional release notes string in latest-mac.json
 "
     );
 }
@@ -56,6 +60,9 @@ struct CliOpts {
     apple_api_key_id: Option<String>,
     apple_api_issuer: Option<String>,
     verify_gatekeeper: bool,
+    release_repo: Option<String>,
+    download_base_url: Option<String>,
+    notes: Option<String>,
     icon_out: Option<PathBuf>,
 }
 
@@ -100,6 +107,13 @@ fn parse_opts(args: &[String]) -> Result<CliOpts, BundleError> {
                 opts.apple_api_issuer = Some(next_val(args, &mut i, "--apple-api-issuer")?);
             }
             "--verify-gatekeeper" => opts.verify_gatekeeper = true,
+            "--release-repo" => {
+                opts.release_repo = Some(next_val(args, &mut i, "--release-repo")?);
+            }
+            "--download-base-url" => {
+                opts.download_base_url = Some(next_val(args, &mut i, "--download-base-url")?);
+            }
+            "--notes" => opts.notes = Some(next_val(args, &mut i, "--notes")?),
             "--out" => opts.icon_out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
             other => {
                 return Err(BundleError::InvalidConfig(format!(
@@ -162,6 +176,9 @@ fn build_bundle_config(opts: &CliOpts) -> Result<BundleConfig, BundleError> {
             require_developer_id: opts.require_developer_id,
             required_team_id,
         },
+        release_repo: opts.release_repo.clone(),
+        download_base_url: opts.download_base_url.clone(),
+        notes: opts.notes.clone(),
     })
 }
 
@@ -245,6 +262,7 @@ fn run() -> Result<(), BundleError> {
             println!("app: {}", packaged.bundle.app_path.display());
             println!("zip: {}", packaged.zip_path.display());
             println!("dmg: {}", packaged.dmg_path.display());
+            println!("manifest: {}", packaged.manifest_path.display());
         }
         other => {
             print_usage();

@@ -1846,7 +1846,7 @@ fn appearance_tab(
         .child(mode_row)
         .child(grid)
         .child(
-            text("More themes: put VS Code color theme files in the themes folder in Normie's data folder.")
+            text("More themes: put VS Code themes in the themes directory in Normie's data directory.")
                 .font(note_style)
                 .color(palette.fg3),
         );
@@ -1854,7 +1854,7 @@ fn appearance_tab(
     if !state.theme_list.problems.is_empty() {
         theme_section = theme_section.child(
             text(format!(
-                "Ignored invalid theme file(s): {}",
+                "Ignored invalid theme(s): {}",
                 state.theme_list.problems.join("; ")
             ))
             .font(note_style)

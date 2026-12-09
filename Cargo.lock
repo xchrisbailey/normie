@@ -2531,7 +2531,11 @@ dependencies = [
 name = "normie-bundle"
 version = "0.2.0"
 dependencies = [
+ "hex",
  "resvg",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

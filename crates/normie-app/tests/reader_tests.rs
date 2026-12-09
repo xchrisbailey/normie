@@ -253,3 +253,77 @@ fn reader_preserves_resolved_cid_data_images_and_attachment_metadata_when_remote
     assert!(html.contains(r#"data-attachment="open:77:1""#));
     assert!(html.contains(r#"data-attachment="save:77:1""#));
 }
+
+#[test]
+fn open_thread_row_tracks_system_dark_for_initial_reader_snapshot() {
+    use normie_app::app::app_spec;
+    use rune::{App, Env};
+
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "normie-reader-dark-test-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("reader-dark.sqlite");
+    let store = Store::open(&db).expect("open store");
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .expect("seed fake store");
+
+    // 1. Direct NormieApp test with ColorMode::System + last_system_dark = true
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::System)
+        .expect("init app")
+        .with_last_system_dark(true);
+    let row = app.rows[0].clone();
+    assert!(app.open_thread_row(row.clone(), None));
+    let dark_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("dark html snapshot");
+    assert!(
+        dark_html.contains("color-scheme: dark;"),
+        "expected dark palette in initial snapshot when last_system_dark=true"
+    );
+
+    // Light check when last_system_dark = false
+    app.set_last_system_dark(false);
+    assert!(app.open_thread_row(row, None));
+    let light_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("light html snapshot");
+    assert!(
+        light_html.contains("color-scheme: light;"),
+        "expected light palette in initial snapshot when last_system_dark=false"
+    );
+
+    // 2. Headless Rune runtime test: view() receives cx.system_dark() == true and updates last_system_dark
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init runtime app")
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    assert!(rt.state.last_system_dark());
+    let rt_row = rt.state.rows[0].clone();
+    assert!(rt.state.open_thread_row(rt_row, None));
+    let rt_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .expect("runtime dark html snapshot");
+    assert!(
+        rt_html.contains("color-scheme: dark;"),
+        "expected dark palette in open_thread_row after render with system_dark=true"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

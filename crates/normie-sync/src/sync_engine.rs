@@ -591,12 +591,20 @@ impl SyncEngine {
         }
     }
 
+    async fn ensure_started(&self) -> Result<(), SyncError> {
+        if self.state.lock().await.started {
+            return Ok(());
+        }
+        self.start().await
+    }
+
     /// Searches the server on demand for older or un-synced messages matching `query`, persists
     /// them into `Store`, and returns the number of newly fetched messages.
     pub async fn search_server(&self, query: &ServerQuery) -> Result<usize, SyncError> {
         if query.is_empty() {
             return Ok(0);
         }
+        self.ensure_started().await?;
         let cached_boxes = {
             let meta = self.state.lock().await;
             meta.mailboxes.clone()
@@ -621,6 +629,43 @@ impl SyncEngine {
             self.emit_inbox_changed();
         }
         Ok(outcome.fetched)
+    }
+
+    /// Fetches raw RFC 5322 bytes for a single `(mailbox, uid)` on demand.
+    pub async fn fetch_message_raw(
+        &self,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        self.ensure_started().await?;
+        let mut prov = self.provider.lock().await;
+        let fetched = prov.fetch_bodies(mailbox, &[uid]).await?;
+        Ok(fetched.into_iter().find(|m| m.uid == uid).map(|m| m.raw))
+    }
+
+    /// Appends `raw` with `\Seen` to this `Account`'s `Sent` mailbox when `!caps.saves_sent`.
+    /// Returns `Ok(true)` if appended, `Ok(false)` if skipped (`saves_sent == true` or no `Sent` mailbox).
+    pub async fn append_sent_if_needed(&self, raw: &[u8]) -> Result<bool, SyncError> {
+        self.ensure_started().await?;
+        let (saves_sent, sent_mailbox) = {
+            let meta = self.state.lock().await;
+            let sent = meta
+                .mailboxes
+                .iter()
+                .find(|m| m.role == Some(MailboxRole::Sent))
+                .map(|m| m.path.clone());
+            (meta.caps.saves_sent, sent)
+        };
+        if saves_sent {
+            return Ok(false);
+        }
+        let Some(sent_path) = sent_mailbox else {
+            return Ok(false);
+        };
+        let flags = vec!["\\Seen".to_string()];
+        let mut prov = self.provider.lock().await;
+        prov.append(&sent_path, raw, &flags).await?;
+        Ok(true)
     }
 
     async fn sync_all_mailboxes(&self) -> Result<usize, SyncError> {

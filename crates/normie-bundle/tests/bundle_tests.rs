@@ -1,6 +1,6 @@
 use normie_bundle::bundle::{
     BundleConfig, NotaryConfig, assemble_app_bundle, notarytool_submit_args, package_release,
-    should_include_shipit,
+    should_include_shipit, write_latest_mac_manifest,
 };
 use normie_bundle::icon::render_icns_from_svg;
 use normie_bundle::plist::{BundleMetadata, is_empty_entitlements, render_info_plist};
@@ -328,6 +328,9 @@ fn assembles_and_verifies_ad_hoc_normie_app_with_shipit_zip_and_dmg() {
             require_developer_id: false,
             required_team_id: None,
         },
+        release_repo: None,
+        download_base_url: None,
+        notes: None,
     };
 
     let packaged = package_release(&config, None).expect("package ad-hoc release");
@@ -369,6 +372,24 @@ fn assembles_and_verifies_ad_hoc_normie_app_with_shipit_zip_and_dmg() {
     assert!(packaged.zip_path.is_file());
     assert!(packaged.dmg_path.ends_with("Normie-0.2.0-arm64.dmg"));
     assert!(packaged.dmg_path.is_file());
+    assert!(packaged.manifest_path.ends_with("latest-mac.json"));
+    assert!(packaged.manifest_path.is_file());
+
+    let manifest_raw = std::fs::read_to_string(&packaged.manifest_path).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let zip_len = std::fs::metadata(&packaged.zip_path).unwrap().len();
+    assert_eq!(manifest["version"].as_str(), Some("0.2.0"));
+    assert_eq!(
+        manifest["url"].as_str(),
+        Some(
+            "https://github.com/xchrisbailey/normie/releases/download/v0.2.0/Normie-0.2.0-arm64-mac.zip"
+        )
+    );
+    assert_eq!(manifest["size"].as_u64(), Some(zip_len));
+    let sha = manifest["sha256"].as_str().expect("sha256 string");
+    assert_eq!(sha.len(), 64);
+    assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(manifest["notes"].as_str(), Some(""));
 
     // Verify notarytool CLI args formatting
     let notary = NotaryConfig {
@@ -397,6 +418,62 @@ fn assembles_and_verifies_ad_hoc_normie_app_with_shipit_zip_and_dmg() {
             .exists(),
         "v0.2.1+ bundle should omit ShipIt"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writes_latest_mac_manifest_with_exact_digest_size_and_urls() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("normie-manifest-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let zip_path = dir.join("Normie-0.2.1-arm64-mac.zip");
+    let payload = b"fake-zip-archive-bytes-for-digest-check";
+    std::fs::write(&zip_path, payload).unwrap();
+    let expected_sha = hex::encode(Sha256::digest(payload));
+
+    let manifest_path = write_latest_mac_manifest(
+        &dir,
+        "v0.2.1",
+        &zip_path,
+        Some("acme/normie-fork"),
+        None,
+        Some("Bug fixes"),
+    )
+    .unwrap();
+    assert_eq!(manifest_path, dir.join("latest-mac.json"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(parsed["version"].as_str(), Some("0.2.1"));
+    assert_eq!(
+        parsed["url"].as_str(),
+        Some(
+            "https://github.com/acme/normie-fork/releases/download/v0.2.1/Normie-0.2.1-arm64-mac.zip"
+        )
+    );
+    assert_eq!(parsed["sha256"].as_str(), Some(expected_sha.as_str()));
+    assert_eq!(parsed["size"].as_u64(), Some(payload.len() as u64));
+    assert_eq!(parsed["notes"].as_str(), Some("Bug fixes"));
+
+    let custom_manifest = write_latest_mac_manifest(
+        &dir,
+        "0.2.1",
+        &zip_path,
+        None,
+        Some("https://downloads.example.com/normie/"),
+        None,
+    )
+    .unwrap();
+    let custom_parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&custom_manifest).unwrap()).unwrap();
+    assert_eq!(
+        custom_parsed["url"].as_str(),
+        Some("https://downloads.example.com/normie/Normie-0.2.1-arm64-mac.zip")
+    );
+    assert_eq!(custom_parsed["notes"].as_str(), Some(""));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

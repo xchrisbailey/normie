@@ -124,6 +124,9 @@ fn saves_settings_atomically_and_preserves_extra_fields_and_electron_migration()
     // Invalid font for Geist ("round") falls back to Sans; out-of-range size clamps/falls back
     assert_eq!(loaded.appearance.font, FontChoice::Sans);
     assert_eq!(loaded.appearance.size, 13);
+    assert_eq!(loaded.launch_at_login, Some(false));
+    assert!(!loaded.launch_at_login_enabled());
+    assert!(Settings::default().launch_at_login_enabled());
 
     let updated = Settings {
         theme: "dracula".to_string(),
@@ -136,11 +139,16 @@ fn saves_settings_atomically_and_preserves_extra_fields_and_electron_migration()
             width: ColumnWidth::Wide,
             reduce_motion: true,
         },
+        launch_at_login: Some(false),
     };
     save_settings_atomic(&settings_path, &updated).expect("atomic save succeeds");
 
     let reloaded = load_settings_or_default(&settings_path);
     assert_eq!(reloaded, updated);
+    assert_eq!(
+        Settings::from_json_str(r#"{"launchAtLogin":true}"#).launch_at_login,
+        Some(true)
+    );
 
     // Preserved unrelated keys and left no temp files behind
     let raw: serde_json::Value =

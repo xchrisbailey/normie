@@ -1,8 +1,8 @@
 //! Application state, bundled fonts, theme resolution, Reader lifecycle, and command routing.
 
 use crate::attachments::{
-    AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, load_attachment_payload,
-    safe_filename,
+    AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
+    load_attachment_payload, safe_filename,
 };
 use crate::commands::{
     active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
@@ -75,6 +75,7 @@ use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx,
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -511,6 +512,7 @@ pub struct NormieApp {
     pub color_mode: ColorMode,
     pub appearance: Appearance,
     pub theme_id: String,
+    last_system_dark: AtomicBool,
     pub theme_store: ThemeStore,
     pub theme_list: ThemeList,
     pub active_light: ActiveTheme,
@@ -564,6 +566,7 @@ pub struct NormieApp {
     pub login_item_backend: Arc<dyn LoginItemBackend>,
     pub login_item_status: LoginItemStatus,
     pub login_item_note: Option<String>,
+    pub launch_at_login: Option<bool>,
     pub window_hidden: bool,
     pub updater: Updater,
     pub update_state: UpdateState,
@@ -633,6 +636,13 @@ impl NormieApp {
         let parsed_splits = parse_splits_value(None, &[]);
         let login_item_backend: Arc<dyn LoginItemBackend> = Arc::new(RuneLoginItemBackend);
         let login_item_status = login_item_backend.status();
+        let launch_at_login = settings_path
+            .as_ref()
+            .and_then(|p| {
+                p.is_file()
+                    .then(|| load_settings_or_default(p).launch_at_login)
+            })
+            .flatten();
         let mut app = Self {
             store,
             providers,
@@ -663,6 +673,7 @@ impl NormieApp {
             color_mode,
             appearance,
             theme_id,
+            last_system_dark: AtomicBool::new(false),
             theme_store,
             theme_list,
             active_light,
@@ -716,6 +727,7 @@ impl NormieApp {
             login_item_backend,
             login_item_status,
             login_item_note: None,
+            launch_at_login,
             window_hidden: false,
             updater: Updater::new(UpdaterConfig::from_env()),
             update_state: UpdateState::Idle,
@@ -893,7 +905,19 @@ impl NormieApp {
 
     /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
     pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
-        self.attachments = service;
+        let existing_fetcher = self.attachments.remote_fetcher().cloned();
+        self.attachments = match existing_fetcher {
+            Some(fetcher) if service.remote_fetcher().is_none() => {
+                service.with_remote_fetcher(fetcher)
+            }
+            _ => service,
+        };
+        self
+    }
+
+    /// Attaches an on-demand [`RawMessageFetcher`] used when `providers` is empty (live IMAP/Gmail).
+    pub fn with_attachment_fetcher(mut self, fetcher: RawMessageFetcher) -> Self {
+        self.attachments = self.attachments.with_remote_fetcher(fetcher);
         self
     }
 
@@ -1057,6 +1081,37 @@ impl NormieApp {
         self
     }
 
+    /// Sets the persisted `launch_at_login` preference (`None` defaults to `true`).
+    pub fn with_launch_at_login(mut self, launch_at_login: Option<bool>) -> Self {
+        self.launch_at_login = launch_at_login;
+        self
+    }
+
+    /// Applies default launch-at-login registration on packaged startup (`docs/adr/0002-no-backend.md`).
+    ///
+    /// When `is_packaged` is `true`, if the user has not disabled launch-at-login and the system
+    /// login item is not yet registered (`Disabled`), registers it while ignoring benign errors.
+    pub fn sync_launch_at_login_on_startup(&mut self, is_packaged: bool) {
+        if !is_packaged {
+            return;
+        }
+        let desired = self.launch_at_login.unwrap_or(true);
+        let current = self.login_item_backend.status();
+        self.login_item_status = current;
+        if desired && current == LoginItemStatus::Disabled {
+            if let Ok(status) = self.login_item_backend.set_enabled(true) {
+                self.login_item_status = status;
+                self.login_item_note = None;
+            }
+        } else if !desired
+            && current == LoginItemStatus::Enabled
+            && let Ok(status) = self.login_item_backend.set_enabled(false)
+        {
+            self.login_item_status = status;
+            self.login_item_note = None;
+        }
+    }
+
     /// Toggles launch-at-login registration through the configured [`LoginItemBackend`].
     pub fn toggle_launch_at_login(&mut self) -> bool {
         let target = !self.login_item_status.is_enabled();
@@ -1071,24 +1126,27 @@ impl NormieApp {
             std::thread::spawn(move || {
                 let res = backend.set_enabled(enabled);
                 handle.update(move |app, _| {
-                    app.apply_login_item_result(res);
+                    app.apply_login_item_result(enabled, res);
                 });
             });
             true
         } else {
             let res = self.login_item_backend.set_enabled(enabled);
-            self.apply_login_item_result(res)
+            self.apply_login_item_result(enabled, res)
         }
     }
 
     fn apply_login_item_result(
         &mut self,
+        requested: bool,
         res: Result<LoginItemStatus, rune::login_item::LoginItemError>,
     ) -> bool {
         match res {
             Ok(status) => {
                 self.login_item_status = status;
                 self.login_item_note = None;
+                self.launch_at_login = Some(requested);
+                self.persist_settings();
                 self.version = self.version.wrapping_add(1);
                 true
             }
@@ -1997,6 +2055,22 @@ impl NormieApp {
         sync_native_menu(self);
     }
 
+    /// Returns whether the last rendered Rune frame reported dark system appearance.
+    pub fn last_system_dark(&self) -> bool {
+        self.last_system_dark.load(Ordering::Relaxed)
+    }
+
+    /// Updates `last_system_dark` (called from `view` and tests).
+    pub fn set_last_system_dark(&self, dark: bool) {
+        self.last_system_dark.store(dark, Ordering::Relaxed);
+    }
+
+    /// Configures the initial `last_system_dark` value (primarily for tests).
+    pub fn with_last_system_dark(self, dark: bool) -> Self {
+        self.set_last_system_dark(dark);
+        self
+    }
+
     /// Returns the resolved [`ActiveTheme`] for the current `system_dark` state.
     pub fn active_theme(&self, system_dark: bool) -> &ActiveTheme {
         if system_dark {
@@ -2214,6 +2288,10 @@ impl NormieApp {
                             appearance_or_theme_changed = true;
                             changed = true;
                         }
+                        if next.launch_at_login != self.launch_at_login {
+                            self.launch_at_login = next.launch_at_login;
+                            changed = true;
+                        }
                     }
                 }
                 WatchEvent::ThemesChanged => {
@@ -2257,6 +2335,7 @@ impl NormieApp {
                 theme: self.theme_id.clone(),
                 color_mode: self.color_mode,
                 appearance: self.appearance.clone(),
+                launch_at_login: self.launch_at_login,
             };
             let _ = save_settings_atomic(path, &settings);
         }
@@ -2350,7 +2429,7 @@ impl NormieApp {
         self.version = self.version.wrapping_add(1);
 
         if let Some(open) = self.reader.as_ref() {
-            let palette = self.active_palette(false);
+            let palette = self.active_palette(self.last_system_dark());
             self.reader_host
                 .sync_document(open, palette, self.has_modal_overlay());
         }
@@ -4114,6 +4193,7 @@ fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
 /// Top-level view builder passed to [`AppSpec`].
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let system_dark = cx.system_dark();
+    state.set_last_system_dark(system_dark);
     let palette = state.active_palette(system_dark);
     if state.settings_open {
         return settings::view(state, palette, system_dark);

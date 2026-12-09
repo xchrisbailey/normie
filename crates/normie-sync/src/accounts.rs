@@ -8,8 +8,8 @@ use crate::imap_provider::{
 use crate::oauth::{
     GoogleClientConfig, GoogleTokenProvider, OAuthTokenSet, SignInRequiredCallback,
 };
-use crate::provider::AsyncMailProvider;
-use crate::scheduler::MapSmtpRouter;
+use crate::provider::{AsyncMailProvider, ServerQuery, SyncError};
+use crate::scheduler::{MapSmtpRouter, SentAppender};
 use crate::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
 use crate::sync_engine::{SyncEngine, SyncEngineConfig, SyncEngineHandle, SyncObserver};
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use normie_core::credentials::{
     CredentialStore, CredentialStoreError, MigrationReport, account_service_name,
     load_and_migrate_accounts,
 };
-use normie_core::domain::{Account, AccountId, AccountKind};
+use normie_core::domain::{Account, AccountId, AccountKind, MailboxRole};
 use normie_core::safe_storage::{
     AccountRecord, AccountSecretPayload, ElectronAccountStatus, SafeStorageError,
     accounts_file_path, parse_account_secret, write_accounts_file,
@@ -503,6 +503,7 @@ struct AccountManagerInner {
     store: Store,
     records: StdMutex<Vec<AccountRecord>>,
     sync_handles: StdMutex<HashMap<AccountId, SyncEngineHandle>>,
+    engines: StdMutex<HashMap<AccountId, Arc<SyncEngine>>>,
     smtp_router: StdMutex<Option<Arc<MapSmtpRouter>>>,
 }
 
@@ -541,6 +542,7 @@ impl AccountManager {
                 store,
                 records: StdMutex::new(records),
                 sync_handles: StdMutex::new(HashMap::new()),
+                engines: StdMutex::new(HashMap::new()),
                 smtp_router: StdMutex::new(None),
             }),
         };
@@ -896,8 +898,137 @@ impl AccountManager {
         }
     }
 
+    /// Registers a live [`SyncEngine`] for `account_id` so server search and on-demand fetch
+    /// can query it after startup.
+    pub fn register_sync_engine(&self, account_id: &str, engine: Arc<SyncEngine>) {
+        let mut guard = self
+            .inner
+            .engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(account_id.to_string(), engine);
+    }
+
+    /// Returns the registered live [`SyncEngine`] for `account_id`, if any.
+    pub fn engine_for(&self, account_id: &str) -> Option<Arc<SyncEngine>> {
+        self.inner
+            .engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(account_id)
+            .cloned()
+    }
+
+    /// Returns a snapshot of all currently registered live [`SyncEngine`]s.
+    pub fn active_engines(&self) -> Vec<Arc<SyncEngine>> {
+        self.inner
+            .engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Queries all currently registered live [`SyncEngine`]s matching `account_filter`.
+    pub async fn search_server(
+        &self,
+        query: &ServerQuery,
+        account_filter: Option<&str>,
+    ) -> Result<usize, String> {
+        let engines = self.active_engines();
+        let mut total = 0usize;
+        let mut first_err: Option<String> = None;
+        for engine in engines {
+            if account_filter.is_some_and(|want| want != engine.account_id()) {
+                continue;
+            }
+            match engine.search_server(query).await {
+                Ok(n) => total += n,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) if total == 0 => Err(err),
+            _ => Ok(total),
+        }
+    }
+
+    /// Fetches raw RFC 5322 bytes for `(account_id, mailbox, uid)` on demand via the active
+    /// [`SyncEngine`] or a short-lived [`ImapProvider`] connection if sync is not running.
+    pub async fn fetch_message_raw(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        if let Some(engine) = self.engine_for(account_id) {
+            return engine.fetch_message_raw(mailbox, uid).await;
+        }
+        let Some(record) = self.record(account_id) else {
+            return Ok(None);
+        };
+        let google_client = GoogleClientConfig::load_default().ok();
+        let imap_cfg = self
+            .imap_config_for_record(&record, google_client, None)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        let mut prov = ImapProvider::new(imap_cfg);
+        prov.connect().await?;
+        let fetched = prov.fetch_bodies(mailbox, &[uid]).await;
+        let _ = prov.close().await;
+        Ok(fetched?.into_iter().find(|m| m.uid == uid).map(|m| m.raw))
+    }
+
+    /// Appends `raw` with `\Seen` to `account_id`'s `Sent` mailbox when `!caps.saves_sent`.
+    pub async fn append_sent_if_needed(
+        &self,
+        account_id: &str,
+        raw: &[u8],
+    ) -> Result<bool, SyncError> {
+        if let Some(engine) = self.engine_for(account_id) {
+            return engine.append_sent_if_needed(raw).await;
+        }
+        let Some(record) = self.record(account_id) else {
+            return Ok(false);
+        };
+        let google_client = GoogleClientConfig::load_default().ok();
+        let imap_cfg = self
+            .imap_config_for_record(&record, google_client, None)
+            .map_err(|e| SyncError::Other(e.to_string()))?;
+        if imap_cfg.saves_sent || record.kind == AccountKind::Gmail {
+            return Ok(false);
+        }
+        let mut prov = ImapProvider::new(imap_cfg);
+        prov.connect().await?;
+        let res = async {
+            if prov.caps().saves_sent {
+                return Ok(false);
+            }
+            let boxes = prov.list_mailboxes().await?;
+            let Some(sent) = boxes
+                .into_iter()
+                .find(|m| m.role == Some(MailboxRole::Sent))
+            else {
+                return Ok(false);
+            };
+            let flags = vec!["\\Seen".to_string()];
+            prov.append(&sent.path, raw, &flags).await?;
+            Ok(true)
+        }
+        .await;
+        let _ = prov.close().await;
+        res
+    }
+
     /// Stops any active background sync task for `account_id`.
     pub async fn stop_sync(&self, account_id: &str) {
+        if let Ok(mut guard) = self.inner.engines.lock() {
+            guard.remove(account_id);
+        }
         let handle = {
             let mut guard = self
                 .inner
@@ -913,6 +1044,9 @@ impl AccountManager {
 
     /// Stops all active background sync tasks managed by this [`AccountManager`].
     pub async fn stop_all_syncs(&self) {
+        if let Ok(mut guard) = self.inner.engines.lock() {
+            guard.clear();
+        }
         let handles: Vec<SyncEngineHandle> = {
             let mut guard = self
                 .inner
@@ -961,6 +1095,7 @@ impl AccountManager {
             observer,
         ));
         let handle = Arc::clone(&engine).spawn_live();
+        self.register_sync_engine(&record.id, Arc::clone(&engine));
         self.register_sync_handle(&record.id, handle).await;
         Ok(engine)
     }
@@ -987,5 +1122,15 @@ impl AccountManager {
         guard.retain(|r| r.id != account_id);
         self.persist_records(&guard)?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl SentAppender for AccountManager {
+    async fn append_sent(&self, account_id: &str, raw: &[u8]) -> Result<(), String> {
+        self.append_sent_if_needed(account_id, raw)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }

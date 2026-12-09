@@ -154,14 +154,14 @@ fn key_resolver_handles_sequences_timeouts_and_disk_loading() {
 
 #[test]
 fn fuzzy_scoring_ranks_word_starts_and_builds_palette_items() {
-    // "md" matches "Mark Done" higher than "Command Palette" because both 'm' and 'd' are word starts.
-    let mark_done = fuzzy_score("md", "Mark Done").expect("should match");
-    let cmd_palette = fuzzy_score("md", "Command Palette").expect("should match");
+    // "us" matches "Undo Send" higher than "Focus" because both 'u' and 's' are word starts.
+    let undo_send = fuzzy_score("us", "Undo Send").expect("should match");
+    let focus = fuzzy_score("us", "Focus").expect("should match");
     assert!(
-        mark_done > cmd_palette,
-        "expected Mark Done ({mark_done}) > Command Palette ({cmd_palette})"
+        undo_send > focus,
+        "expected Undo Send ({undo_send}) > Focus ({focus})"
     );
-    assert_eq!(fuzzy_score("xyz", "Mark Done"), None);
+    assert_eq!(fuzzy_score("xyz", "Done"), None);
 
     // Key glyph formatting matching src/renderer/commands/palette.ts.
     assert_eq!(key_label("Cmd-Shift-D"), "⌘⇧D");
@@ -172,10 +172,10 @@ fn fuzzy_scoring_ranks_word_starts_and_builds_palette_items() {
     let merged = merge_keymap(DEFAULT_ACTIONS, Some(&json!({ "thread.done": "d" })));
     let items = action_items(&merged.actions, Context::List);
     let done_item = items.iter().find(|i| i.id == "thread.done").unwrap();
-    assert_eq!(done_item.name, "Mark Done");
+    assert_eq!(done_item.name, "Done");
     assert_eq!(done_item.hint.as_deref(), Some("D"));
 
-    let ranked = rank_items("md", &items, 10);
+    let ranked = rank_items("done", &items, 10);
     assert_eq!(ranked.first().map(|i| i.id.as_str()), Some("thread.done"));
 }
 
@@ -216,11 +216,7 @@ fn menu_and_help_sections_reflect_custom_keymap_overrides() {
     // Help sheet reflects rebound "thread.done" -> "D", collapses Show Account 1..9, and includes Composer.
     let help = help_sections(&merged.actions);
     let thread_help = help.iter().find(|s| s.title == "Thread").unwrap();
-    let done_row = thread_help
-        .rows
-        .iter()
-        .find(|r| r.name == "Mark Done")
-        .unwrap();
+    let done_row = thread_help.rows.iter().find(|r| r.name == "Done").unwrap();
     assert_eq!(done_row.keys, vec!["D"]);
 
     let go_help = help.iter().find(|s| s.title == "Go").unwrap();
@@ -230,5 +226,12 @@ fn menu_and_help_sections_reflect_custom_keymap_overrides() {
             .iter()
             .any(|r| r.name == "Show an Account's Tab" && r.keys == ["1–9"])
     );
-    assert!(help.last().is_some_and(|s| s.title == "Composer"));
+    let composer_help = help.last().expect("expected Composer section");
+    assert_eq!(composer_help.title, "Composer");
+    assert!(
+        composer_help
+            .rows
+            .iter()
+            .any(|r| r.name == "Reminder If No Reply")
+    );
 }

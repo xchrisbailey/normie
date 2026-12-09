@@ -24,7 +24,7 @@ use normie_sync::provider::{FakeMailProvider, MailProvider};
 use normie_sync::scheduler::{
     MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
 };
-use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
+use normie_sync::sync_engine::{SyncEngineConfig, SyncObserver};
 use rune::{App, AppHandle, Tray, TraySpec};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -186,9 +186,10 @@ fn main() -> ExitCode {
         tx.set_font_families(initial_families.0, initial_families.1);
     });
 
+    let is_packaged = !inputs.use_fake && infer_current_app_bundle().is_some();
     let updater_config = UpdaterConfig::from_env();
     let updater = Updater::new(updater_config);
-    if !inputs.use_fake && infer_current_app_bundle().is_some() {
+    if is_packaged {
         updater.start_background_loop(move |state| {
             update_handle.update(move |app, _tx| {
                 app.apply_update_state(state, false);
@@ -206,7 +207,6 @@ fn main() -> ExitCode {
         rt: sync_rt,
         outbox_notifier,
         sched_handle: _sched_handle,
-        engines,
     } = if !inputs.use_fake {
         spawn_background_sync(
             &startup_accounts.records,
@@ -217,47 +217,43 @@ fn main() -> ExitCode {
     } else {
         BackgroundSync::default()
     };
-    let server_searcher = sync_rt.as_ref().and_then(|rt| {
-        if engines.is_empty() {
-            return None;
-        }
-        let rt_handle = rt.handle().clone();
-        let engines = engines.clone();
-        let app_handle = handle.clone();
-        let cb: normie_app::app::ServerSearchCallback =
-            Arc::new(move |query, account_filter, generation| {
-                let engines = engines.clone();
-                let app_handle = app_handle.clone();
-                rt_handle.spawn(async move {
-                    let mut total = 0usize;
-                    let mut first_err: Option<String> = None;
-                    for engine in &engines {
-                        if account_filter
-                            .as_deref()
-                            .is_some_and(|want| want != engine.account_id())
-                        {
-                            continue;
-                        }
-                        match engine.search_server(&query).await {
-                            Ok(n) => total += n,
-                            Err(err) => {
-                                if first_err.is_none() {
-                                    first_err = Some(err.to_string());
-                                }
-                            }
-                        }
-                    }
-                    let result = match first_err {
-                        Some(err) if total == 0 => Err(err),
-                        _ => Ok(total),
-                    };
-                    app_handle.update(move |app, _| {
-                        app.finish_server_search(generation, result);
+    let server_searcher = sync_rt
+        .as_ref()
+        .zip(account_manager.as_ref())
+        .map(|(rt, mgr)| {
+            let rt_handle = rt.handle().clone();
+            let mgr = mgr.clone();
+            let app_handle = handle.clone();
+            let cb: normie_app::app::ServerSearchCallback =
+                Arc::new(move |query, account_filter, generation| {
+                    let mgr = mgr.clone();
+                    let app_handle = app_handle.clone();
+                    rt_handle.spawn(async move {
+                        let result = mgr.search_server(&query, account_filter.as_deref()).await;
+                        app_handle.update(move |app, _| {
+                            app.finish_server_search(generation, result);
+                        });
                     });
                 });
-            });
-        Some(cb)
-    });
+            cb
+        });
+    let attachment_fetcher = sync_rt
+        .as_ref()
+        .zip(account_manager.as_ref())
+        .map(|(rt, mgr)| {
+            let rt_handle = rt.handle().clone();
+            let mgr = mgr.clone();
+            let cb: normie_app::attachments::RawMessageFetcher =
+                Arc::new(move |account_id, mailbox, uid| {
+                    let mgr = mgr.clone();
+                    let account_id = account_id.to_string();
+                    let mailbox = mailbox.to_string();
+                    rt_handle.block_on(async move {
+                        mgr.fetch_message_raw(&account_id, &mailbox, uid).await
+                    })
+                });
+            cb
+        });
 
     let replay_requester = account_manager.as_ref().map(|mgr| {
         let mgr_req = mgr.clone();
@@ -294,7 +290,9 @@ fn main() -> ExitCode {
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path.clone())
         .with_snippets_path(snippets_path.clone())
+        .with_launch_at_login(settings.launch_at_login)
         .with_updater(updater);
+        normie.sync_launch_at_login_on_startup(is_packaged);
         if let Some(mgr) = account_manager {
             normie = normie.with_account_manager(mgr);
         }
@@ -303,6 +301,9 @@ fn main() -> ExitCode {
         }
         if let Some(cb) = server_searcher {
             normie = normie.with_server_searcher(cb);
+        }
+        if let Some(fetcher) = attachment_fetcher {
+            normie = normie.with_attachment_fetcher(fetcher);
         }
         if let Some(notifier) = outbox_notifier {
             normie = normie.with_outbox_notifier(notifier);
@@ -326,7 +327,6 @@ struct BackgroundSync {
     rt: Option<Arc<tokio::runtime::Runtime>>,
     outbox_notifier: Option<Arc<Notify>>,
     sched_handle: Option<SchedulerHandle>,
-    engines: Vec<Arc<SyncEngine>>,
 }
 
 fn spawn_background_sync(
@@ -349,7 +349,6 @@ fn spawn_background_sync(
     };
 
     let smtp_router = Arc::new(MapSmtpRouter::new());
-    let mut engines = Vec::new();
     if let Some(mgr) = account_manager {
         mgr.set_smtp_router(Arc::clone(&smtp_router));
         let google_client = GoogleClientConfig::load_default().ok();
@@ -398,14 +397,12 @@ fn spawn_background_sync(
                 }),
             };
 
-            if let Ok(engine) = rt.block_on(mgr.start_sync_for_record(
+            let _ = rt.block_on(mgr.start_sync_for_record(
                 rec,
                 eng_cfg,
                 observer,
                 google_client.clone(),
-            )) {
-                engines.push(engine);
-            }
+            ));
         }
     }
 
@@ -427,9 +424,11 @@ fn spawn_background_sync(
         }));
     if let Some(mgr) = account_manager {
         let mgr_replay = mgr.clone();
-        scheduler = scheduler.with_replay_callback(Arc::new(move |account_id| {
-            mgr_replay.trigger_replay(account_id);
-        }));
+        scheduler = scheduler
+            .with_replay_callback(Arc::new(move |account_id| {
+                mgr_replay.trigger_replay(account_id);
+            }))
+            .with_sent_appender(Arc::new(mgr.clone()));
     }
     let scheduler = Arc::new(scheduler);
     let sched_handle = scheduler.spawn();
@@ -439,6 +438,5 @@ fn spawn_background_sync(
         rt: Some(rt),
         outbox_notifier: Some(notifier),
         sched_handle: Some(sched_handle),
-        engines,
     }
 }
