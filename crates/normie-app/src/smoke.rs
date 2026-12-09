@@ -16,9 +16,9 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::splits::load_splits_file;
-use normie_core::store::Store;
+use normie_core::store::{MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
-use normie_sync::sync_engine::AccountSyncStatus;
+use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -755,6 +755,117 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread still present in NormieApp state".to_string());
     }
 
+    // Verify Star (`s`), Read/Unread (`u`), Mute (`m`), Delete (`#`), Undo (`z`), and rollback toast visibility.
+    let triage_row = rt.state.rows[rt.state.selected].clone();
+    let star_el_key = format!("star-{}-{}", triage_row.account_id, triage_row.thread_key);
+    let was_starred = triage_row.starred;
+    send_text(&mut rt, "s");
+    if rt.state.rows[rt.state.selected].starred == was_starred {
+        return Err("pressing 's' must toggle Starred state".to_string());
+    }
+    if !was_starred && rt.find(&star_el_key).is_none() {
+        return Err("starring a Thread must render its Starred indicator".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].starred != was_starred {
+        return Err("pressing 'z' must undo Star toggle".to_string());
+    }
+
+    let was_unread = rt.state.rows[rt.state.selected].unread;
+    send_text(&mut rt, "u");
+    if rt.state.rows[rt.state.selected].unread == was_unread {
+        return Err("pressing 'u' must toggle Read/Unread state".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].unread != was_unread {
+        return Err("pressing 'z' must undo Read/Unread toggle".to_string());
+    }
+
+    let rows_before_mute = rt.state.rows.len();
+    send_text(&mut rt, "m");
+    if rt.state.rows.len() != rows_before_mute - 1 {
+        return Err("pressing 'm' must mute and remove Thread from Unified Inbox".to_string());
+    }
+    if !rt
+        .state
+        .store
+        .is_thread_muted(&triage_row.account_id, &triage_row.thread_key)
+        .map_err(|e| format!("query muted_threads: {e}"))?
+    {
+        return Err("pressing 'm' must persist muted_threads in SQLite".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows.len() != rows_before_mute
+        || rt
+            .state
+            .store
+            .is_thread_muted(&triage_row.account_id, &triage_row.thread_key)
+            .map_err(|e| format!("query muted_threads after undo: {e}"))?
+    {
+        return Err("pressing 'z' must undo Mute locally and in SQLite".to_string());
+    }
+
+    send_shift_text(&mut rt, "#");
+    if rt.state.rows.len() != rows_before_mute - 1 {
+        return Err("pressing '#' must delete and remove Thread from Unified Inbox".to_string());
+    }
+    send_text(&mut rt, "z");
+    if rt.state.rows.len() != rows_before_mute {
+        return Err("pressing 'z' must undo held Delete and restore Thread".to_string());
+    }
+
+    // Exercise permanent server rejection rollback + visible toast notification.
+    let rb_row = rt.state.rows[rt.state.selected].clone();
+    send_text(&mut rt, "e");
+    let pending_for_rb = rt
+        .state
+        .store
+        .pending_changes(&rb_row.account_id, 1_800_000_000_000)
+        .map_err(|e| format!("query pending_changes for rollback: {e}"))?;
+    let rb_change_id = pending_for_rb
+        .iter()
+        .rfind(|c| c.thread_key == rb_row.thread_key)
+        .map(|c| c.id)
+        .ok_or_else(|| "missing pending change for rollback smoke step".to_string())?;
+    for _ in 0..MAX_REJECTIONS {
+        rt.state
+            .store
+            .change_failed(rb_change_id, "NO permanent rejection", true)
+            .map_err(|e| format!("record change_failed: {e}"))?;
+    }
+    let rb = rt
+        .state
+        .store
+        .rollback_change(rb_change_id)
+        .map_err(|e| format!("rollback_change: {e}"))?
+        .ok_or_else(|| "expected RollbackResult".to_string())?;
+    rt.state.on_change_failed(&ChangeRollbackNotice {
+        account_id: rb.account_id,
+        thread_key: rb.thread_key,
+        subject: rb.subject.clone(),
+        error: "NO permanent rejection".to_string(),
+    });
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != rows_before_mute || rt.find("toasts-region").is_none() {
+        return Err("permanent rejection rollback must restore Thread and show toast".to_string());
+    }
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains(&rb_row.subject)
+    {
+        return Err("rollback toast accessibility label missing Thread subject".to_string());
+    }
+    let close_toast_key = format!("toast-close-{}", rt.state.toasts[0].id);
+    rt.try_click(&close_toast_key)
+        .map_err(|e| format!("dismiss rollback toast: {e}"))?;
+    if rt.find("toasts-region").is_some() {
+        return Err("dismissing rollback toast must clear toasts-region".to_string());
+    }
+    // Restore selection back to index 1 so subsequent Done checks target fake:me@example.com rows.
+    send_text(&mut rt, "k");
+
     // Verify Appearance settings, grouped Themes, diagonal split preview tiles, and 3-way Color Mode.
     rt.try_click("settings-open-btn")
         .map_err(|e| format!("open settings button: {e}"))?;
@@ -1101,6 +1212,90 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
     if rt.find("split-tab-receipts").is_none() {
         return Err("newly created Split tab must appear live in header tab bar".to_string());
+    }
+
+    // Verify 'c' opens pure Rune TextEdit Composer, Cmd+Enter queues in Outbox with undo toast,
+    // and clicking Undo within the hold window cancels send and restores the draft in Composer.
+    send_text(&mut rt, "c");
+    if rt.state.composer.is_none()
+        || rt.find("composer-modal").is_none()
+        || rt.find("composer-to").is_none()
+        || rt.find("composer-subject").is_none()
+        || rt.find("composer-body").is_none()
+    {
+        return Err("pressing 'c' must open the pure Rune TextEdit Composer".to_string());
+    }
+    rt.try_click("composer-copies-btn")
+        .map_err(|e| format!("click composer-copies-btn: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-bcc")
+        .map_err(|e| format!("focus composer-bcc: {e}"))?;
+    for ch in "secret@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Subject".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Hello **smoke**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || rt.find("outbox-undo-btn").is_none()
+    {
+        return Err("Cmd+Enter in Composer must queue Outbox item and show undo toast".to_string());
+    }
+    let queued = rt
+        .state
+        .store
+        .list_outbox()
+        .map_err(|e| format!("list outbox in smoke: {e}"))?;
+    if queued.len() != 1 || queued[0].message.bcc.len() != 1 {
+        return Err("Outbox did not persist queued message with Bcc".to_string());
+    }
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("click outbox-undo-btn: {e}"))?;
+    if rt.find("outbox-toast").is_some()
+        || !rt
+            .state
+            .store
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("clicking Undo must cancel the queued Outbox item".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
+    if restored.to.text != "alice@example.com"
+        || restored.bcc.text != "secret@example.com"
+        || restored.subject.text != "Smoke Subject"
+        || restored.body.text != "Hello **smoke**"
+    {
+        return Err("Undo did not restore To/Bcc/Subject/Body in Composer".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.composer.is_some() {
+        return Err("Escape must close Composer".to_string());
     }
 
     let persisted_split_accounts = rt.state.split_accounts();

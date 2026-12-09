@@ -634,11 +634,10 @@ impl AsyncMailProvider for ImapProvider {
                 .map(|i| format_imap_flag_or_label(i))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let stream = session
-                .uid_store(&uid_set, format!("{op} ({formatted})"))
+            session
+                .run_command_and_check_ok(format!("UID STORE {uid_set} {op} ({formatted})"))
                 .await
                 .map_err(map_imap_err)?;
-            let _: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
         }
         Ok(())
     }
@@ -711,11 +710,12 @@ impl AsyncMailProvider for ImapProvider {
                     .uid_copy(&uid_set, &encoded_dest)
                     .await
                     .map_err(map_imap_err)?;
-                let store = session
-                    .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+                session
+                    .run_command_and_check_ok(format!(
+                        "UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"
+                    ))
                     .await
                     .map_err(map_imap_err)?;
-                let _: Vec<Fetch> = store.try_collect().await.map_err(map_imap_err)?;
                 if has_uidplus {
                     let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
                     let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;

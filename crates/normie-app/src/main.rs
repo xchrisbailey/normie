@@ -19,11 +19,15 @@ use normie_sync::imap_provider::{
     ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider,
 };
 use normie_sync::provider::{FakeMailProvider, MailProvider};
-use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
+use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig};
+use normie_sync::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
+use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncEngineHandle, SyncObserver};
 use rune::{App, AppHandle};
+use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 fn placeholder_init() -> NormieApp {
     unreachable!("App::init supplies runtime state")
@@ -144,15 +148,25 @@ fn main() -> ExitCode {
         });
     }
 
-    let _sync_rt = if !inputs.use_fake {
-        spawn_background_sync(
+    let (_sync_rt, outbox_notifier, replay_requester) = if !inputs.use_fake {
+        let (rt, notifier, handles) = spawn_background_sync(
             &startup_accounts.records,
             &cred_store,
             &store,
             handle.clone(),
-        )
+        );
+        let req = handles.map(|handles| {
+            Arc::new(move |account_id: &str| {
+                if let Ok(map) = handles.lock()
+                    && let Some(h) = map.get(account_id)
+                {
+                    h.trigger_replay();
+                }
+            }) as Arc<dyn Fn(&str) + Send + Sync>
+        });
+        (rt, notifier, req)
     } else {
-        None
+        (None, None, None)
     };
 
     app.init(move || {
@@ -173,6 +187,12 @@ fn main() -> ExitCode {
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path.clone())
         .with_updater(updater);
+        if let Some(notifier) = outbox_notifier {
+            normie = normie.with_outbox_notifier(notifier);
+        }
+        if let Some(req) = replay_requester {
+            normie = normie.with_replay_requester(req);
+        }
         normie.reload_keymap_from_path(&keymap_path);
         normie
     })
@@ -233,20 +253,76 @@ fn imap_config_for_record(
     }
 }
 
+type SyncHandlesMap = Arc<Mutex<BTreeMap<String, SyncEngineHandle>>>;
+
+fn smtp_config_for_record(
+    record: &AccountRecord,
+    cred_store: &dyn CredentialStore,
+) -> Option<SmtpConfig> {
+    let account = record.to_account();
+    if account.status != AccountStatus::Connected || account.kind == AccountKind::Fake {
+        return None;
+    }
+    let cred = cred_store.read(&account_service_name(&record.id)).ok()??;
+    let payload = parse_account_secret(cred.secret()).ok()?;
+
+    match (record.kind, payload) {
+        (AccountKind::Gmail, AccountSecretPayload::OAuthTokenSet { access_token, .. }) => {
+            Some(SmtpConfig::gmail(
+                record.email.clone(),
+                Arc::new(StaticTokenProvider(access_token)),
+            ))
+        }
+        (AccountKind::Imap, AccountSecretPayload::Password { password }) => {
+            let settings = record.settings.as_ref()?;
+            let smtp = settings.get("smtp")?;
+            let host = smtp.get("host")?.as_str()?.to_string();
+            let port = smtp.get("port")?.as_u64()? as u16;
+            let security = match smtp.get("security").and_then(|v| v.as_str()) {
+                Some("starttls") => SmtpSecurity::StartTls,
+                Some("none") => SmtpSecurity::Plaintext,
+                _ => SmtpSecurity::Tls,
+            };
+            let user = settings
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&record.email)
+                .to_string();
+            Some(SmtpConfig {
+                host,
+                port,
+                security,
+                auth: SmtpAuth::Password { user, password },
+                tls_config: None,
+                timeout: Duration::from_secs(30),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn spawn_background_sync(
     records: &[AccountRecord],
     cred_store: &Arc<dyn CredentialStore>,
     store: &Store,
     app_handle: AppHandle<NormieApp>,
-) -> Option<tokio::runtime::Runtime> {
+) -> (
+    Option<tokio::runtime::Runtime>,
+    Option<Arc<Notify>>,
+    Option<SyncHandlesMap>,
+) {
     let mut configs = Vec::new();
+    let smtp_router = Arc::new(MapSmtpRouter::new());
     for rec in records {
         if let Some(imap_cfg) = imap_config_for_record(rec, cred_store.as_ref()) {
             configs.push((rec.clone(), imap_cfg));
         }
+        if let Some(smtp_cfg) = smtp_config_for_record(rec, cred_store.as_ref()) {
+            smtp_router.insert(rec.id.clone(), Arc::new(MailSendTransport::new(smtp_cfg)));
+        }
     }
     if configs.is_empty() {
-        return None;
+        return (None, None, None);
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -258,10 +334,12 @@ fn spawn_background_sync(
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("normie: failed to start sync runtime: {err}");
-            return None;
+            return (None, None, None);
         }
     };
 
+    let _guard = rt.enter();
+    let handles: SyncHandlesMap = Arc::new(Mutex::new(BTreeMap::new()));
     for (rec, imap_cfg) in configs {
         let acct = rec.to_account();
         let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
@@ -270,6 +348,8 @@ fn spawn_background_sync(
         }
         let status_handle = app_handle.clone();
         let inbox_handle = app_handle.clone();
+        let pending_handle = app_handle.clone();
+        let failed_handle = app_handle.clone();
         let observer = SyncObserver {
             on_status: Arc::new(move |account_id, status| {
                 let id = account_id.to_string();
@@ -282,18 +362,43 @@ fn spawn_background_sync(
                     let _ = app.refresh_inbox();
                 });
             }),
+            on_pending_changed: Arc::new(move |pending| {
+                pending_handle.update(move |app, _| {
+                    app.on_pending_status(pending);
+                });
+            }),
+            on_change_failed: Arc::new(move |notice| {
+                failed_handle.update(move |app, _| {
+                    app.on_change_failed(&notice);
+                });
+            }),
         };
 
         let store_clone = store.clone();
-        let _guard = rt.enter();
         let engine = Arc::new(SyncEngine::new(
             eng_cfg,
             Box::new(ImapProvider::new(imap_cfg)),
             store_clone,
             observer,
         ));
-        let _handle = engine.spawn_live();
+        let engine_handle = engine.spawn_live();
+        if let Ok(mut map) = handles.lock() {
+            map.insert(acct.id, engine_handle);
+        }
     }
 
-    Some(rt)
+    let outbox_handle = app_handle.clone();
+    let scheduler = Arc::new(
+        Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default()).with_event_callback(
+            Arc::new(move |_ev| {
+                outbox_handle.update(|app, _| {
+                    app.refresh_outbox();
+                });
+            }),
+        ),
+    );
+    let sched_handle = scheduler.spawn();
+    let notifier = sched_handle.notifier();
+
+    (Some(rt), Some(notifier), Some(handles))
 }

@@ -137,6 +137,7 @@ async fn end_to_end_gmail_initial_sync_condstore_uid_diff_and_live_idle() {
                 inbox_events.fetch_add(1, Ordering::Relaxed);
             })
         },
+        ..SyncObserver::default()
     };
 
     let provider = Box::new(ImapProvider::new(cfg));
@@ -334,6 +335,7 @@ async fn sync_engine_emits_error_status_on_server_rejection_and_recovers() {
             })
         },
         on_inbox_changed: Arc::new(|_| {}),
+        ..SyncObserver::default()
     };
 
     let engine = SyncEngine::new(

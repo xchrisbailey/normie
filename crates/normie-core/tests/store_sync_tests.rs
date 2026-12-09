@@ -520,7 +520,8 @@ fn folder_only_done_delete_and_single_label_plan_moves_and_preserve_pending_stat
             }),
         )
         .unwrap();
-    let undo_res = store.undo(&[done_res.changes[0].id]).unwrap();
+    let undo_res = store.undo_changes(&[done_res.changes[0].id]).unwrap();
+    assert!(undo_res.undone);
     assert!(undo_res.inbox_changed);
     assert_eq!(undo_res.accounts, vec![acct.to_string()]);
     assert_eq!(store.unified_inbox(20).unwrap().len(), 2);
@@ -628,6 +629,17 @@ fn folder_only_done_delete_and_single_label_plan_moves_and_preserve_pending_stat
             .labels
             .is_empty()
     );
+
+    for c in &del_trip.changes {
+        store
+            .change_applied(
+                c.id,
+                Some(&ChangeResult {
+                    moved_uids: Some(vec![100]),
+                }),
+            )
+            .unwrap();
+    }
 
     let del_lunch = store
         .record_action(&lunch_row.key, &ThreadAction::Delete, 9_000, 5_000)
