@@ -11,6 +11,7 @@ use normie_core::domain::{
 use normie_core::reply::{ReplyKind, ReplyPlan};
 use normie_core::snippets::{Snippet, filter_snippets, match_expand_at};
 use normie_core::store::Store;
+use normie_core::when::describe_when_ms;
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
     text, text_input,
@@ -296,6 +297,8 @@ pub struct ComposerState {
     pub in_reply_to: Option<String>,
     pub references: Option<Vec<String>>,
     pub attachments: Vec<AttachmentPayload>,
+    pub remind_at: Option<i64>,
+    pub remind_shown_at: i64,
     pub error: Option<String>,
     pub initial_focus: ComposerFocus,
 }
@@ -343,6 +346,8 @@ impl ComposerState {
             in_reply_to: None,
             references: None,
             attachments: Vec::new(),
+            remind_at: None,
+            remind_shown_at: now_epoch_ms(),
             error: None,
             initial_focus: ComposerFocus::To,
         }
@@ -413,6 +418,8 @@ impl ComposerState {
             in_reply_to: plan.in_reply_to,
             references: plan.references,
             attachments: plan.attachments,
+            remind_at: None,
+            remind_shown_at: now_epoch_ms(),
             error: None,
             initial_focus: if kind == ReplyKind::Forward {
                 ComposerFocus::To
@@ -451,6 +458,8 @@ impl ComposerState {
             in_reply_to: msg.in_reply_to.clone(),
             references: msg.references.clone(),
             attachments: msg.attachments.clone(),
+            remind_at: msg.remind_at,
+            remind_shown_at: now_epoch_ms(),
             error: None,
             initial_focus: ComposerFocus::Body,
         }
@@ -547,7 +556,7 @@ impl ComposerState {
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             attachments: self.attachments.clone(),
-            remind_at: None,
+            remind_at: self.remind_at,
         })
     }
 }
@@ -584,6 +593,14 @@ fn header_field_row(
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
         .child(text(label).font(label_style).color(palette.fg3).w(60.0))
         .child(input)
+}
+
+/// Returns whether `ev` is `Cmd+Shift+H` (open `Reminder` picker in Composer).
+pub fn is_cmd_shift_h(ev: &KeyEvent) -> bool {
+    let key_is_h = matches!(ev.key, Key::Command('h' | 'H'))
+        || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("h"));
+    let has_cmd = ev.mods.cmd || matches!(ev.key, Key::Command(_));
+    has_cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && key_is_h
 }
 
 fn handle_address_input_key(
@@ -991,6 +1008,9 @@ fn snippet_picker_view(
 }
 
 fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if app.when_picker.open {
+        return false;
+    }
     if app.palette.open {
         return false;
     }
@@ -1017,7 +1037,13 @@ fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) 
         app.close_composer(Some(tx));
         return true;
     }
-    if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Enter {
+    if ev.mods.cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Enter {
+        return app.open_composer_send_later(Some(tx));
+    }
+    if is_cmd_shift_h(ev) {
+        return app.open_composer_reminder(Some(tx));
+    }
+    if ev.mods.cmd && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Enter {
         app.send_composer(Some(tx));
         return true;
     }
@@ -1338,7 +1364,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             })
             .grow(1.0)
     } else {
-        text("Markdown · ;name ⇥ snippet · ⌘↩ send · Esc close")
+        text("Markdown · ;name ⇥ snippet · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · Esc Close")
             .font(mono_style)
             .color(palette.fg3)
             .grow(1.0)
@@ -1411,6 +1437,38 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                         .child(text("Discard").font(label_style).color(palette.fg2)),
                 )
                 .child(
+                    el().key("composer-remind-btn")
+                        .role("button")
+                        .label("Remind Me…")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            app.open_composer_reminder(Some(tx));
+                        })
+                        .child(text("Remind Me…").font(label_style).color(palette.fg2)),
+                )
+                .child(
+                    el().key("composer-send-later-btn")
+                        .role("button")
+                        .label("Send Later…")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line)
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            app.open_composer_send_later(Some(tx));
+                        })
+                        .child(text("Send Later…").font(label_style).color(palette.fg2)),
+                )
+                .child(
                     el().key("composer-send-btn")
                         .role("button")
                         .label("Send")
@@ -1442,6 +1500,45 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .child(header)
         .child(fields)
         .child(body_wrap);
+    if let Some(remind_at) = composer.remind_at {
+        let when_label = describe_when_ms(remind_at, composer.remind_shown_at, true);
+        let reminder_line = row()
+            .key("composer-reminder-line")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+            .fill(palette.well)
+            .child(
+                text(format!(
+                    "⏰ Back in the Inbox {when_label} if nobody replies"
+                ))
+                .font(label_style)
+                .color(palette.fg2),
+            )
+            .child(
+                el().key("composer-reminder-clear-btn")
+                    .role("button")
+                    .label("Remove the Reminder")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .on_press(|app: &mut NormieApp| {
+                        if let Some(c) = app.composer.as_mut() {
+                            c.remind_at = None;
+                        }
+                        app.version = app.version.wrapping_add(1);
+                    })
+                    .child(text("×").font(bold_style).color(palette.fg3)),
+            );
+        dialog = dialog.child(reminder_line);
+    }
+
     if composer.snippet_picker_open {
         dialog = dialog.child(snippet_picker_view(
             state,
@@ -1528,8 +1625,13 @@ pub fn outbox_status_text(item: &OutboxItem, now_ms: i64) -> String {
     match item.state {
         OutboxState::Queued => {
             if item.send_at > now_ms {
-                let secs = ((item.send_at - now_ms + 999) / 1000).max(1);
-                format!("Sending to {target} in {secs}s…")
+                if item.send_at - now_ms > 60_000 {
+                    let when = describe_when_ms(item.send_at, now_ms, true);
+                    format!("Scheduled to {target} · {when}")
+                } else {
+                    let secs = ((item.send_at - now_ms + 999) / 1000).max(1);
+                    format!("Sending to {target} in {secs}s…")
+                }
             } else {
                 format!("Sending to {target}…")
             }

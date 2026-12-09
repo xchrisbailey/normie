@@ -16,6 +16,7 @@ use crate::ui::toasts::{ToastKind, ToastMessage};
 use crate::ui::{
     composer::{self, ComposerState},
     inbox, key_help, reader, toasts,
+    when_picker::{self, WhenPickerMode, WhenPickerState},
 };
 use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
 use normie_core::config::{
@@ -531,6 +532,7 @@ pub struct NormieApp {
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
     pub composer: Option<ComposerState>,
+    pub when_picker: WhenPickerState,
     pub outbox_items: Vec<OutboxItem>,
     pub undo_send_ms: i64,
     pub outbox_clock_ms: i64,
@@ -668,6 +670,7 @@ impl NormieApp {
             reader: None,
             reader_host: ReaderHost::new(),
             composer: None,
+            when_picker: WhenPickerState::default(),
             outbox_items,
             undo_send_ms: DEFAULT_UNDO_SEND_MS,
             outbox_clock_ms: current_epoch_ms(),
@@ -1043,7 +1046,7 @@ impl NormieApp {
         }
     }
 
-    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, or `Composer`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, or `WhenPicker`) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
         self.palette.open
             || self.label_picker.open
@@ -1052,6 +1055,7 @@ impl NormieApp {
             || self.settings_open
             || self.add_account.open
             || self.composer.is_some()
+            || self.when_picker.open
     }
 
     /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
@@ -2281,6 +2285,12 @@ impl NormieApp {
 
     /// Validates the active Composer and queues its message in the `Outbox` for the undo-send window.
     pub fn send_composer(&mut self, tx: Option<&mut Tx>) -> bool {
+        self.send_composer_at(None, tx)
+    }
+
+    /// Validates the active Composer and queues its message in the `Outbox` at `send_at_ms`
+    /// (`Send Later`) or after the undo-send hold window (`None`).
+    pub fn send_composer_at(&mut self, send_at_ms: Option<i64>, tx: Option<&mut Tx>) -> bool {
         let Some(ref composer) = self.composer else {
             return false;
         };
@@ -2299,11 +2309,14 @@ impl NormieApp {
         let seq = self.outbox_seq;
         self.outbox_seq = self.outbox_seq.wrapping_add(1);
         let message_id = generate_message_id(&msg.from.address, now_ms, seq);
-        let send_at_ms = now_ms + self.undo_send_ms;
+        let target_send_at = match send_at_ms {
+            Some(at) if at > now_ms => at,
+            _ => now_ms + self.undo_send_ms,
+        };
 
         if let Err(err) = self
             .store
-            .enqueue_outbox(&msg, &message_id, send_at_ms, now_ms)
+            .enqueue_outbox(&msg, &message_id, target_send_at, now_ms)
         {
             if let Some(c) = self.composer.as_mut() {
                 c.error = Some(format!("Failed to queue Outbox send: {err}"));
@@ -2323,6 +2336,7 @@ impl NormieApp {
             notifier.notify_one();
         }
         self.composer = None;
+        self.when_picker.close();
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx {
@@ -2330,9 +2344,112 @@ impl NormieApp {
             if self.reader.is_some() && !self.reader_host.native_view.in_window() {
                 tx.wake_after(Duration::from_millis(16));
             }
-            tx.wake_after(Duration::from_millis(250));
+            if target_send_at - now_ms <= 60_000 {
+                tx.wake_after(Duration::from_millis(250));
+            }
         }
         true
+    }
+
+    /// Opens the shared `WhenPicker` modal in `Snooze` mode for the active or selected `Thread`.
+    pub fn open_snooze_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let target_key = self
+            .reader
+            .as_ref()
+            .map(|r| r.key.clone())
+            .or_else(|| self.selected_row().map(|r| r.key.clone()));
+        let Some(thread_key) = target_key else {
+            return false;
+        };
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.key_help_open = false;
+        self.search.reset(false);
+        self.when_picker
+            .open_mode(WhenPickerMode::Snooze { thread_key }, current_epoch_ms());
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Opens the shared `WhenPicker` modal in `Send Later` mode for the active Composer.
+    pub fn open_composer_send_later(&mut self, _tx: Option<&mut Tx>) -> bool {
+        if self.composer.is_none() {
+            return false;
+        }
+        self.when_picker
+            .open_mode(WhenPickerMode::SendLater, current_epoch_ms());
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Opens the shared `WhenPicker` modal in `Reminder` mode for the active Composer.
+    pub fn open_composer_reminder(&mut self, _tx: Option<&mut Tx>) -> bool {
+        if self.composer.is_none() {
+            return false;
+        }
+        self.when_picker
+            .open_mode(WhenPickerMode::Reminder, current_epoch_ms());
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Closes `WhenPicker` and restores focus to Composer or Reader as appropriate.
+    pub fn close_when_picker(&mut self, mut tx: Option<&mut Tx>) {
+        if !self.when_picker.open {
+            return;
+        }
+        let was_snooze = matches!(self.when_picker.mode, WhenPickerMode::Snooze { .. });
+        self.when_picker.close();
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        if self.composer.is_some() {
+            if let Some(tx_ref) = tx.as_deref_mut() {
+                tx_ref.focus("composer-body", false);
+            }
+        } else if was_snooze {
+            self.restore_reader_focus_if_needed(tx);
+        }
+    }
+
+    /// Confirms the highlighted `WhenPicker` choice.
+    pub fn confirm_when_picker(&mut self, tx: Option<&mut Tx>) -> bool {
+        let choices = self.when_picker.choices(true);
+        if choices.is_empty() {
+            return false;
+        }
+        let idx = self.when_picker.selected.min(choices.len() - 1);
+        let at_ms = choices[idx].at_ms;
+        self.pick_when_picker(at_ms, tx)
+    }
+
+    /// Applies the chosen `at_ms` timestamp for the active `WhenPickerMode`.
+    pub fn pick_when_picker(&mut self, at_ms: i64, tx: Option<&mut Tx>) -> bool {
+        if !self.when_picker.open {
+            return false;
+        }
+        let mode = self.when_picker.mode.clone();
+        self.when_picker.close();
+        self.resolver.reset();
+        match mode {
+            WhenPickerMode::Snooze { thread_key } => self.snooze_thread(&thread_key, at_ms, tx),
+            WhenPickerMode::SendLater => self.send_composer_at(Some(at_ms), tx),
+            WhenPickerMode::Reminder => {
+                if let Some(c) = self.composer.as_mut() {
+                    c.remind_at = Some(at_ms);
+                    c.remind_shown_at = current_epoch_ms();
+                }
+                self.version = self.version.wrapping_add(1);
+                if let Some(tx_ref) = tx {
+                    tx_ref.focus("composer-body", false);
+                }
+                true
+            }
+        }
     }
 
     /// Inserts a snippet matching `trigger` into the active Composer body at the cursor and
@@ -2359,7 +2476,6 @@ impl NormieApp {
         }
         true
     }
-
     /// Cancels an `Outbox` item within its hold window (or failed state) and reopens it in Composer.
     pub fn undo_outbox_send(&mut self, item_id: Option<i64>, _tx: Option<&mut Tx>) -> bool {
         let target_id = item_id.or_else(|| {
@@ -2403,20 +2519,21 @@ impl NormieApp {
             return false;
         }
         let now_ms = current_epoch_ms();
-        let any_waiting = self
-            .outbox_items
-            .iter()
-            .any(|i| i.state == OutboxState::Queued && i.send_at > now_ms);
-        if any_waiting {
+        let any_countdown = self.outbox_items.iter().any(|i| {
+            i.state == OutboxState::Queued && i.send_at > now_ms && i.send_at - now_ms <= 60_000
+        });
+        if any_countdown {
             tx.wake_after(Duration::from_millis(250));
         }
         let prev_secs = self
             .outbox_items
             .first()
+            .filter(|i| i.send_at - self.outbox_clock_ms <= 60_000)
             .map(|i| ((i.send_at - self.outbox_clock_ms + 999) / 1000).max(0));
         let next_secs = self
             .outbox_items
             .first()
+            .filter(|i| i.send_at - now_ms <= 60_000)
             .map(|i| ((i.send_at - now_ms + 999) / 1000).max(0));
         self.outbox_clock_ms = now_ms;
         prev_secs != next_secs
@@ -2498,10 +2615,13 @@ impl NormieApp {
         self.resolver.reset();
     }
 
-    /// Dismisses any open modal overlay (`Palette`, `LabelPicker`, `Search`, or `KeyHelp`).
+    /// Dismisses any open modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, or `WhenPicker`).
     pub fn close_overlays(&mut self, tx: Option<&mut Tx>) {
-        let was_open =
-            self.palette.open || self.label_picker.open || self.key_help_open || self.search.open;
+        let was_open = self.palette.open
+            || self.label_picker.open
+            || self.key_help_open
+            || self.search.open
+            || self.when_picker.open;
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected = 0;
@@ -2510,6 +2630,7 @@ impl NormieApp {
         self.label_picker.selected = 0;
         self.search.reset(false);
         self.key_help_open = false;
+        self.when_picker.close();
         self.resolver.reset();
         if was_open {
             self.restore_reader_focus_if_needed(tx);
@@ -2975,8 +3096,9 @@ impl NormieApp {
             return false;
         };
 
+        let is_snooze = matches!(action, ThreadAction::Snooze { .. });
         let updated = optimistic(&row);
-        let removed = updated.is_none();
+        let was_removed = updated.is_none();
         match updated {
             Some(next_row) => {
                 if let Some(slot) = self.all_rows.iter_mut().find(|r| r.key == row.key) {
@@ -2988,6 +3110,7 @@ impl NormieApp {
             }
         }
         self.recompute_visible_rows();
+        let left_view = was_removed || !self.rows.iter().any(|r| r.key == row.key);
 
         let change_ids =
             match self
@@ -3013,9 +3136,12 @@ impl NormieApp {
         if let Some(req) = &self.replay_requester {
             req(&row.account_id);
         }
+        if is_snooze && let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
         self.version = self.version.wrapping_add(1);
 
-        if removed {
+        if left_view {
             if self.reader.is_some() {
                 if self.rows.is_empty() {
                     self.close_reader(tx);
@@ -3032,7 +3158,97 @@ impl NormieApp {
                     format!("row-{}-{}", next_row.account_id, next_row.thread_key),
                 );
             }
+        } else if self.reader.is_some() {
+            self.restore_reader_focus_if_needed(tx);
         }
+        true
+    }
+
+    /// Snoozes `key` until `until_ms`, moving it locally and remotely into `Snoozed`.
+    pub fn snooze_thread(&mut self, key: &str, until_ms: i64, mut tx: Option<&mut Tx>) -> bool {
+        if self.selected_row().is_some_and(|r| r.key == key) {
+            return self.triage_selected(
+                ThreadAction::Snooze { until: until_ms },
+                |r| {
+                    let mut next = r.clone();
+                    next.tags.snoozed_until = Some(until_ms);
+                    Some(next)
+                },
+                None,
+                tx,
+            );
+        }
+        let Ok(res) = self.store.record_action(
+            key,
+            &ThreadAction::Snooze { until: until_ms },
+            current_epoch_ms(),
+            DELETE_HOLD_MS,
+        ) else {
+            return false;
+        };
+        if let Some((account_id, _)) = normie_core::domain::parse_thread_key(key)
+            && let Some(req) = &self.replay_requester
+        {
+            req(&account_id);
+        }
+        if let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
+        self.prefetcher.invalidate(key);
+        let _ = self.refresh_inbox();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        if self.reader.as_ref().is_some_and(|r| r.key == key) {
+            if self.rows.is_empty() {
+                self.close_reader(tx.as_deref_mut());
+            } else {
+                self.open_selected_thread(tx);
+            }
+        } else {
+            self.restore_reader_focus_if_needed(tx);
+        }
+        !res.changes.is_empty() || res.inbox_changed
+    }
+
+    /// Unsnoozes the active or selected `Thread`, returning it to the top of the Inbox.
+    pub fn unsnooze_selected(&mut self, mut tx: Option<&mut Tx>) -> bool {
+        let target = self
+            .reader
+            .as_ref()
+            .map(|r| (r.key.clone(), r.account_id.clone(), r.thread_key.clone()))
+            .or_else(|| {
+                self.selected_row()
+                    .map(|r| (r.key.clone(), r.account_id.clone(), r.thread_key.clone()))
+            });
+        let Some((key, account_id, thread_key)) = target else {
+            return false;
+        };
+        let Ok(Some(replay_accounts)) =
+            self.store
+                .wake_snooze(&account_id, &thread_key, current_epoch_ms())
+        else {
+            return false;
+        };
+        self.prefetcher.invalidate(&key);
+        let _ = self.refresh_inbox();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        if let Some(req) = &self.replay_requester {
+            for acct in replay_accounts {
+                req(&acct);
+            }
+        }
+        if let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
+        if self.reader.is_some() && !self.rows.iter().any(|r| r.key == key) {
+            if self.rows.is_empty() {
+                self.close_reader(tx.as_deref_mut());
+            } else {
+                self.open_selected_thread(tx);
+            }
+        } else if self.reader.is_some() {
+            self.restore_reader_focus_if_needed(tx);
+        }
+        self.version = self.version.wrapping_add(1);
         true
     }
 
@@ -3242,6 +3458,14 @@ impl NormieApp {
             return false;
         }
 
+        if self.when_picker.open {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_when_picker(tx);
+                return true;
+            }
+            return false;
+        }
+
         if (self.palette.open || self.label_picker.open || self.key_help_open || self.search.open)
             && !ev.mods.cmd
             && !ev.mods.ctrl
@@ -3282,7 +3506,23 @@ impl NormieApp {
                 self.close_composer(tx);
                 return true;
             }
-            if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Enter) {
+            if ev.mods.cmd
+                && ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Enter)
+            {
+                return self.open_composer_send_later(tx);
+            }
+            if composer::is_cmd_shift_h(ev) {
+                return self.open_composer_reminder(tx);
+            }
+            if ev.mods.cmd
+                && !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Enter)
+            {
                 self.send_composer(tx);
                 return true;
             }
@@ -3347,7 +3587,9 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     } else if let Some(toast) = composer::outbox_toast_view(state, palette) {
         root = root.child(toast);
     }
-    if state.palette.open {
+    if state.when_picker.open {
+        root = root.child(when_picker::view(state, palette));
+    } else if state.palette.open {
         root = root.child(palette::view(state, palette));
     } else if state.label_picker.open {
         root = root.child(label_picker::view(state, palette));

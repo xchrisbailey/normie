@@ -15,3 +15,4 @@ pub mod splits;
 pub mod store;
 pub mod themes;
 pub mod watcher;
+pub mod when;

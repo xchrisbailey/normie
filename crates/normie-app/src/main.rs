@@ -18,7 +18,9 @@ use normie_core::watcher::ConfigWatcher;
 use normie_sync::accounts::AccountManager;
 use normie_sync::oauth::GoogleClientConfig;
 use normie_sync::provider::{FakeMailProvider, MailProvider};
-use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerHandle};
+use normie_sync::scheduler::{
+    MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
+};
 use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
 use rune::{App, AppHandle};
 use std::process::ExitCode;
@@ -343,16 +345,28 @@ fn spawn_background_sync(
     }
 
     let _guard = rt.enter();
-    let outbox_handle = app_handle.clone();
-    let scheduler = Arc::new(
-        Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default()).with_event_callback(
-            Arc::new(move |_ev| {
-                outbox_handle.update(|app, _| {
+    let sched_app_handle = app_handle.clone();
+    let mut scheduler = Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default())
+        .with_event_callback(Arc::new(move |ev| {
+            sched_app_handle.update(move |app, _| match ev {
+                SchedulerEvent::SnoozeWoke { .. } | SchedulerEvent::ReminderFired { .. } => {
+                    let _ = app.refresh_inbox();
+                    app.pending_status = app.store.pending_status().unwrap_or_default();
+                }
+                SchedulerEvent::OutboxSent { .. }
+                | SchedulerEvent::OutboxRetrying { .. }
+                | SchedulerEvent::OutboxFailed { .. } => {
                     app.refresh_outbox();
-                });
-            }),
-        ),
-    );
+                }
+            });
+        }));
+    if let Some(mgr) = account_manager {
+        let mgr_replay = mgr.clone();
+        scheduler = scheduler.with_replay_callback(Arc::new(move |account_id| {
+            mgr_replay.trigger_replay(account_id);
+        }));
+    }
+    let scheduler = Arc::new(scheduler);
     let sched_handle = scheduler.spawn();
     let notifier = sched_handle.notifier();
 

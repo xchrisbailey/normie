@@ -130,6 +130,30 @@ pub struct PutBodiesResult {
     pub inbox_changed: bool,
 }
 
+/// A snoozed `Thread` whose `wake_at` timestamp has arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueSnooze {
+    pub account_id: AccountId,
+    pub thread_key: String,
+    pub wake_at: i64,
+}
+
+/// A `Reminder` entry persisted in `reminders`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderItem {
+    pub id: i64,
+    pub account_id: AccountId,
+    pub message_id: String,
+    pub due_at: i64,
+}
+
+/// A `Reminder` that resurfaced its `Thread` into the Inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiredReminder {
+    pub account_id: AccountId,
+    pub thread_key: String,
+}
+
 /// Errors produced by [`Store`] operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -683,105 +707,76 @@ impl Store {
     pub fn undo_changes(&self, ids: &[i64]) -> Result<UndoResult, StoreError> {
         let ids = ids.to_vec();
         self.with_writer(move |conn| {
-            let mut rows = Vec::new();
-            for &id in &ids {
-                if let Some(c) = load_change_row(conn, id)? {
-                    rows.push(c);
-                }
-            }
-            let stuck = rows.iter().any(|c| {
-                if c.state != "applied" {
-                    return false;
-                }
-                let edit: MessageEdit = serde_json::from_str(&c.edit_json).unwrap_or_default();
-                let trashed = edit
-                    .add_labels
-                    .as_ref()
-                    .is_some_and(|l| l.iter().any(|x| x == TRASH_LABEL));
-                trashed || inverse_change(c, c.result_json.as_deref()).is_none()
-            });
-            if stuck {
-                return Ok(UndoResult {
-                    accounts: Vec::new(),
-                    inbox_changed: false,
-                    undone: false,
-                });
-            }
-
-            let mine = my_addresses(conn)?;
-            let mut sorted = rows;
-            sorted.sort_by_key(|a| std::cmp::Reverse(a.id));
-
-            let mut accounts: BTreeSet<AccountId> = BTreeSet::new();
-            let mut inbox_changed = false;
-            let mut any_undone = false;
-
             let tx = conn.transaction()?;
-            for c in sorted {
-                if c.state == "cancelled" || c.state == "undone" {
-                    continue;
-                }
-                any_undone = true;
-                if c.state == "pending" {
-                    tx.execute(
-                        "UPDATE pending_changes SET state = 'cancelled' WHERE id = ?1",
-                        params![c.id],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE pending_changes SET state = 'undone' WHERE id = ?1",
-                        params![c.id],
-                    )?;
-                    if let Some(mut inv) = inverse_change(&c, c.result_json.as_deref()) {
-                        if inv.edit.move_to.is_some() {
-                            let has_exact: bool = inv.uids.iter().any(|&uid| {
-                                tx.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
-                                    params![c.account_id, inv.mailbox, uid as i64],
-                                    |r| r.get::<_, i64>(0),
-                                )
-                                .unwrap_or(0)
-                                    != 0
-                            });
-                            if !has_exact {
-                                let mut stmt = tx.prepare_cached(
-                                    "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
-                                )?;
-                                let actual: Vec<u32> = stmt
-                                    .query_map(
-                                        params![c.account_id, c.thread_key, inv.mailbox],
-                                        |r| Ok(r.get::<_, i64>(0)? as u32),
-                                    )?
-                                    .collect::<rusqlite::Result<_>>()?;
-                                if !actual.is_empty() {
-                                    inv.uids = actual;
-                                }
-                            }
-                        }
-                        queue_change_tx(
-                            &tx,
-                            &c.account_id,
-                            &c.thread_key,
-                            &inv.mailbox,
-                            &inv.uids,
-                            &inv.edit,
-                            c.created_at,
-                            0,
-                        )?;
-                        accounts.insert(c.account_id.clone());
-                    }
-                }
-                if revert_locally_tx(&tx, &c, &mine)? {
-                    inbox_changed = true;
-                }
-            }
+            drop_snoozes_for_tx(&tx, &ids)?;
+            let res = undo_changes_tx(&tx, &ids)?;
             tx.commit()?;
+            Ok(res)
+        })
+    }
 
-            Ok(UndoResult {
-                accounts: accounts.into_iter().collect(),
-                inbox_changed,
-                undone: any_undone,
-            })
+    /// Returns the earliest `wake_at` timestamp (ms) across all active `snoozes`.
+    pub fn next_snooze_wake_at(&self) -> Result<Option<i64>, StoreError> {
+        self.with_reader(|conn| {
+            conn.query_row("SELECT min(wake_at) FROM snoozes", [], |r| r.get(0))
+        })
+    }
+
+    /// Lists all `Snooze`d `Thread`s whose `wake_at <= now_ms`, ordered earliest first.
+    pub fn due_snoozes(&self, now_ms: i64) -> Result<Vec<DueSnooze>, StoreError> {
+        self.with_reader(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT account_id, thread_key, wake_at
+                 FROM snoozes
+                 WHERE wake_at <= ?1
+                 ORDER BY wake_at ASC",
+            )?;
+            let rows = stmt.query_map(params![now_ms], |r| {
+                Ok(DueSnooze {
+                    account_id: r.get(0)?,
+                    thread_key: r.get(1)?,
+                    wake_at: r.get(2)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Wakes a snoozed `Thread`: removes its `snoozes` row, undoes the snoozing edits (returning it
+    /// to the Inbox locally and queueing server replay), and sets `woke_at = now_ms` so it sits on
+    /// top of the Inbox. Returns `Some(accounts_to_replay)` or `None` if it wasn't snoozed.
+    pub fn wake_snooze(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+        now_ms: i64,
+    ) -> Result<Option<Vec<AccountId>>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        self.with_writer(move |conn| {
+            let ids_json: Option<String> = conn
+                .query_row(
+                    "SELECT change_ids_json FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+                    params![account_id, thread_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(ids_json) = ids_json else {
+                return Ok(None);
+            };
+            let ids: Vec<i64> = serde_json::from_str(&ids_json).unwrap_or_default();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+                params![account_id, thread_key],
+            )?;
+            let undo_res = undo_changes_tx(&tx, &ids)?;
+            tx.execute(
+                "UPDATE threads SET woke_at = ?1 WHERE account_id = ?2 AND thread_key = ?3",
+                params![now_ms, account_id, thread_key],
+            )?;
+            tx.commit()?;
+            Ok(Some(undo_res.accounts))
         })
     }
 
@@ -1308,7 +1303,8 @@ impl Store {
         self.with_writer(move |conn| put_bodies_tx(conn, &account_id, &mailbox, &bodies))
     }
 
-    /// Enqueues an outgoing message in the `Outbox` for `send_at_ms` (after undo window or `Send Later`).
+    /// Enqueues an outgoing message in the `Outbox` for `send_at_ms` (after undo window or `Send Later`),
+    /// and registers any attached `Reminder` (`message.remind_at`) in `reminders`.
     pub fn enqueue_outbox(
         &self,
         message: &OutgoingMessage,
@@ -1318,15 +1314,25 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let account_id = message.account_id.clone();
         let message_id = message_id.to_string();
+        let remind_at = message.remind_at;
         let message_json = serde_json::to_string(message)
             .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         self.with_writer(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO outbox(account_id, message_id, message_json, send_at, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
                 params![account_id, message_id, message_json, send_at_ms, now_ms],
             )?;
-            Ok(conn.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            if let Some(due_at) = remind_at {
+                tx.execute(
+                    "INSERT INTO reminders(account_id, message_id, due_at) VALUES (?1, ?2, ?3)",
+                    params![account_id, message_id, due_at],
+                )?;
+            }
+            tx.commit()?;
+            Ok(id)
         })
     }
 
@@ -1356,14 +1362,14 @@ impl Store {
     pub fn cancel_outbox_item(&self, id: i64) -> Result<Option<OutgoingMessage>, StoreError> {
         self.with_writer(move |conn| {
             let tx = conn.transaction()?;
-            let message_json: Option<String> = tx
+            let row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT message_json FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')",
+                    "SELECT message_json, message_id FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')",
                     params![id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(json) = message_json else {
+            let Some((json, message_id)) = row else {
                 return Ok(None);
             };
             let msg: OutgoingMessage = serde_json::from_str(&json).map_err(|e| {
@@ -1374,8 +1380,119 @@ impl Store {
                 )
             })?;
             tx.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM reminders WHERE message_id = ?1",
+                params![message_id],
+            )?;
             tx.commit()?;
             Ok(Some(msg))
+        })
+    }
+
+    /// Records a `Reminder` due timestamp for an outgoing `message_id`.
+    pub fn add_reminder(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        due_at_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let account_id = account_id.to_string();
+        let message_id = message_id.to_string();
+        self.with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO reminders(account_id, message_id, due_at) VALUES (?1, ?2, ?3)",
+                params![account_id, message_id, due_at_ms],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Lists all active `reminders` rows ordered by `due_at ASC`.
+    pub fn list_reminders(&self) -> Result<Vec<ReminderItem>, StoreError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, account_id, message_id, due_at FROM reminders ORDER BY due_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ReminderItem {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    message_id: r.get(2)?,
+                    due_at: r.get(3)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Returns the earliest `due_at` timestamp (ms) across active `reminders`.
+    pub fn next_reminder_due_at(&self) -> Result<Option<i64>, StoreError> {
+        self.with_reader(|conn| {
+            conn.query_row("SELECT min(due_at) FROM reminders", [], |r| r.get(0))
+        })
+    }
+
+    /// Evaluates due `reminders` (`due_at <= now_ms`).
+    ///
+    /// If the sent message has not synced back yet, defers by 10 minutes. If someone else replied
+    /// after the sent message, deletes the reminder without resurfacing. Otherwise resurfaces the
+    /// `Thread` at the top of the Inbox (`reminded_at = now_ms`, `woke_at = now_ms`).
+    pub fn fire_reminders(&self, now_ms: i64) -> Result<Vec<FiredReminder>, StoreError> {
+        self.with_writer(move |conn| {
+            let mine = my_addresses(conn)?;
+            let tx = conn.transaction()?;
+            let due: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, account_id, message_id FROM reminders
+                     WHERE due_at <= ?1 ORDER BY due_at ASC, id ASC",
+                )?;
+                let rows =
+                    stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+
+            let mut fired = Vec::new();
+            for (rem_id, account_id, message_id) in due {
+                let mine_msg: Option<(i64, String, i64)> = tx
+                    .query_row(
+                        "SELECT id, thread_key, date FROM messages
+                         WHERE account_id = ?1
+                           AND (message_id = ?2 OR trim(message_id, '<>') = trim(?2, '<>'))
+                         ORDER BY date ASC, id ASC LIMIT 1",
+                        params![account_id, message_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((sent_id, thread_key, sent_date)) = mine_msg else {
+                    tx.execute(
+                        "UPDATE reminders SET due_at = ?1 WHERE id = ?2",
+                        params![now_ms + 10 * 60_000, rem_id],
+                    )?;
+                    continue;
+                };
+                tx.execute("DELETE FROM reminders WHERE id = ?1", params![rem_id])?;
+                if has_external_reply_after(
+                    &tx,
+                    &account_id,
+                    &thread_key,
+                    sent_id,
+                    sent_date,
+                    &mine,
+                )? {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE threads SET reminded_at = ?1, woke_at = ?1
+                     WHERE account_id = ?2 AND thread_key = ?3",
+                    params![now_ms, account_id, thread_key],
+                )?;
+                fired.push(FiredReminder {
+                    account_id,
+                    thread_key,
+                });
+            }
+            tx.commit()?;
+            Ok(fired)
         })
     }
 
@@ -2538,6 +2655,7 @@ fn apply_changes_tx(
             inbox_changed = true;
         }
     }
+    cancel_answered_reminders_tx(&tx, account_id, &touched, &mine)?;
 
     let resolve_merged = |mut k: String| -> String {
         let mut hops = 0;
@@ -2663,6 +2781,7 @@ fn put_bodies_tx(
             inbox_changed = true;
         }
     }
+    cancel_answered_reminders_tx(&tx, account_id, &touched, &mine)?;
 
     tx.commit()?;
     Ok(PutBodiesResult {
@@ -3300,16 +3419,21 @@ fn record_action_tx(
         )?;
     }
 
-    if let ThreadAction::Snooze { until } = action
-        && !changes.is_empty()
-    {
-        let ids_json = serde_json::to_string(&changes.iter().map(|c| c.id).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
-            "INSERT OR REPLACE INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![account_id, thread_key, until, ids_json],
-        )?;
+    if let ThreadAction::Snooze { until } = action {
+        if !changes.is_empty() {
+            let ids_json = serde_json::to_string(&changes.iter().map(|c| c.id).collect::<Vec<_>>())
+                .unwrap_or_else(|_| "[]".to_string());
+            conn.execute(
+                "INSERT OR REPLACE INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, thread_key, until, ids_json],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE snoozes SET wake_at = ?3 WHERE account_id = ?1 AND thread_key = ?2",
+                params![account_id, thread_key, until],
+            )?;
+        }
     }
 
     Ok(RecordActionResult {
@@ -3344,6 +3468,206 @@ fn list_pending_rows(conn: &Connection, account_id: &str) -> rusqlite::Result<Ve
         })
     })?;
     rows.collect()
+}
+
+fn has_external_reply_after(
+    conn: &Connection,
+    account_id: &str,
+    thread_key: &str,
+    sent_id: i64,
+    after_date: i64,
+    mine: &HashSet<String>,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT from_json FROM messages
+         WHERE account_id = ?1 AND thread_key = ?2
+           AND (date > ?3 OR (date = ?3 AND id > ?4))
+           AND from_json IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![account_id, thread_key, after_date, sent_id], |r| {
+        r.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let json = row?;
+        if let Ok(addr) = serde_json::from_str::<Address>(&json)
+            && !mine.contains(&addr.address.to_ascii_lowercase())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn cancel_answered_reminders_tx(
+    conn: &Connection,
+    account_id: &str,
+    touched: &BTreeSet<String>,
+    mine: &HashSet<String>,
+) -> rusqlite::Result<()> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let has_reminders: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM reminders WHERE account_id = ?1)",
+            params![account_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if !has_reminders {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, m.id, m.date
+         FROM reminders r
+         JOIN messages m
+           ON m.account_id = r.account_id
+          AND (m.message_id = r.message_id OR trim(m.message_id, '<>') = trim(r.message_id, '<>'))
+         WHERE r.account_id = ?1 AND m.thread_key = ?2",
+    )?;
+    let mut to_delete = Vec::new();
+    for thread_key in touched {
+        let rows = stmt.query_map(params![account_id, thread_key], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (rem_id, sent_id, sent_date) = row?;
+            if has_external_reply_after(conn, account_id, thread_key, sent_id, sent_date, mine)? {
+                to_delete.push(rem_id);
+            }
+        }
+    }
+    for rem_id in to_delete {
+        conn.execute("DELETE FROM reminders WHERE id = ?1", params![rem_id])?;
+    }
+    Ok(())
+}
+
+fn drop_snoozes_for_tx(conn: &Connection, change_ids: &[i64]) -> rusqlite::Result<()> {
+    if change_ids.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt =
+            conn.prepare_cached("SELECT account_id, thread_key, change_ids_json FROM snoozes")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<_>>()?
+    };
+    for (account_id, thread_key, ids_json) in rows {
+        let ids: Vec<i64> = serde_json::from_str(&ids_json).unwrap_or_default();
+        if ids.iter().any(|id| change_ids.contains(id)) {
+            conn.execute(
+                "DELETE FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+                params![account_id, thread_key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn undo_changes_tx(tx: &Connection, ids: &[i64]) -> rusqlite::Result<UndoResult> {
+    let mut rows = Vec::new();
+    for &id in ids {
+        if let Some(c) = load_change_row(tx, id)? {
+            rows.push(c);
+        }
+    }
+    let stuck = rows.iter().any(|c| {
+        if c.state != "applied" {
+            return false;
+        }
+        let edit: MessageEdit = serde_json::from_str(&c.edit_json).unwrap_or_default();
+        let trashed = edit
+            .add_labels
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|x| x == TRASH_LABEL));
+        trashed || inverse_change(c, c.result_json.as_deref()).is_none()
+    });
+    if stuck {
+        return Ok(UndoResult {
+            accounts: Vec::new(),
+            inbox_changed: false,
+            undone: false,
+        });
+    }
+
+    let mine = my_addresses(tx)?;
+    let mut sorted = rows;
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.id));
+
+    let mut accounts: BTreeSet<AccountId> = BTreeSet::new();
+    let mut inbox_changed = false;
+    let mut any_undone = false;
+
+    for c in sorted {
+        if c.state == "cancelled" || c.state == "undone" {
+            continue;
+        }
+        any_undone = true;
+        if c.state == "pending" {
+            tx.execute(
+                "UPDATE pending_changes SET state = 'cancelled' WHERE id = ?1",
+                params![c.id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE pending_changes SET state = 'undone' WHERE id = ?1",
+                params![c.id],
+            )?;
+            if let Some(mut inv) = inverse_change(&c, c.result_json.as_deref()) {
+                if inv.edit.move_to.is_some() {
+                    let has_exact: bool = inv.uids.iter().any(|&uid| {
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
+                            params![c.account_id, inv.mailbox, uid as i64],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                            != 0
+                    });
+                    if !has_exact {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
+                        )?;
+                        let actual: Vec<u32> = stmt
+                            .query_map(
+                                params![c.account_id, c.thread_key, inv.mailbox],
+                                |r| Ok(r.get::<_, i64>(0)? as u32),
+                            )?
+                            .collect::<rusqlite::Result<_>>()?;
+                        if !actual.is_empty() {
+                            inv.uids = actual;
+                        }
+                    }
+                }
+                queue_change_tx(
+                    tx,
+                    &c.account_id,
+                    &c.thread_key,
+                    &inv.mailbox,
+                    &inv.uids,
+                    &inv.edit,
+                    c.created_at,
+                    0,
+                )?;
+                accounts.insert(c.account_id.clone());
+            }
+        }
+        if revert_locally_tx(tx, &c, &mine)? {
+            inbox_changed = true;
+        }
+    }
+
+    Ok(UndoResult {
+        accounts: accounts.into_iter().collect(),
+        inbox_changed,
+        undone: any_undone,
+    })
 }
 
 fn load_change_row(conn: &Connection, id: i64) -> rusqlite::Result<Option<StoredChangeRow>> {
