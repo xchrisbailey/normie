@@ -219,24 +219,15 @@ pub fn build_mime(
     }
 
     let html = markdown_to_html(&message.body);
-    builder = builder
-        .text_body(message.body.as_str())
-        .html_body(html);
+    builder = builder.text_body(message.body.as_str()).html_body(html);
 
     for att in &message.attachments {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(att.content_base64.trim())
             .map_err(|e| {
-                SmtpError::Build(format!(
-                    "invalid base64 attachment {}: {e}",
-                    att.filename
-                ))
+                SmtpError::Build(format!("invalid base64 attachment {}: {e}", att.filename))
             })?;
-        builder = builder.attachment(
-            att.content_type.as_str(),
-            att.filename.as_str(),
-            bytes,
-        );
+        builder = builder.attachment(att.content_type.as_str(), att.filename.as_str(), bytes);
     }
 
     let raw = builder
@@ -328,13 +319,14 @@ impl SmtpSender for MailSendTransport {
                 user,
                 token_provider,
             } => {
-                let token = token_provider
-                    .access_token()
-                    .await
-                    .map_err(|e| SmtpError::Transient {
-                        code: None,
-                        message: format!("failed to obtain OAuth2 token: {e}"),
-                    })?;
+                let token =
+                    token_provider
+                        .access_token()
+                        .await
+                        .map_err(|e| SmtpError::Transient {
+                            code: None,
+                            message: format!("failed to obtain OAuth2 token: {e}"),
+                        })?;
                 builder = builder.credentials(SmtpCredentials::new_xoauth2(user.clone(), token));
             }
             SmtpAuth::Password { user, password } => {

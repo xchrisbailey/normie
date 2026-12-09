@@ -1,8 +1,11 @@
 use normie_app::app::{NormieApp, app_spec};
 use normie_core::config::{Appearance, ColorMode};
-use normie_core::domain::{Account, AccountKind, AccountStatus};
+use normie_core::domain::{
+    Account, AccountKind, AccountStatus, Address, ChangeSet, Identity, Mailbox, MailboxRole,
+    RemoteHeader, SyncState,
+};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
-use normie_core::store::Store;
+use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
 use rune::{App, Env, Key, KeyEvent, Mods};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -159,7 +162,6 @@ fn compose_send_outbox_hold_and_undo_restores_draft_and_unmounts_webview() {
 
 #[test]
 fn composer_contacts_autocomplete_chips_and_snippet_expansion() {
-    use normie_core::domain::Address;
     use normie_core::snippets::Snippet;
 
     let tmp = TempDir::new("autocomplete-snippets");
@@ -343,7 +345,6 @@ fn composer_contacts_autocomplete_chips_and_snippet_expansion() {
 #[test]
 fn address_field_state_commits_separators_dedups_and_validates() {
     use normie_app::ui::composer::AddressFieldState;
-    use normie_core::domain::Address;
 
     let mut field = AddressFieldState::new();
     field.input.replace_text("Ada <ada@example.com>, gra");
@@ -375,4 +376,236 @@ fn address_field_state_commits_separators_dedups_and_validates() {
     assert_eq!(field.chips.len(), 2);
     assert_eq!(field.remove_chip_at(0).unwrap().address, "ada@example.com");
     assert_eq!(field.chips.len(), 1);
+}
+
+#[test]
+fn reply_reply_all_forward_auto_select_secondary_identity_and_switch_in_composer() {
+    let tmp = TempDir::new("reply-flow");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    let acct_id = "gmail:me@example.com";
+    store
+        .upsert_account(acct_id, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(
+            acct_id,
+            &["me@example.com".to_string(), "work@example.com".to_string()],
+        )
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct_id,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let raw = concat!(
+        "From: Ada Lovelace <ada@example.com>\r\n",
+        "Reply-To: Ada Replies <replies@example.com>\r\n",
+        "To: Chris Work <work@example.com>, Bob <bob@example.com>\r\n",
+        "Cc: Primary <me@example.com>, Carol <carol@example.com>\r\n",
+        "Subject: Spec Review\r\n",
+        "Message-ID: <msg-2@example.com>\r\n",
+        "References: <msg-1@example.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+        "\r\n",
+        "--m\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Original message body.\r\n",
+        "--m\r\n",
+        "Content-Type: text/plain; name=\"brief.txt\"\r\n",
+        "Content-Disposition: attachment; filename=\"brief.txt\"\r\n",
+        "\r\n",
+        "brief\r\n",
+        "--m--\r\n"
+    );
+
+    let batch = ApplyChangesBatch {
+        state: Some(SyncState {
+            uid_validity: "1".to_string(),
+            uid_next: 2,
+            highest_modseq: None,
+        }),
+        reset: true,
+        headers: vec![RemoteHeader {
+            uid: 1,
+            remote_id: "gm-1".to_string(),
+            thread_id: Some("th-1".to_string()),
+            message_id: Some("<msg-2@example.com>".to_string()),
+            in_reply_to: Some("<msg-1@example.com>".to_string()),
+            references: Some(vec!["<msg-1@example.com>".to_string()]),
+            subject: "Spec Review".to_string(),
+            from: Some(Address {
+                name: Some("Ada Lovelace".to_string()),
+                address: "ada@example.com".to_string(),
+            }),
+            to: vec![
+                Address {
+                    name: Some("Chris Work".to_string()),
+                    address: "work@example.com".to_string(),
+                },
+                Address {
+                    name: Some("Bob".to_string()),
+                    address: "bob@example.com".to_string(),
+                },
+            ],
+            date: 1_700_000_000_000,
+            flags: vec![],
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        }],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    let _ = ChangeSet {
+        state: batch.state.clone().unwrap(),
+        reset: true,
+        headers: vec![],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    store
+        .apply_changes(acct_id, "[Gmail]/All Mail", &batch, 1_700_000_000_000)
+        .unwrap();
+    store
+        .put_bodies(
+            acct_id,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 1,
+                raw: raw.as_bytes().to_vec(),
+                text: "Original message body.".to_string(),
+            }],
+        )
+        .unwrap();
+    let store_check = store.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Gmail,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: vec![
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            address: "me@example.com".to_string(),
+                            name: Some("Chris Primary".to_string()),
+                        },
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            address: "work@example.com".to_string(),
+                            name: Some("Chris Work".to_string()),
+                        },
+                    ],
+                }])
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+
+    // 1. Reply ('r') auto-selects secondary Identity (work@example.com), uses Reply-To, sets threading headers, and puts caret at 0.
+    send_text(&mut rt, "r");
+    {
+        let c = rt.state.composer.as_ref().expect("reply composer");
+        assert_eq!(c.title, "Reply");
+        assert_eq!(c.from.address, "work@example.com");
+        assert_eq!(c.from.name.as_deref(), Some("Chris Work"));
+        assert_eq!(c.to.formatted(), "Ada Replies <replies@example.com>");
+        assert_eq!(c.subject.text, "Re: Spec Review");
+        assert_eq!(c.in_reply_to.as_deref(), Some("<msg-2@example.com>"));
+        assert_eq!(
+            c.references.as_deref(),
+            Some(
+                [
+                    "<msg-1@example.com>".to_string(),
+                    "<msg-2@example.com>".to_string()
+                ]
+                .as_slice()
+            )
+        );
+        assert!(c.body.text.contains("> Original message body."));
+        assert_eq!(c.body.focus, 0);
+    }
+
+    // Typing inserts above the quoted block.
+    send_text(&mut rt, "L");
+    send_text(&mut rt, "G");
+    send_text(&mut rt, "T");
+    send_text(&mut rt, "M");
+    assert!(rt.state.composer.as_ref().unwrap().body.text.starts_with("LGTM\n\nOn "));
+
+    // Switch Identity manually using the Composer Identity picker.
+    rt.try_click("composer-from-btn").unwrap();
+    assert!(rt.find("composer-identity-picker").is_some());
+    rt.try_click("composer-identity-option-0").unwrap();
+    assert!(rt.find("composer-identity-picker").is_none());
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().from.address,
+        "me@example.com"
+    );
+
+    send_cmd_enter(&mut rt);
+    let outbox = store_check.list_outbox().unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].message.from.address, "me@example.com");
+    assert_eq!(
+        outbox[0].message.in_reply_to.as_deref(),
+        Some("<msg-2@example.com>")
+    );
+    assert_eq!(
+        outbox[0].message.references.as_deref(),
+        Some(
+            [
+                "<msg-1@example.com>".to_string(),
+                "<msg-2@example.com>".to_string()
+            ]
+            .as_slice()
+        )
+    );
+
+    // 2. Reply All ('a') includes To + Cc minus all owned Identities (me@ and work@).
+    send_text(&mut rt, "a");
+    {
+        let c = rt.state.composer.as_ref().expect("reply all composer");
+        assert_eq!(c.title, "Reply All");
+        assert_eq!(c.from.address, "work@example.com");
+        assert_eq!(
+            c.to.formatted(),
+            "Ada Replies <replies@example.com>, Bob <bob@example.com>"
+        );
+        assert_eq!(c.cc.formatted(), "Carol <carol@example.com>");
+        assert!(c.show_copies);
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // 3. Forward ('f') from Reader clears recipients, uses Fwd: prefix, preserves attachments, and clears threading headers.
+    send_key(&mut rt, Key::Enter);
+    assert!(rt.state.reader.is_some());
+    send_text(&mut rt, "f");
+    {
+        let c = rt.state.composer.as_ref().expect("forward composer");
+        assert_eq!(c.title, "Forward");
+        assert_eq!(c.from.address, "work@example.com");
+        assert!(c.to.formatted().is_empty());
+        assert!(c.cc.formatted().is_empty());
+        assert_eq!(c.subject.text, "Fwd: Spec Review");
+        assert!(c.in_reply_to.is_none());
+        assert!(c.references.is_none());
+        assert!(c.body.text.contains("---------- Forwarded message ---------"));
+        assert!(c.body.text.contains("Original message body."));
+        assert_eq!(c.attachments.len(), 1);
+        assert_eq!(c.attachments[0].filename, "brief.txt");
+    }
+    send_key(&mut rt, Key::Escape);
 }

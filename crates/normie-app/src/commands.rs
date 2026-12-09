@@ -287,11 +287,20 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         "thread.star" => app.toggle_selected_star(tx),
         "thread.delete" => app.delete_selected(tx),
         "thread.toggleRead" => app.toggle_selected_read(tx),
+        "thread.label" => app.open_label_picker(tx),
         "thread.mute" => app.toggle_selected_mute(tx),
         "thread.unmute" => app.unmute_selected(tx),
         "undo" => app.undo_last(tx),
         "palette.open" => {
             app.toggle_palette(tx);
+            true
+        }
+        "search.open" => {
+            app.open_search(tx);
+            true
+        }
+        "search.close" => {
+            app.close_search(tx);
             true
         }
         "help.keys" => {

@@ -252,7 +252,49 @@ pub fn write_accounts_file(
     }
     let json = serde_json::to_string_pretty(accounts)
         .map_err(|err| SafeStorageError::Json(err.to_string()))?;
-    std::fs::write(path, json).map_err(|err| SafeStorageError::Io(err.to_string()))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".accounts.json.tmp.{}.{}",
+        std::process::id(),
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("accounts.json")
+    ));
+    std::fs::write(&tmp, &json).map_err(|err| SafeStorageError::Io(err.to_string()))?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        SafeStorageError::Io(err.to_string())
+    })
+}
+
+/// Updates or inserts `account`'s `identities` inside `accounts.json` atomically,
+/// preserving existing `status` and `settings` fields.
+pub fn save_account_identities(path: &Path, account: &Account) -> Result<(), SafeStorageError> {
+    let mut records = read_accounts_file(path)?;
+    let ident_records: Vec<AccountIdentityRecord> = account
+        .identities
+        .iter()
+        .map(|ident| AccountIdentityRecord {
+            name: ident.name.clone().filter(|n| !n.trim().is_empty()),
+            address: ident.address.clone(),
+        })
+        .collect();
+    if let Some(existing) = records.iter_mut().find(|r| r.id == account.id) {
+        existing.identities = Some(ident_records);
+    } else {
+        records.push(AccountRecord {
+            id: account.id.clone(),
+            kind: account.kind,
+            email: account.email.clone(),
+            status: account.status.into(),
+            identities: Some(ident_records),
+            settings: None,
+        });
+    }
+    write_accounts_file(path, &records)
 }
 
 /// Parses and validates a decrypted JSON secret payload (`TokenSet` or `{ password }`).

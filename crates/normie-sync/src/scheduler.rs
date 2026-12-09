@@ -147,11 +147,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(
-        store: Store,
-        router: Arc<dyn AccountSmtpRouter>,
-        config: SchedulerConfig,
-    ) -> Self {
+    pub fn new(store: Store, router: Arc<dyn AccountSmtpRouter>, config: SchedulerConfig) -> Self {
         Self {
             store,
             router,
@@ -190,9 +186,9 @@ impl Scheduler {
             }
             let Some(sender) = self.router.sender_for(&item.account_id).await else {
                 let err = format!("no SMTP transport configured for {}", item.account_id);
-                let _ = self
-                    .store
-                    .mark_outbox_failed(item.id, &err, true, self.config.max_attempts);
+                let _ =
+                    self.store
+                        .mark_outbox_failed(item.id, &err, true, self.config.max_attempts);
                 (self.on_event)(SchedulerEvent::OutboxFailed {
                     id: item.id,
                     account_id: item.account_id,
@@ -292,12 +288,14 @@ impl Scheduler {
                                 retry_until = None;
                                 match sched.run_due_outbox(now_ms).await {
                                     Ok((_, true)) => {
-                                        retry_until = Some(Instant::now() + sched.config.retry_backoff);
+                                        retry_until =
+                                            Some(Instant::now() + sched.config.retry_backoff);
                                     }
                                     Ok((_, false)) => {}
                                     Err(err) => {
                                         eprintln!("[normie-scheduler] outbox error: {err}");
-                                        retry_until = Some(Instant::now() + sched.config.retry_backoff);
+                                        retry_until =
+                                            Some(Instant::now() + sched.config.retry_backoff);
                                     }
                                 }
                                 continue;

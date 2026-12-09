@@ -266,13 +266,28 @@ fn accounts_tab(
             let kind_label = account_kind_label(state, acct);
             let confirming = state.removing_account_id.as_deref() == Some(acct.id.as_str());
 
-            let mut info = col().gap(2.0).child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(&acct.email).font(label_style).color(palette.fg))
-                    .child(text(kind_label).font(note_style).color(palette.fg3)),
-            );
+            let default_addr = acct.default_identity_address();
+            let default_display = match &default_addr.name {
+                Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), default_addr.address),
+                _ => default_addr.address.clone(),
+            };
+            let idents_count = acct.effective_identities().len();
+            let idents_summary = if idents_count > 1 {
+                format!("Default: {default_display} ({idents_count} identities)")
+            } else {
+                format!("From: {default_display}")
+            };
+
+            let mut info = col()
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(&acct.email).font(label_style).color(palette.fg))
+                        .child(text(kind_label).font(note_style).color(palette.fg3)),
+                )
+                .child(text(idents_summary).font(note_style).color(palette.fg3));
             if acct.status == AccountStatus::NeedsSignIn {
                 let err_text = state
                     .sign_in_errors
@@ -344,6 +359,18 @@ fn accounts_tab(
                             .child(text("Sign in again").font(note_style).color(palette.accent)),
                     );
                 }
+                let id_idents = acct_id.clone();
+                row_actions = row_actions.child(action_pill(
+                    format!("account-identities-btn-{id_idents}"),
+                    "Identities…",
+                    format!("Identities for {}", acct.email),
+                    true,
+                    palette,
+                    note_style,
+                    move |app| {
+                        app.open_identity_editor(&id_idents);
+                    },
+                ));
                 let id_rem = acct_id.clone();
                 row_actions.child(action_pill(
                     format!("settings-account-remove-{id_rem}"),
@@ -418,6 +445,16 @@ fn accounts_tab(
         ));
 
     root = root.child(add_bar);
+    if let Some(ed) = &state.identity_editor {
+        root = root.child(identity_editor_panel(
+            ed,
+            palette,
+            heading_style,
+            body_style,
+            label_style,
+            note_style,
+        ));
+    }
     root
 }
 
@@ -720,6 +757,216 @@ fn mail_tab(
         );
     }
     root
+}
+
+fn identity_editor_panel(
+    ed: &crate::app::IdentityEditorState,
+    palette: &ThemePalette,
+    heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let mut editor = col()
+        .key("identity-editor")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line2)
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text(format!("Identities for {}", ed.account_email))
+                        .font(heading_style)
+                        .color(palette.fg),
+                )
+                .child(
+                    text("The first Identity is the default for new mail. The server must allow sending as each address.")
+                        .font(note_style)
+                        .color(palette.fg3)
+                        .wrap(),
+                ),
+        );
+
+    let can_remove = ed.rows.len() > 1;
+    for (idx, row_edit) in ed.rows.iter().enumerate() {
+        let is_default = idx == 0;
+        let default_btn = el()
+            .key(format!("identity-default-{idx}"))
+            .role("button")
+            .label(if is_default {
+                "Default Identity"
+            } else {
+                "Make Default Identity"
+            })
+            .focusable(true)
+            .cursor(if is_default {
+                Cursor::Default
+            } else {
+                Cursor::Pointer
+            })
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(if is_default {
+                palette.sel
+            } else {
+                palette.well
+            })
+            .border(
+                1.0,
+                if is_default {
+                    palette.accent
+                } else {
+                    palette.line
+                },
+            )
+            .on_press(move |app: &mut NormieApp| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.make_default(idx);
+                }
+            })
+            .child(
+                text(if is_default { "Default" } else { "Set default" })
+                    .font(note_style)
+                    .color(if is_default {
+                        palette.accent
+                    } else {
+                        palette.fg2
+                    }),
+            );
+
+        let name_input = text_input(&row_edit.name, body_style)
+            .key(format!("identity-name-{idx}"))
+            .label("Identity display name")
+            .w(180.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(palette.well)
+            .border(1.0, palette.line2)
+            .color(palette.fg)
+            .placeholder("Name", palette.fg3)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit(move |app: &mut NormieApp| {
+                &mut app
+                    .identity_editor
+                    .as_mut()
+                    .expect("identity_editor active")
+                    .rows[idx]
+                    .name
+            });
+
+        let address_input = text_input(&row_edit.address, body_style)
+            .key(format!("identity-address-{idx}"))
+            .label("Identity email address")
+            .grow(1.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(palette.well)
+            .border(1.0, palette.line2)
+            .color(palette.fg)
+            .placeholder("address@example.com", palette.fg3)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit(move |app: &mut NormieApp| {
+                &mut app
+                    .identity_editor
+                    .as_mut()
+                    .expect("identity_editor active")
+                    .rows[idx]
+                    .address
+            });
+
+        let remove_btn = action_pill(
+            format!("identity-remove-{idx}"),
+            "×",
+            format!("Remove Identity {}", idx + 1),
+            can_remove,
+            palette,
+            label_style,
+            move |app| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.remove_row(idx);
+                }
+            },
+        );
+
+        editor = editor.child(
+            row()
+                .key(format!("identity-row-{idx}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(default_btn)
+                .child(name_input)
+                .child(address_input)
+                .child(remove_btn),
+        );
+    }
+
+    editor = editor.child(
+        row().w_full().child(action_pill(
+            "identity-add-btn".to_string(),
+            "+ Add Identity",
+            "Add Identity".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.add_row();
+                }
+            },
+        )),
+    );
+
+    if let Some(ref err) = ed.error {
+        editor = editor.child(
+            text(err)
+                .key("identity-editor-error")
+                .font(note_style)
+                .color(palette.ansi[1]),
+        );
+    }
+
+    editor.child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(action_pill(
+                "identity-cancel-btn".to_string(),
+                "Cancel",
+                "Cancel editing Identities".to_string(),
+                true,
+                palette,
+                label_style,
+                |app| {
+                    app.identity_editor = None;
+                },
+            ))
+            .child(
+                el().key("identity-save-btn")
+                    .role("button")
+                    .label("Save Identities")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(14.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(palette.accent)
+                    .on_press(|app: &mut NormieApp| {
+                        let _ = app.save_identity_editor();
+                    })
+                    .child(text("Save").font(label_style).color(palette.accent_fg)),
+            ),
+    )
 }
 
 fn general_tab(

@@ -1,5 +1,5 @@
 use normie_core::domain::{
-    AccountKind, Address, ChangeResult, FlagChange, Mailbox, MailboxRole, MessageEdit,
+    AccountKind, Address, ChangeResult, FlagChange, LabelSet, Mailbox, MailboxRole, MessageEdit,
     PendingStatus, RemoteHeader, SyncState, ThreadAction, thread_row_key,
 };
 use normie_core::store::{ApplyChangesBatch, DELETE_HOLD_MS, MAX_REJECTIONS, Store};
@@ -479,4 +479,263 @@ fn transient_vs_permanent_failures_rollback_and_muted_arrivals_auto_done() {
     assert!(res.replay_needed);
     assert!(res.arrived_threads.is_empty());
     assert!(!store.unified_inbox(10).unwrap().iter().any(|r| r.key == k2));
+}
+
+#[test]
+fn labels_query_gmail_multi_label_folder_single_label_and_undo() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let (gmail_acct, k1, _) = seed_gmail_store(&store);
+    let now = 1_700_000_030_000;
+
+    // Seed existing labels on Gmail alongside system mailboxes.
+    store
+        .set_mailboxes(
+            &gmail_acct,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "[Gmail]/All Mail".to_string(),
+                    role: Some(MailboxRole::All),
+                },
+                Mailbox {
+                    path: "[Gmail]/Sent Mail".to_string(),
+                    role: Some(MailboxRole::Sent),
+                },
+                Mailbox {
+                    path: "Snoozed".to_string(),
+                    role: None,
+                },
+                Mailbox {
+                    path: "Travel".to_string(),
+                    role: None,
+                },
+                Mailbox {
+                    path: "Receipts".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.labels(&gmail_acct).unwrap(),
+        LabelSet {
+            moves: false,
+            names: vec!["Receipts".to_string(), "Travel".to_string()],
+        }
+    );
+
+    // Apply existing label "Receipts" and brand-new label "Urgent" on Gmail -> multi-label.
+    let add_receipts = store
+        .record_action(
+            &k1,
+            &ThreadAction::Label {
+                label: "Receipts".to_string(),
+                on: true,
+            },
+            now,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    assert_eq!(add_receipts.changes.len(), 1);
+    assert_eq!(
+        add_receipts.changes[0].edit.add_labels.as_deref(),
+        Some(&["Receipts".to_string()][..])
+    );
+
+    let add_urgent = store
+        .record_action(
+            &k1,
+            &ThreadAction::Label {
+                label: "Urgent".to_string(),
+                on: true,
+            },
+            now + 10,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    assert_eq!(add_urgent.changes.len(), 1);
+    assert_eq!(
+        store.labels(&gmail_acct).unwrap().names,
+        vec![
+            "Receipts".to_string(),
+            "Travel".to_string(),
+            "Urgent".to_string(),
+        ]
+    );
+    let row = store.thread_row(&gmail_acct, "thr-1").unwrap().unwrap();
+    assert_eq!(
+        row.tags.labels,
+        vec!["Receipts".to_string(), "Urgent".to_string()]
+    );
+
+    // Undo "Urgent" -> removes "Urgent" while keeping "Receipts".
+    let undo_urgent = store.undo_changes(&[add_urgent.changes[0].id]).unwrap();
+    assert!(undo_urgent.undone);
+    let row_after_undo = store.thread_row(&gmail_acct, "thr-1").unwrap().unwrap();
+    assert_eq!(row_after_undo.tags.labels, vec!["Receipts".to_string()]);
+
+    // Seed a folder-only account (iCloud-shaped): single-label move semantics.
+    let icloud = "imap:me@icloud.com";
+    store
+        .upsert_account(icloud, AccountKind::Imap, "me@icloud.com")
+        .unwrap();
+    store
+        .set_identities(icloud, &["me@icloud.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            icloud,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "Archive".to_string(),
+                    role: Some(MailboxRole::Archive),
+                },
+                Mailbox {
+                    path: "Receipts".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .apply_changes(
+            icloud,
+            "INBOX",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "200".to_string(),
+                    uid_next: 2,
+                    highest_modseq: Some("1".to_string()),
+                }),
+                reset: true,
+                headers: vec![RemoteHeader {
+                    uid: 10,
+                    remote_id: "INBOX:10".to_string(),
+                    thread_id: None,
+                    message_id: Some("<f-10@icloud.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Folder Label".to_string(),
+                    from: Some(Address {
+                        name: None,
+                        address: "bob@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "me@icloud.com".to_string(),
+                    }],
+                    date: now,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            now,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.labels(icloud).unwrap(),
+        LabelSet {
+            moves: true,
+            names: vec!["Receipts".to_string()],
+        }
+    );
+    let icloud_row = store
+        .unified_inbox(10)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.account_id == icloud)
+        .unwrap();
+    let icloud_key = icloud_row.key.clone();
+    let icloud_thr = icloud_row.thread_key.clone();
+    assert!(icloud_row.tags.labels.is_empty());
+
+    // Apply "Receipts" -> moves out of INBOX and sets single folder Label ["Receipts"].
+    let move_receipts = store
+        .record_action(
+            &icloud_key,
+            &ThreadAction::Label {
+                label: "Receipts".to_string(),
+                on: true,
+            },
+            now + 20,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    assert_eq!(
+        move_receipts.changes[0].edit.move_to.as_deref(),
+        Some("Receipts")
+    );
+    assert!(
+        !store
+            .unified_inbox(10)
+            .unwrap()
+            .iter()
+            .any(|r| r.key == icloud_key)
+    );
+    let moved_row = store.thread_row(icloud, &icloud_thr).unwrap().unwrap();
+    assert_eq!(moved_row.tags.labels, vec!["Receipts".to_string()]);
+
+    // Mark applied with moved_uids=[55], then apply new label "Travel" -> moves from "Receipts" UID 55 to "Travel" and replaces label!
+    store
+        .change_applied(
+            move_receipts.changes[0].id,
+            Some(&ChangeResult {
+                moved_uids: Some(vec![55]),
+            }),
+        )
+        .unwrap();
+    let move_travel = store
+        .record_action(
+            &icloud_key,
+            &ThreadAction::Label {
+                label: "Travel".to_string(),
+                on: true,
+            },
+            now + 30,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+    assert_eq!(move_travel.changes[0].mailbox, "Receipts");
+    assert_eq!(move_travel.changes[0].uids, vec![55]);
+    assert_eq!(
+        move_travel.changes[0].edit.move_to.as_deref(),
+        Some("Travel")
+    );
+    let travel_row = store.thread_row(icloud, &icloud_thr).unwrap().unwrap();
+    assert_eq!(travel_row.tags.labels, vec!["Travel".to_string()]);
+    assert!(
+        store
+            .labels(icloud)
+            .unwrap()
+            .names
+            .contains(&"Travel".to_string())
+    );
+
+    // Undo "Travel" -> restores prior folder label "Receipts", then undo "Receipts" -> restores to INBOX with no labels.
+    store.undo_changes(&[move_travel.changes[0].id]).unwrap();
+    let back_to_receipts = store.thread_row(icloud, &icloud_thr).unwrap().unwrap();
+    assert_eq!(back_to_receipts.tags.labels, vec!["Receipts".to_string()]);
+
+    store.undo_changes(&[move_receipts.changes[0].id]).unwrap();
+    let back_to_inbox = store.thread_row(icloud, &icloud_thr).unwrap().unwrap();
+    assert!(back_to_inbox.tags.labels.is_empty());
+    assert!(
+        store
+            .unified_inbox(10)
+            .unwrap()
+            .iter()
+            .any(|r| r.key == icloud_key)
+    );
 }

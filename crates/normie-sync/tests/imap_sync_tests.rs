@@ -1,10 +1,10 @@
-use normie_core::domain::AccountKind;
+use normie_core::domain::{AccountKind, LabelSet, MailboxRole, ThreadAction};
 use normie_core::store::Store;
 use normie_sync::imap_provider::{
     ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider, default_tls_config,
 };
 use normie_sync::mock_imap::MockImapServer;
-use normie_sync::provider::AsyncMailProvider;
+use normie_sync::provider::{AsyncMailProvider, server_query};
 use normie_sync::sync_engine::{AccountSyncStatus, SyncEngine, SyncEngineConfig, SyncObserver};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -361,4 +361,736 @@ async fn sync_engine_emits_error_status_on_server_rejection_and_recovers() {
         |s| matches!(s, AccountSyncStatus::Error(msg) if msg.contains("temporary mailbox busy"))
     ));
     assert_eq!(recorded.last(), Some(&AccountSyncStatus::Idle));
+}
+
+struct ThreadedMsg<'a> {
+    from: &'a str,
+    to: &'a str,
+    subject: &'a str,
+    date_header: &'a str,
+    msg_id: &'a str,
+    in_reply_to: Option<&'a str>,
+    references: Option<&'a str>,
+    body: &'a str,
+}
+
+fn rfc5322_threaded(m: ThreadedMsg<'_>) -> Vec<u8> {
+    let mut raw = format!(
+        "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n",
+        m.from, m.to, m.subject, m.date_header, m.msg_id
+    );
+    if let Some(irt) = m.in_reply_to {
+        raw.push_str(&format!("In-Reply-To: {irt}\r\n"));
+    }
+    if let Some(refs) = m.references {
+        raw.push_str(&format!("References: {refs}\r\n"));
+    }
+    raw.push_str(&format!(
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+        m.body
+    ));
+    raw.into_bytes()
+}
+
+#[tokio::test]
+async fn icloud_folder_only_sync_threading_sent_archive_trash_and_copy_expunge_moves() {
+    let server = MockImapServer::start_icloud().await.unwrap();
+    server
+        .add_mailbox("Work", vec!["\\HasNoChildren".to_string()])
+        .await;
+    server
+        .add_mailbox("Personal", vec!["\\HasNoChildren".to_string()])
+        .await;
+
+    let base_ms = now_ms() - 3_600_000;
+    // Out-of-order reply arrives in INBOX before parent; parent is in INBOX too, and my reply is in Sent Messages.
+    let uid_reply = server
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Alice <alice@example.com>",
+                to: "me@icloud.com",
+                subject: "Re: Trip",
+                date_header: "Tue, 08 Dec 2026 12:10:00 +0000",
+                msg_id: "<trip-2@example.com>",
+                in_reply_to: Some("<trip-1@example.com>"),
+                references: Some("<trip-1@example.com>"),
+                body: "Sounds great!",
+            }),
+            vec![],
+            vec![],
+            None,
+            base_ms + 2_000,
+        )
+        .await;
+    let uid_root = server
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Alice <alice@example.com>",
+                to: "me@icloud.com",
+                subject: "Trip",
+                date_header: "Tue, 08 Dec 2026 12:00:00 +0000",
+                msg_id: "<trip-1@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Want to plan a trip?",
+            }),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            base_ms,
+        )
+        .await;
+    server
+        .deliver_message(
+            "Sent Messages",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Me <me@icloud.com>",
+                to: "alice@example.com",
+                subject: "Re: Trip",
+                date_header: "Tue, 08 Dec 2026 12:20:00 +0000",
+                msg_id: "<trip-3@example.com>",
+                in_reply_to: Some("<trip-2@example.com>"),
+                references: Some("<trip-1@example.com> <trip-2@example.com>"),
+                body: "Booked the cabin.",
+            }),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            base_ms + 3_000,
+        )
+        .await;
+    server
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Bob <bob@example.com>",
+                to: "me@icloud.com",
+                subject: "Lunch",
+                date_header: "Tue, 08 Dec 2026 12:30:00 +0000",
+                msg_id: "<lunch-1@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Tacos today?",
+            }),
+            vec![],
+            vec![],
+            None,
+            base_ms + 4_000,
+        )
+        .await;
+    // Archived & trashed messages already on server before sync.
+    server
+        .deliver_message(
+            "Archive",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Carol <carol@example.com>",
+                to: "me@icloud.com",
+                subject: "Old Archive",
+                date_header: "Tue, 08 Dec 2026 11:00:00 +0000",
+                msg_id: "<old-arch@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Already done.",
+            }),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            base_ms - 10_000,
+        )
+        .await;
+    server
+        .deliver_message(
+            "Deleted Messages",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Spammer <spam@example.com>",
+                to: "me@icloud.com",
+                subject: "Old Trash",
+                date_header: "Tue, 08 Dec 2026 11:05:00 +0000",
+                msg_id: "<old-trash@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Spam.",
+            }),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            base_ms - 5_000,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "imap:me@icloud.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@icloud.com".to_string(),
+        auth: ImapAuth::Password("app-pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct.clone(), AccountKind::Imap, "me@icloud.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+
+    let caps = engine.provider_caps();
+    assert!(!caps.labels);
+    assert!(!caps.server_threads);
+    assert!(!caps.move_cap);
+    assert!(caps.qresync);
+    assert!(!caps.saves_sent);
+
+    assert_eq!(
+        engine.synced_mailboxes().await,
+        vec![
+            "INBOX".to_string(),
+            "Sent Messages".to_string(),
+            "Archive".to_string(),
+            "Deleted Messages".to_string(),
+            "Personal".to_string(),
+            "Work".to_string(),
+        ]
+    );
+    assert_eq!(
+        store.labels(&acct).unwrap(),
+        LabelSet {
+            moves: true,
+            names: vec!["Personal".to_string(), "Work".to_string()],
+        }
+    );
+
+    engine.sync_once().await.unwrap();
+
+    // Unified inbox shows Trip (3 messages: 2 INBOX + 1 Sent Messages) and Lunch (1 message); Archive & Trash stay out of Inbox.
+    let inbox = store.unified_inbox(20).unwrap();
+    assert_eq!(inbox.len(), 2);
+    let trip = inbox.iter().find(|r| r.subject == "Trip").unwrap().clone();
+    let lunch = inbox.iter().find(|r| r.subject == "Lunch").unwrap().clone();
+    assert_eq!(trip.count, 3);
+    assert_eq!(lunch.count, 1);
+
+    // Second isolated account with same Message-ID must stay separate.
+    let acct2 = "imap:other@example.com";
+    store
+        .upsert_account(acct2, AccountKind::Imap, "other@example.com")
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct2,
+            &[normie_core::domain::Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .unwrap();
+    let server2 = MockImapServer::start_icloud().await.unwrap();
+    server2
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Alice <alice@example.com>",
+                to: "other@example.com",
+                subject: "Re: Trip (Other Account)",
+                date_header: "Tue, 08 Dec 2026 12:15:00 +0000",
+                msg_id: "<trip-4@example.com>",
+                in_reply_to: Some("<trip-1@example.com>"),
+                references: Some("<trip-1@example.com>"),
+                body: "Copy on other account.",
+            }),
+            vec![],
+            vec![],
+            None,
+            base_ms + 2_500,
+        )
+        .await;
+    let engine2 = SyncEngine::new(
+        SyncEngineConfig::new(acct2, AccountKind::Imap, "other@example.com"),
+        Box::new(ImapProvider::new(ImapConfig {
+            host: "127.0.0.1".to_string(),
+            port: server2.port(),
+            security: ImapSecurity::Plaintext,
+            user: "other@example.com".to_string(),
+            auth: ImapAuth::Password("pw".to_string()),
+            saves_sent: false,
+            tls_config: None,
+            idle_timeout: Duration::from_secs(60),
+        })),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine2.start().await.unwrap();
+    engine2.sync_once().await.unwrap();
+    assert_eq!(
+        store
+            .thread_messages(&acct, &trip.thread_key)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(store.unified_inbox(20).unwrap().len(), 3);
+
+    // 1. Done on Trip: moves INBOX UIDs (root + reply) to Archive via COPY + \Deleted + UID EXPUNGE; leaves Sent Messages alone.
+    store
+        .record_action(&trip.key, &ThreadAction::Done, now_ms(), 0)
+        .unwrap();
+    engine.replay().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    let cmds = server.recorded_commands().await;
+    assert!(cmds.iter().any(|c| c.contains("UID COPY")));
+    assert!(cmds.iter().any(|c| c.contains("UID EXPUNGE")));
+    assert_eq!(server.mailbox_messages("Sent Messages").await.len(), 1);
+    assert_eq!(server.mailbox_messages("Archive").await.len(), 3); // Old Archive + 2 Trip INBOX msgs
+    assert_eq!(
+        server.mailbox_messages("INBOX").await.len(),
+        1,
+        "only Lunch should remain in INBOX (uids {uid_reply}, {uid_root} moved)"
+    );
+    assert_eq!(
+        store
+            .thread_row(&acct, &trip.thread_key)
+            .unwrap()
+            .unwrap()
+            .count,
+        3
+    );
+    assert!(
+        !store
+            .unified_inbox(20)
+            .unwrap()
+            .iter()
+            .any(|r| r.key == trip.key)
+    );
+    assert!(
+        store
+            .unified_inbox(20)
+            .unwrap()
+            .iter()
+            .any(|r| r.account_id == acct2 && r.thread_key == trip.thread_key)
+    );
+
+    // External archive on another device: deliver to INBOX, sync, then expunge from INBOX + deliver to Archive.
+    let ext_raw = rfc5322_threaded(ThreadedMsg {
+        from: "Dan <dan@example.com>",
+        to: "me@icloud.com",
+        subject: "External Archive",
+        date_header: "Tue, 08 Dec 2026 12:35:00 +0000",
+        msg_id: "<ext-arch@example.com>",
+        in_reply_to: None,
+        references: None,
+        body: "Archived elsewhere.",
+    });
+    let ext_uid = server
+        .deliver_message("INBOX", ext_raw.clone(), vec![], vec![], None, now_ms())
+        .await;
+    engine.sync_once().await.unwrap();
+    let ext_row = store
+        .unified_inbox(20)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.subject == "External Archive")
+        .unwrap();
+    server.expunge_uid("INBOX", ext_uid).await;
+    server
+        .deliver_message(
+            "Archive",
+            ext_raw,
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            now_ms(),
+        )
+        .await;
+    engine.sync_once().await.unwrap();
+    assert!(
+        !store
+            .unified_inbox(20)
+            .unwrap()
+            .iter()
+            .any(|r| r.key == ext_row.key)
+    );
+    assert_eq!(
+        store
+            .thread_messages(&acct, &ext_row.thread_key)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Single-Label transitions on Lunch: INBOX -> Work -> Personal (at most one Label).
+    store
+        .record_action(
+            &lunch.key,
+            &ThreadAction::Label {
+                label: "Work".to_string(),
+                on: true,
+            },
+            now_ms(),
+            0,
+        )
+        .unwrap();
+    engine.replay().await.unwrap();
+    assert!(server.mailbox_messages("INBOX").await.is_empty());
+    assert_eq!(server.mailbox_messages("Work").await.len(), 1);
+    assert_eq!(
+        store
+            .thread_row(&acct, &lunch.thread_key)
+            .unwrap()
+            .unwrap()
+            .tags
+            .labels,
+        vec!["Work".to_string()]
+    );
+
+    store
+        .record_action(
+            &lunch.key,
+            &ThreadAction::Label {
+                label: "Personal".to_string(),
+                on: true,
+            },
+            now_ms(),
+            0,
+        )
+        .unwrap();
+    engine.replay().await.unwrap();
+    assert!(server.mailbox_messages("Work").await.is_empty());
+    assert_eq!(server.mailbox_messages("Personal").await.len(), 1);
+    assert_eq!(
+        store
+            .thread_row(&acct, &lunch.thread_key)
+            .unwrap()
+            .unwrap()
+            .tags
+            .labels,
+        vec!["Personal".to_string()]
+    );
+
+    // 3. Delete on Trip moves Archive (2 msgs) + Sent Messages (1 msg) to Deleted Messages.
+    store
+        .record_action(&trip.key, &ThreadAction::Delete, now_ms(), 0)
+        .unwrap();
+    engine.replay().await.unwrap();
+    engine.sync_once().await.unwrap();
+    assert!(server.mailbox_messages("Sent Messages").await.is_empty());
+    assert_eq!(server.mailbox_messages("Archive").await.len(), 2); // Old Archive + External Archive
+    assert_eq!(server.mailbox_messages("Deleted Messages").await.len(), 4); // Old Trash + 3 Trip msgs
+}
+
+#[tokio::test]
+async fn generic_imap_discovers_fallback_roles_creates_missing_archive_and_uses_uid_move() {
+    let mut initial = normie_sync::mock_imap::MockImapState::generic_imap();
+    // Remove Archive initially so Done must create it on the server.
+    initial.mailboxes.remove("Archive");
+    let server = MockImapServer::start_with_state(initial).await.unwrap();
+
+    let base_ms = now_ms() - 60_000;
+    server
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Alice <alice@example.com>",
+                to: "me@generic.example",
+                subject: "Generic Thread",
+                date_header: "Tue, 08 Dec 2026 12:00:00 +0000",
+                msg_id: "<gen-1@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Hello generic IMAP.",
+            }),
+            vec![],
+            vec![],
+            None,
+            base_ms,
+        )
+        .await;
+    server
+        .deliver_message(
+            "INBOX",
+            rfc5322_threaded(ThreadedMsg {
+                from: "Bob <bob@example.com>",
+                to: "me@generic.example",
+                subject: "Delete Me",
+                date_header: "Tue, 08 Dec 2026 12:05:00 +0000",
+                msg_id: "<gen-2@example.com>",
+                in_reply_to: None,
+                references: None,
+                body: "Delete via UID MOVE.",
+            }),
+            vec![],
+            vec![],
+            None,
+            base_ms + 1_000,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "imap:me@generic.example";
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@generic.example".to_string(),
+        auth: ImapAuth::Password("secret".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct, AccountKind::Imap, "me@generic.example"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+    assert!(engine.provider_caps().move_cap);
+    assert!(!engine.provider_caps().qresync);
+
+    let boxes = store.mailboxes(acct).unwrap();
+    assert_eq!(
+        boxes.iter().find(|m| m.path == "Sent").and_then(|m| m.role),
+        Some(MailboxRole::Sent)
+    );
+    assert_eq!(
+        boxes
+            .iter()
+            .find(|m| m.path == "Trash")
+            .and_then(|m| m.role),
+        Some(MailboxRole::Trash)
+    );
+    assert_eq!(
+        boxes.iter().find(|m| m.path == "Work").and_then(|m| m.role),
+        None
+    );
+
+    engine.sync_once().await.unwrap();
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox.len(), 2);
+    let gen_row = inbox
+        .iter()
+        .find(|r| r.subject == "Generic Thread")
+        .unwrap()
+        .clone();
+    let del_row = inbox
+        .iter()
+        .find(|r| r.subject == "Delete Me")
+        .unwrap()
+        .clone();
+
+    // Done creates missing Archive and uses UID MOVE.
+    store
+        .record_action(&gen_row.key, &ThreadAction::Done, now_ms(), 0)
+        .unwrap();
+    engine.replay().await.unwrap();
+    assert!(
+        engine
+            .synced_mailboxes()
+            .await
+            .contains(&"Archive".to_string())
+    );
+    assert_eq!(server.mailbox_messages("Archive").await.len(), 1);
+
+    // Delete uses UID MOVE to Trash.
+    store
+        .record_action(&del_row.key, &ThreadAction::Delete, now_ms(), 0)
+        .unwrap();
+    engine.replay().await.unwrap();
+    assert_eq!(server.mailbox_messages("Trash").await.len(), 1);
+    assert!(server.mailbox_messages("INBOX").await.is_empty());
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("CREATE") && c.contains("Archive"))
+    );
+    assert!(cmds.iter().any(|c| c.contains("UID MOVE")));
+}
+
+#[tokio::test]
+async fn server_search_uses_x_gm_raw_on_gmail_and_pulls_older_archived_mail_into_sqlite() {
+    let server = MockImapServer::start_gmail().await.unwrap();
+    let now = now_ms();
+    let old_ms = now - 150 * 86_400_000; // 150 days old -> outside 90-day sync window
+
+    // Recent message inside sync window
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            sample_rfc5322(
+                "Ada Lovelace <ada@example.com>",
+                "me@gmail.com",
+                "Recent Phoenix Sync",
+                "Tue, 08 Dec 2026 12:00:00 +0000",
+                "<recent-phx@example.com>",
+                "Current sprint notes.",
+            ),
+            vec!["\\Seen".to_string()],
+            vec!["\\Inbox".to_string()],
+            Some(5001),
+            now - 3_600_000,
+        )
+        .await;
+
+    // Older archived message outside 90-day sync window
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            sample_rfc5322(
+                "Ada Lovelace <ada@example.com>",
+                "me@gmail.com",
+                "2025 Charter",
+                "Mon, 01 Jun 2025 10:00:00 +0000",
+                "<old-phx@example.com>",
+                "Historical project phoenix archive.",
+            ),
+            vec![],
+            vec!["Archive".to_string()],
+            Some(5002),
+            old_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "gmail:me@gmail.com";
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@gmail.com".to_string(),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id, AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    // Only the recent message is in SQLite before server search
+    assert_eq!(store.search("from:ada phoenix", None, 20).unwrap().len(), 1);
+
+    let sq = server_query("from:ada phoenix").unwrap();
+    let fetched = engine.search_server(&sq).await.unwrap();
+    assert_eq!(fetched, 1);
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        cmds.iter().any(|c| c.contains("X-GM-RAW")),
+        "expected Gmail X-GM-RAW command, got: {cmds:?}"
+    );
+
+    // Local search now merges the older archived Thread pulled from server
+    let merged = store.search("from:ada phoenix", None, 20).unwrap();
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().any(|r| r.thread_key == "5002"));
+    assert!(merged.iter().any(|r| r.thread_key == "5001"));
+}
+
+#[tokio::test]
+async fn server_search_uses_standard_uid_search_on_generic_imap_and_merges_older_mail() {
+    let server = MockImapServer::start_icloud().await.unwrap();
+    let now = now_ms();
+    let old_ms = 1_735_689_600_000; // 2025-01-01T00:00:00Z, well before 90-day window
+
+    server
+        .deliver_message(
+            "INBOX",
+            sample_rfc5322(
+                "Grace Hopper <grace@example.com>",
+                "me@icloud.com",
+                "Recent Compiler Note",
+                "Tue, 08 Dec 2026 12:00:00 +0000",
+                "<ic-new@example.com>",
+                "Recent body.",
+            ),
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            now - 3_600_000,
+        )
+        .await;
+
+    server
+        .deliver_message(
+            "Archive",
+            sample_rfc5322(
+                "Grace Hopper <grace@example.com>",
+                "me@icloud.com",
+                "Legacy COBOL Report",
+                "Wed, 01 Jan 2025 12:00:00 +0000",
+                "<ic-old@example.com>",
+                "Deep archive COBOL analysis.",
+            ),
+            vec![],
+            vec![],
+            None,
+            old_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@icloud.com";
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@icloud.com".to_string(),
+        auth: ImapAuth::Password("pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let mut provider = ImapProvider::new(cfg);
+    provider.connect().await.unwrap();
+    store
+        .upsert_account(acct_id, AccountKind::Imap, "me@icloud.com")
+        .unwrap();
+
+    let sq = server_query("from:grace subject:COBOL is:unread before:2025-06-01").unwrap();
+    let fetched = provider.search_server(acct_id, &store, &sq).await.unwrap();
+    assert_eq!(fetched, 1);
+
+    let cmds = server.recorded_commands().await;
+    assert!(
+        !cmds.iter().any(|c| c.contains("X-GM-RAW")),
+        "generic IMAP must not send X-GM-RAW, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| {
+            c.contains("UID SEARCH")
+                && c.contains("FROM")
+                && c.contains("SUBJECT")
+                && c.contains("UNSEEN")
+                && c.contains("BEFORE")
+        }),
+        "expected structured IMAP UID SEARCH command, got: {cmds:?}"
+    );
+
+    let results = store
+        .search(
+            "from:grace subject:COBOL is:unread before:2025-06-01",
+            None,
+            20,
+        )
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].subject, "Legacy COBOL Report");
+    assert!(results[0].snippet.contains("Deep archive COBOL analysis"));
 }

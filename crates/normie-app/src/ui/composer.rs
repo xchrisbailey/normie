@@ -5,9 +5,10 @@ use crate::app::NormieApp;
 use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::{
-    Account, AccountId, Address, OutboxItem, OutboxState, OutgoingMessage, current_address_entry,
-    format_addresses, parse_addresses,
+    Account, AccountId, Address, AttachmentPayload, OutboxItem, OutboxState, OutgoingMessage,
+    current_address_entry, format_addresses, parse_addresses,
 };
+use normie_core::reply::{ReplyKind, ReplyPlan};
 use normie_core::snippets::{Snippet, filter_snippets, match_expand_at};
 use normie_core::store::Store;
 use rune::{
@@ -281,6 +282,7 @@ pub struct ComposerState {
     pub account_id: AccountId,
     pub from: Address,
     pub identity_index: usize,
+    pub identity_picker_open: bool,
     pub to: AddressFieldState,
     pub cc: AddressFieldState,
     pub bcc: AddressFieldState,
@@ -293,6 +295,7 @@ pub struct ComposerState {
     pub snippet_selected: usize,
     pub in_reply_to: Option<String>,
     pub references: Option<Vec<String>>,
+    pub attachments: Vec<AttachmentPayload>,
     pub error: Option<String>,
     pub initial_focus: ComposerFocus,
 }
@@ -301,24 +304,8 @@ pub struct ComposerState {
 pub fn available_identities(accounts: &[Account]) -> Vec<(AccountId, Address)> {
     let mut out = Vec::new();
     for acct in accounts {
-        if acct.identities.is_empty() {
-            out.push((
-                acct.id.clone(),
-                Address {
-                    name: None,
-                    address: acct.email.clone(),
-                },
-            ));
-        } else {
-            for ident in &acct.identities {
-                out.push((
-                    acct.id.clone(),
-                    Address {
-                        name: ident.name.clone(),
-                        address: ident.address.clone(),
-                    },
-                ));
-            }
+        for ident in acct.effective_identities() {
+            out.push((acct.id.clone(), ident.to_address()));
         }
     }
     out
@@ -342,6 +329,7 @@ impl ComposerState {
             account_id,
             from,
             identity_index: 0,
+            identity_picker_open: false,
             to: AddressFieldState::new(),
             cc: AddressFieldState::new(),
             bcc: AddressFieldState::new(),
@@ -354,8 +342,83 @@ impl ComposerState {
             snippet_selected: 0,
             in_reply_to: None,
             references: None,
+            attachments: Vec::new(),
             error: None,
             initial_focus: ComposerFocus::To,
+        }
+    }
+
+    /// Populates Composer state from a planned Reply, Reply All, or Forward.
+    pub fn from_reply_plan(
+        kind: ReplyKind,
+        account: Option<&Account>,
+        plan: ReplyPlan,
+        accounts: &[Account],
+    ) -> Self {
+        let identities = available_identities(accounts);
+        let default_pair = account
+            .map(|acct| (acct.id.clone(), acct.default_identity_address()))
+            .or_else(|| identities.first().cloned())
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    Address {
+                        name: None,
+                        address: String::new(),
+                    },
+                )
+            });
+        let account_id = default_pair.0;
+        let from = plan.from.unwrap_or(default_pair.1);
+        let identity_index = identities
+            .iter()
+            .position(|(aid, addr)| {
+                aid == &account_id && addr.address.eq_ignore_ascii_case(&from.address)
+            })
+            .or_else(|| identities.iter().position(|(aid, _)| aid == &account_id))
+            .unwrap_or(0);
+
+        let title = match kind {
+            ReplyKind::Reply => "Reply",
+            ReplyKind::ReplyAll => "Reply All",
+            ReplyKind::Forward => "Forward",
+        }
+        .to_string();
+
+        let show_copies = !plan.cc.is_empty() || !plan.bcc.is_empty();
+        let mut body = TextEdit::new(plan.body);
+        body.anchor = 0;
+        body.focus = 0;
+
+        Self {
+            title,
+            account_id,
+            from,
+            identity_index,
+            identity_picker_open: false,
+            to: AddressFieldState::from_addresses(&plan.to),
+            cc: AddressFieldState::from_addresses(&plan.cc),
+            bcc: AddressFieldState::from_addresses(&plan.bcc),
+            active_address_field: if kind == ReplyKind::Forward {
+                Some(AddressFieldKind::To)
+            } else {
+                None
+            },
+            show_copies,
+            subject: TextEdit::new(plan.subject),
+            body,
+            snippet_picker_open: false,
+            snippet_query: TextEdit::new(""),
+            snippet_selected: 0,
+            in_reply_to: plan.in_reply_to,
+            references: plan.references,
+            attachments: plan.attachments,
+            error: None,
+            initial_focus: if kind == ReplyKind::Forward {
+                ComposerFocus::To
+            } else {
+                ComposerFocus::Body
+            },
         }
     }
 
@@ -374,6 +437,7 @@ impl ComposerState {
             account_id: msg.account_id.clone(),
             from: msg.from.clone(),
             identity_index,
+            identity_picker_open: false,
             to: AddressFieldState::from_addresses(&msg.to),
             cc: AddressFieldState::from_addresses(&msg.cc),
             bcc: AddressFieldState::from_addresses(&msg.bcc),
@@ -386,6 +450,7 @@ impl ComposerState {
             snippet_selected: 0,
             in_reply_to: msg.in_reply_to.clone(),
             references: msg.references.clone(),
+            attachments: msg.attachments.clone(),
             error: None,
             initial_focus: ComposerFocus::Body,
         }
@@ -417,6 +482,17 @@ impl ComposerState {
         self.address_field_mut(kind).dismiss_suggestions()
     }
 
+    /// Selects a specific sending [`Identity`] index from [`available_identities`].
+    pub fn select_identity(&mut self, index: usize, accounts: &[Account]) {
+        let identities = available_identities(accounts);
+        if let Some((aid, addr)) = identities.get(index) {
+            self.identity_index = index;
+            self.account_id = aid.clone();
+            self.from = addr.clone();
+        }
+        self.identity_picker_open = false;
+    }
+
     /// Cycles to the next configured sending [`Identity`] when multiple exist.
     pub fn cycle_identity(&mut self, accounts: &[Account]) {
         let identities = available_identities(accounts);
@@ -424,10 +500,7 @@ impl ComposerState {
             return;
         }
         let next = (self.identity_index + 1) % identities.len();
-        self.identity_index = next;
-        let (aid, addr) = identities[next].clone();
-        self.account_id = aid;
-        self.from = addr;
+        self.select_identity(next, accounts);
     }
 
     /// Validates all fields and builds an [`OutgoingMessage`] ready for the `Outbox`.
@@ -473,7 +546,7 @@ impl ComposerState {
             body: self.body.text.clone(),
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
-            attachments: Vec::new(),
+            attachments: self.attachments.clone(),
             remind_at: None,
         })
     }
@@ -932,6 +1005,10 @@ fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) 
                 tx.focus("composer-body", false);
                 return true;
             }
+            if c.identity_picker_open {
+                c.identity_picker_open = false;
+                return true;
+            }
             if c.dismiss_active_suggestions() {
                 app.version = app.version.wrapping_add(1);
                 return true;
@@ -957,7 +1034,8 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
 
-    let identities_count = available_identities(&state.accounts).len();
+    let identities = available_identities(&state.accounts);
+    let identities_count = identities.len();
     let from_text = format_identity(&composer.from);
 
     let header = row()
@@ -989,7 +1067,15 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .key("composer-from-btn")
         .grow(1.0)
         .py(4.0)
-        .child(text(from_text).font(body_style).color(palette.fg));
+        .child(
+            text(if identities_count > 1 {
+                format!("{from_text} ▾")
+            } else {
+                from_text
+            })
+            .font(body_style)
+            .color(palette.fg),
+        );
     if identities_count > 1 {
         from_control = from_control
             .role("button")
@@ -997,9 +1083,8 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .on_press(|app: &mut NormieApp| {
-                let accounts = app.accounts.clone();
                 if let Some(c) = app.composer.as_mut() {
-                    c.cycle_identity(&accounts);
+                    c.identity_picker_open = !c.identity_picker_open;
                 }
             });
     }
@@ -1044,8 +1129,52 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
 
     let mut fields = col()
         .w_full()
-        .child(header_field_row("From", palette, label_style, from_control))
-        .child(header_field_row("To", palette, label_style, to_row_inner));
+        .child(header_field_row("From", palette, label_style, from_control));
+
+    if composer.identity_picker_open && identities_count > 1 {
+        let mut picker = col()
+            .key("composer-identity-picker")
+            .w_full()
+            .px(16.0)
+            .py(6.0)
+            .gap(4.0)
+            .fill(palette.well)
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
+        for (idx, (_, addr)) in identities.iter().enumerate() {
+            let active = idx == composer.identity_index;
+            let label = format_identity(addr);
+            picker = picker.child(
+                el().key(format!("composer-identity-option-{idx}"))
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(if active { palette.sel } else { Color::TRANSPARENT })
+                    .on_press(move |app: &mut NormieApp| {
+                        let accounts = app.accounts.clone();
+                        if let Some(c) = app.composer.as_mut() {
+                            c.select_identity(idx, &accounts);
+                        }
+                    })
+                    .child(
+                        text(if active {
+                            format!("✓ {label}")
+                        } else {
+                            label
+                        })
+                        .font(label_style)
+                        .color(if active { palette.fg } else { palette.fg2 }),
+                    ),
+            );
+        }
+        fields = fields.child(picker);
+    }
+
+    fields = fields.child(header_field_row("To", palette, label_style, to_row_inner));
     if let Some(drop) = suggestions_dropdown(
         composer,
         AddressFieldKind::To,
@@ -1126,6 +1255,25 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         label_style,
         subject_input,
     ));
+
+    if !composer.attachments.is_empty() {
+        let names = composer
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields = fields.child(header_field_row(
+            "Files",
+            palette,
+            label_style,
+            text(names)
+                .key("composer-attachments")
+                .font(mono_style)
+                .color(palette.fg2)
+                .grow(1.0),
+        ));
+    }
 
     let mut body_input = text_input(&composer.body, body_style)
         .key("composer-body")

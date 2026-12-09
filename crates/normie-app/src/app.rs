@@ -7,12 +7,14 @@ use crate::commands::{
 };
 use crate::reader::{OpenReader, ReaderHost};
 use crate::ui::add_account::{AddAccountMode, AddAccountState};
+use crate::ui::label_picker::{self, LabelPickerState};
 use crate::ui::palette::{self, PaletteState};
+use crate::ui::search::{self, SEARCH_LIMIT, SearchState, ServerSearchState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::{ToastKind, ToastMessage};
 use crate::ui::{
-    composer::{self, AddressFieldState, ComposerFocus, ComposerState},
+    composer::{self, ComposerState},
     inbox, key_help, reader, toasts,
 };
 use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
@@ -21,15 +23,20 @@ use normie_core::config::{
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
-    Account, AccountId, AccountKind, AccountStatus, Address, OutboxItem, OutboxState,
-    PendingStatus, ThreadAction, ThreadRow, generate_message_id,
+    Account, AccountId, AccountKind, AccountStatus, Address, Identity, OutboxItem, OutboxState,
+    PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
     merge_keymap,
 };
 use normie_core::reader_cache::ReaderPrefetcher;
-use normie_core::safe_storage::{AccountRecord, AccountSecretPayload, ElectronAccountStatus};
+use normie_core::reply::{Original, ReplyKind, plan_reply};
+use normie_core::safe_storage::{
+    AccountIdentityRecord, AccountRecord, AccountSecretPayload, ElectronAccountStatus,
+    save_account_identities,
+};
+use normie_core::search::ServerQuery;
 use normie_core::snippets::{Snippet, is_valid_trigger, load_snippets_file, save_snippets_atomic};
 use normie_core::splits::{
     AccountSummary, SplitAccount, SplitDef, SplitEntry, SplitSummary, StringOrList,
@@ -322,6 +329,111 @@ impl SnippetEditorState {
     }
 }
 
+/// One editable `Identity` row inside Settings -> Accounts.
+#[derive(Debug, Clone)]
+pub struct IdentityRowEdit {
+    pub name: TextEdit,
+    pub address: TextEdit,
+}
+
+/// Form state for managing multiple [`Identity`] entries on one [`Account`].
+#[derive(Debug, Clone)]
+pub struct IdentityEditorState {
+    pub account_id: AccountId,
+    pub account_email: String,
+    pub rows: Vec<IdentityRowEdit>,
+    pub error: Option<String>,
+}
+
+impl IdentityEditorState {
+    /// Initializes editor rows from `account.identities` (or `account.email` when empty).
+    pub fn for_account(account: &Account) -> Self {
+        let rows = account
+            .effective_identities()
+            .into_iter()
+            .map(|ident| IdentityRowEdit {
+                name: TextEdit::new(ident.name.unwrap_or_default()),
+                address: TextEdit::new(ident.address),
+            })
+            .collect();
+        Self {
+            account_id: account.id.clone(),
+            account_email: account.email.clone(),
+            rows,
+            error: None,
+        }
+    }
+
+    /// Appends a new blank `Identity` row inheriting the default row's display name.
+    pub fn add_row(&mut self) {
+        let default_name = self
+            .rows
+            .first()
+            .map(|r| r.name.text.clone())
+            .unwrap_or_default();
+        self.rows.push(IdentityRowEdit {
+            name: TextEdit::new(default_name),
+            address: TextEdit::new(""),
+        });
+        self.error = None;
+    }
+
+    /// Removes row `index` while keeping at least one `Identity` row.
+    pub fn remove_row(&mut self, index: usize) {
+        if self.rows.len() <= 1 || index >= self.rows.len() {
+            return;
+        }
+        self.rows.remove(index);
+        self.error = None;
+    }
+
+    /// Moves row `index` to index `0`, marking it as the Account's default `Identity`.
+    pub fn make_default(&mut self, index: usize) {
+        if index == 0 || index >= self.rows.len() {
+            return;
+        }
+        let chosen = self.rows.remove(index);
+        self.rows.insert(0, chosen);
+        self.error = None;
+    }
+
+    /// Validates all rows and produces normalized [`Identity`] values.
+    pub fn to_identities(&self) -> Result<Vec<Identity>, String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for row in &self.rows {
+            let addr = row.address.text.trim();
+            let name = row.name.text.trim();
+            if addr.is_empty() && name.is_empty() {
+                continue;
+            }
+            if addr.is_empty() {
+                return Err("Enter an email address for each Identity.".to_string());
+            }
+            let parsed = parse_addresses(addr);
+            if !parsed.invalid.is_empty()
+                || parsed.addresses.len() != 1
+                || !parsed.addresses[0].address.eq_ignore_ascii_case(addr)
+            {
+                return Err(format!("Not an email address: {addr}"));
+            }
+            let normalized_addr = parsed.addresses[0].address.clone();
+            if !seen.insert(normalized_addr.to_ascii_lowercase()) {
+                return Err(format!("Duplicate Identity address: {normalized_addr}"));
+            }
+            out.push(Identity {
+                account_id: self.account_id.clone(),
+                address: normalized_addr,
+                name: (!name.is_empty()).then(|| name.to_string()),
+            });
+        }
+        if out.is_empty() {
+            return Err("Keep at least one Identity.".to_string());
+        }
+        Ok(out)
+    }
+}
+
 /// Completion event posted by background OAuth / Account onboarding / removal tasks.
 #[derive(Debug, Clone)]
 pub enum AccountTaskEvent {
@@ -335,6 +447,9 @@ pub enum AccountTaskEvent {
         result: Result<(), String>,
     },
 }
+
+/// Async server-search hook invoked when the user triggers "Search older mail on server".
+pub type ServerSearchCallback = Arc<dyn Fn(ServerQuery, Option<AccountId>, u64) + Send + Sync>;
 
 /// Maximum number of triage actions kept on the in-memory `Undo` (`z`) stack.
 const MAX_UNDO_STACK: usize = 50;
@@ -354,6 +469,7 @@ pub type ReplayRequester = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct NormieApp {
     pub store: Store,
     pub providers: Vec<Box<dyn MailProvider>>,
+    pub server_searcher: Option<ServerSearchCallback>,
     pub prefetcher: ReaderPrefetcher,
     pub accounts: Vec<Account>,
     pub account_records: Vec<AccountRecord>,
@@ -387,6 +503,7 @@ pub struct NormieApp {
     pub palette_light: ThemePalette,
     pub palette_dark: ThemePalette,
     pub settings_path: Option<PathBuf>,
+    pub accounts_path: Option<PathBuf>,
     pub keymap_path: Option<PathBuf>,
     pub splits_path: Option<PathBuf>,
     pub snippets_path: Option<PathBuf>,
@@ -400,12 +517,15 @@ pub struct NormieApp {
     pub account_filter: Option<AccountId>,
     pub split_more_open: bool,
     pub split_editor: SplitEditorState,
+    pub identity_editor: Option<IdentityEditorState>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub actions: Vec<ResolvedAction>,
     pub resolver: KeyResolver,
     pub keymap_problems: Vec<String>,
     pub palette: PaletteState,
+    pub label_picker: LabelPickerState,
+    pub search: SearchState,
     pub key_help_open: bool,
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
@@ -486,6 +606,7 @@ impl NormieApp {
         let mut app = Self {
             store,
             providers,
+            server_searcher: None,
             prefetcher,
             accounts: Vec::new(),
             account_records: Vec::new(),
@@ -519,6 +640,7 @@ impl NormieApp {
             palette_light,
             palette_dark,
             settings_path,
+            accounts_path: None,
             keymap_path: None,
             splits_path: None,
             snippets_path: None,
@@ -532,12 +654,15 @@ impl NormieApp {
             account_filter: None,
             split_more_open: false,
             split_editor: SplitEditorState::default(),
+            identity_editor: None,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             actions: merged.actions,
             resolver,
             keymap_problems: merged.problems,
             palette: PaletteState::default(),
+            label_picker: LabelPickerState::default(),
+            search: SearchState::default(),
             key_help_open: false,
             last_command: None,
             reader: None,
@@ -604,6 +729,12 @@ impl NormieApp {
     /// Attaches a shared Tokio runtime for background sync, OAuth2, and credential verification.
     pub fn with_sync_runtime(mut self, runtime: Arc<tokio::runtime::Runtime>) -> Self {
         self.sync_runtime = Some(runtime);
+        self
+    }
+
+    /// Attaches `accounts.json` path used when persisting Account `Identities`.
+    pub fn with_accounts_path(mut self, path: PathBuf) -> Self {
+        self.accounts_path = Some(path);
         self
     }
 
@@ -709,6 +840,12 @@ impl NormieApp {
     /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
     pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
         self.attachments = service;
+        self
+    }
+
+    /// Attaches an async callback for on-demand server search ("Search older mail on server").
+    pub fn with_server_searcher(mut self, cb: ServerSearchCallback) -> Self {
+        self.server_searcher = Some(cb);
         self
     }
 
@@ -906,9 +1043,11 @@ impl NormieApp {
         }
     }
 
-    /// Whether any modal overlay (`Palette`, `KeyHelp`, `Settings`, `AddAccount`, or `Composer`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, or `Composer`) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
         self.palette.open
+            || self.label_picker.open
+            || self.search.open
             || self.key_help_open
             || self.settings_open
             || self.add_account.open
@@ -1088,6 +1227,13 @@ impl NormieApp {
         self.sync_states.remove(account_id);
         if self.removing_account_id.as_deref() == Some(account_id) {
             self.removing_account_id = None;
+        }
+        if self
+            .identity_editor
+            .as_ref()
+            .is_some_and(|ed| ed.account_id == account_id)
+        {
+            self.identity_editor = None;
         }
         if self.account_filter.as_deref() == Some(account_id) {
             self.account_filter = None;
@@ -1654,6 +1800,85 @@ impl NormieApp {
         self.settings_open = !self.settings_open;
     }
 
+    /// Opens the `Identities` editor for `account_id` inside Settings -> Accounts.
+    pub fn open_identity_editor(&mut self, account_id: &str) {
+        if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
+            self.identity_editor = Some(IdentityEditorState::for_account(acct));
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the [`Identity`] list for `account_id` in memory, SQLite, and `accounts.json`.
+    pub fn set_account_identities(
+        &mut self,
+        account_id: &str,
+        identities: Vec<Identity>,
+    ) -> Result<(), String> {
+        let Some(pos) = self.accounts.iter().position(|a| a.id == account_id) else {
+            return Err(format!("Account \"{account_id}\" not found."));
+        };
+        let mut updated = self.accounts[pos].clone();
+        updated.identities = identities;
+
+        let mut store_addrs: Vec<String> = updated
+            .effective_identities()
+            .into_iter()
+            .map(|i| i.address)
+            .collect();
+        if !store_addrs
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&updated.email))
+        {
+            store_addrs.push(updated.email.clone());
+        }
+        self.store
+            .set_identities(account_id, &store_addrs)
+            .map_err(|e| format!("Failed to update SQLite identities: {e}"))?;
+
+        if let Some(ref path) = self.accounts_path {
+            save_account_identities(path, &updated)
+                .map_err(|e| format!("Failed to save accounts.json: {e}"))?;
+        }
+        if let Some(rec) = self.account_records.iter_mut().find(|r| r.id == account_id) {
+            rec.identities = Some(
+                updated
+                    .identities
+                    .iter()
+                    .map(|ident| AccountIdentityRecord {
+                        name: ident.name.clone().filter(|n| !n.trim().is_empty()),
+                        address: ident.address.clone(),
+                    })
+                    .collect(),
+            );
+        }
+
+        self.accounts[pos] = updated;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Validates and saves the active [`IdentityEditorState`], closing it on success.
+    pub fn save_identity_editor(&mut self) -> Result<(), String> {
+        let Some(ed) = self.identity_editor.clone() else {
+            return Ok(());
+        };
+        match ed
+            .to_identities()
+            .and_then(|idents| self.set_account_identities(&ed.account_id, idents))
+        {
+            Ok(()) => {
+                self.identity_editor = None;
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(active) = self.identity_editor.as_mut() {
+                    active.error = Some(err.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
     /// Returns `true` if UI-visible state changed.
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
@@ -1780,8 +2005,16 @@ impl NormieApp {
         let Some(row) = self.rows.get(self.selected).cloned() else {
             return false;
         };
-        self.prefetcher
-            .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        self.open_thread_row(row, tx)
+    }
+
+    /// Opens `row` in the Reader (works both for Inbox rows and archived/server Search results).
+    pub fn open_thread_row(&mut self, row: ThreadRow, tx: Option<&mut Tx>) -> bool {
+        if let Some(pos) = self.rows.iter().position(|r| r.key == row.key) {
+            self.selected = pos;
+            self.prefetcher
+                .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        }
 
         let doc = if let Some(hit) = self.prefetcher.get(&row.key) {
             Some(hit)
@@ -1957,7 +2190,20 @@ impl NormieApp {
 
     /// Opens the pure Rune `TextEdit` Composer replying to the open or selected `Thread`.
     pub fn open_compose_reply(&mut self, reply_all: bool, tx: Option<&mut Tx>) {
-        let mut draft = ComposerState::new_blank(&self.accounts);
+        let kind = if reply_all {
+            ReplyKind::ReplyAll
+        } else {
+            ReplyKind::Reply
+        };
+        self.open_compose_with_kind(kind, tx);
+    }
+
+    /// Opens the pure Rune `TextEdit` Composer forwarding the open or selected `Thread`.
+    pub fn open_compose_forward(&mut self, tx: Option<&mut Tx>) {
+        self.open_compose_with_kind(ReplyKind::Forward, tx);
+    }
+
+    fn open_compose_with_kind(&mut self, kind: ReplyKind, _tx: Option<&mut Tx>) {
         let target = self
             .reader
             .as_ref()
@@ -1977,70 +2223,39 @@ impl NormieApp {
                     )
                 })
             });
-        if let Some((account_id, thread_key, subject)) = target {
-            if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
-                draft.account_id = acct.id.clone();
-                draft.from = Address {
-                    name: acct.identities.first().and_then(|i| i.name.clone()),
-                    address: acct
-                        .identities
-                        .first()
-                        .map(|i| i.address.clone())
-                        .unwrap_or_else(|| acct.email.clone()),
-                };
+        let draft = if let Some((account_id, thread_key, subject)) = target {
+            let acct = self.accounts.iter().find(|a| a.id == account_id);
+            let mine: Vec<Address> = acct
+                .map(|a| {
+                    a.effective_identities()
+                        .into_iter()
+                        .map(|i| i.to_address())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let with_attachments = kind == ReplyKind::Forward;
+            let original = self
+                .store
+                .latest_thread_original(&account_id, &thread_key, with_attachments)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Original {
+                    subject,
+                    ..Original::default()
+                });
+            let plan = plan_reply(kind, &original, &mine);
+            ComposerState::from_reply_plan(kind, acct, plan, &self.accounts)
+        } else {
+            let mut blank = ComposerState::new_blank(&self.accounts);
+            blank.title = match kind {
+                ReplyKind::Reply => "Reply",
+                ReplyKind::ReplyAll => "Reply All",
+                ReplyKind::Forward => "Forward",
             }
-            let subj = if subject.to_ascii_lowercase().starts_with("re:") {
-                subject
-            } else {
-                format!("Re: {subject}")
-            };
-            draft.subject = rune::TextEdit::new(subj);
-            draft.title = if reply_all {
-                "Reply All".to_string()
-            } else {
-                "Reply".to_string()
-            };
-            if let Ok(msgs) = self.store.thread_messages(&account_id, &thread_key)
-                && let Some(last) = msgs.last()
-                && let Some(ref sender) = last.from
-            {
-                draft.to = AddressFieldState::from_addresses(std::slice::from_ref(sender));
-                if reply_all && !last.to.is_empty() {
-                    let cc_addrs: Vec<Address> = last
-                        .to
-                        .iter()
-                        .filter(|a| !a.address.eq_ignore_ascii_case(&draft.from.address))
-                        .cloned()
-                        .collect();
-                    if !cc_addrs.is_empty() {
-                        draft.cc = AddressFieldState::from_addresses(&cc_addrs);
-                        draft.show_copies = true;
-                    }
-                }
-            }
-            draft.initial_focus = ComposerFocus::Body;
-        }
-        let _ = tx;
-        self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
-        self.composer = Some(draft);
-        self.resolver.reset();
-        self.version = self.version.wrapping_add(1);
-    }
+            .to_string();
+            blank
+        };
 
-    /// Opens the pure Rune `TextEdit` Composer forwarding the open or selected `Thread`.
-    pub fn open_compose_forward(&mut self, _tx: Option<&mut Tx>) {
-        let mut draft = ComposerState::new_blank(&self.accounts);
-        draft.title = "Forward".to_string();
-        if let Some(row) = self.selected_row() {
-            let subj = if row.subject.to_ascii_lowercase().starts_with("fwd:") {
-                row.subject.clone()
-            } else {
-                format!("Fwd: {}", row.subject)
-            };
-            draft.subject = rune::TextEdit::new(subj);
-        }
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.key_help_open = false;
@@ -2212,6 +2427,15 @@ impl NormieApp {
         self.open_compose_reply(false, None);
     }
 
+    fn restore_reader_focus_if_needed(&self, tx: Option<&mut Tx>) {
+        if let Some(tx) = tx {
+            tx.blur();
+            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+    }
+
     /// Opens or closes the `Cmd+K` Command Palette overlay, resigning `WKWebView` focus on open.
     pub fn toggle_palette(&mut self, tx: Option<&mut Tx>) {
         self.palette.open = !self.palette.open;
@@ -2219,14 +2443,41 @@ impl NormieApp {
         self.palette.selected = 0;
         if self.palette.open {
             self.reader_host.resign_focus();
+            self.label_picker.open = false;
+            self.label_picker.query.clear();
+            self.label_picker.selected = 0;
             self.key_help_open = false;
-        } else if let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
-            }
+            self.search.open = false;
+        } else {
+            self.restore_reader_focus_if_needed(tx);
         }
         self.resolver.reset();
+    }
+
+    /// Opens the fuzzy-searchable `Label` picker modal overlay (`l`) for the selected `Thread`.
+    pub fn open_label_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let Some(row) = self.selected_row().cloned() else {
+            return false;
+        };
+        let label_set = self.store.labels(&row.account_id).unwrap_or_default();
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.search.reset(false);
+        self.key_help_open = false;
+        self.label_picker = LabelPickerState {
+            open: true,
+            thread_key: row.key,
+            account_id: row.account_id,
+            moves: label_set.moves,
+            available: label_set.names,
+            applied: row.tags.labels,
+            query: TextEdit::new(""),
+            selected: 0,
+        };
+        self.resolver.reset();
+        true
     }
 
     /// Opens or closes the `?` keyboard shortcut help overlay, resigning `WKWebView` focus on open.
@@ -2237,29 +2488,178 @@ impl NormieApp {
             self.palette.open = false;
             self.palette.query.clear();
             self.palette.selected = 0;
-        } else if let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
-            }
+            self.label_picker.open = false;
+            self.label_picker.query.clear();
+            self.label_picker.selected = 0;
+            self.search.open = false;
+        } else {
+            self.restore_reader_focus_if_needed(tx);
         }
         self.resolver.reset();
     }
 
-    /// Dismisses any open modal overlay (`Palette` or `KeyHelp`).
+    /// Dismisses any open modal overlay (`Palette`, `LabelPicker`, `Search`, or `KeyHelp`).
     pub fn close_overlays(&mut self, tx: Option<&mut Tx>) {
-        let was_open = self.palette.open || self.key_help_open;
+        let was_open =
+            self.palette.open || self.label_picker.open || self.key_help_open || self.search.open;
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected = 0;
+        self.label_picker.open = false;
+        self.label_picker.query.clear();
+        self.label_picker.selected = 0;
+        self.search.reset(false);
         self.key_help_open = false;
         self.resolver.reset();
-        if was_open && let Some(tx) = tx {
-            tx.blur();
-            if self.reader.is_some() && !self.reader_host.native_view.in_window() {
-                tx.wake_after(Duration::from_millis(16));
+        if was_open {
+            self.restore_reader_focus_if_needed(tx);
+        }
+    }
+
+    /// Opens the `/` Search modal overlay, resigning `WKWebView` focus if Reader is active.
+    pub fn open_search(&mut self, _tx: Option<&mut Tx>) {
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.label_picker.open = false;
+        self.label_picker.query.clear();
+        self.label_picker.selected = 0;
+        self.key_help_open = false;
+        self.settings_open = false;
+        self.search.reset(true);
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Closes the `/` Search modal overlay and restores Reader `WKWebView` focus if open.
+    pub fn close_search(&mut self, tx: Option<&mut Tx>) {
+        if !self.search.open {
+            return;
+        }
+        self.search.reset(false);
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        self.restore_reader_focus_if_needed(tx);
+    }
+
+    /// Runs live local SQLite FTS5 search for the current `search.query`.
+    pub fn run_local_search(&mut self) {
+        self.search.selected = 0;
+        self.search.server = ServerSearchState::Idle;
+        self.search.generation = self.search.generation.wrapping_add(1);
+        self.search.results = self
+            .store
+            .search(
+                &self.search.query.text,
+                self.account_filter.as_deref(),
+                SEARCH_LIMIT,
+            )
+            .unwrap_or_default();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Triggers on-demand server search for older mail matching `search.query`.
+    pub fn trigger_server_search(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let Some(sq) = normie_core::search::server_query(&self.search.query.text) else {
+            return false;
+        };
+        if matches!(self.search.server, ServerSearchState::Searching) {
+            return false;
+        }
+        self.search.generation = self.search.generation.wrapping_add(1);
+        let generation = self.search.generation;
+        self.search.server = ServerSearchState::Searching;
+        self.version = self.version.wrapping_add(1);
+
+        if let Some(cb) = self.server_searcher.clone() {
+            cb(sq, self.account_filter.clone(), generation);
+            return true;
+        }
+
+        let mut total_fetched = 0usize;
+        let mut first_err: Option<String> = None;
+        let default_acct = self.accounts.first().map(|a| a.id.clone());
+        let acct_filter = self.account_filter.clone();
+
+        for prov in &mut self.providers {
+            let acct_id = prov
+                .account_id()
+                .map(str::to_string)
+                .or_else(|| default_acct.clone());
+            let Some(acct_id) = acct_id else {
+                continue;
+            };
+            if acct_filter
+                .as_deref()
+                .is_some_and(|want| want != acct_id.as_str())
+            {
+                continue;
+            }
+            match prov.search_server(&acct_id, &self.store, &sq) {
+                Ok(n) => total_fetched += n,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
             }
         }
+
+        let result = match first_err {
+            Some(err) if total_fetched == 0 => Err(err),
+            _ => Ok(total_fetched),
+        };
+        self.finish_server_search(generation, result);
+        true
+    }
+
+    /// Completes an async server search and merges newly fetched threads into `search.results`.
+    pub fn finish_server_search(&mut self, generation: u64, result: Result<usize, String>) {
+        if !self.search.open || self.search.generation != generation {
+            return;
+        }
+        let selected_key = self
+            .search
+            .results
+            .get(self.search.selected)
+            .map(|r| r.key.clone());
+        self.search.server = match result {
+            Ok(fetched) => ServerSearchState::Done { fetched },
+            Err(err) => ServerSearchState::Error(err),
+        };
+        self.search.results = self
+            .store
+            .search(
+                &self.search.query.text,
+                self.account_filter.as_deref(),
+                SEARCH_LIMIT,
+            )
+            .unwrap_or_default();
+        if let Some(key) = selected_key
+            && let Some(pos) = self.search.results.iter().position(|r| r.key == key)
+        {
+            self.search.selected = pos;
+        } else {
+            self.search.selected = 0;
+        }
+        let _ = self.refresh_inbox();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Opens the currently selected search result `Thread` in the Reader.
+    pub fn open_selected_search_result(&mut self, tx: Option<&mut Tx>) -> bool {
+        self.open_search_result_at(self.search.selected, tx)
+    }
+
+    /// Opens search result at `index` in the Reader, dismissing the Search overlay.
+    pub fn open_search_result_at(&mut self, index: usize, tx: Option<&mut Tx>) -> bool {
+        let Some(row) = self.search.results.get(index).cloned() else {
+            return false;
+        };
+        self.search.reset(false);
+        self.resolver.reset();
+        self.open_thread_row(row, tx)
     }
 
     /// Returns configured [`SplitAccount`] descriptors for rule resolution.
@@ -2698,6 +3098,49 @@ impl NormieApp {
         )
     }
 
+    /// Applies or removes a `Label` on the currently selected `Thread` optimistically and queues server replay.
+    pub fn apply_label_to_selected(&mut self, label: &str, on: bool, tx: Option<&mut Tx>) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(row) = self.selected_row() else {
+            return false;
+        };
+        let moves = self
+            .store
+            .labels(&row.account_id)
+            .map(|ls| ls.moves)
+            .unwrap_or(false);
+        if moves && !on {
+            return false;
+        }
+        let label_owned = trimmed.to_string();
+        self.triage_selected(
+            ThreadAction::Label {
+                label: label_owned.clone(),
+                on,
+            },
+            move |r| {
+                if moves {
+                    None
+                } else {
+                    let mut next = r.clone();
+                    if on {
+                        if !next.tags.labels.iter().any(|l| l == &label_owned) {
+                            next.tags.labels.push(label_owned.clone());
+                        }
+                    } else {
+                        next.tags.labels.retain(|l| l != &label_owned);
+                    }
+                    Some(next)
+                }
+            },
+            None,
+            tx,
+        )
+    }
+
     /// Unmutes the currently selected `Thread`.
     pub fn unmute_selected(&mut self, tx: Option<&mut Tx>) -> bool {
         self.triage_selected(
@@ -2789,13 +3232,17 @@ impl NormieApp {
                 return true;
             }
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                if self.identity_editor.is_some() {
+                    self.identity_editor = None;
+                    return true;
+                }
                 self.close_settings();
                 return true;
             }
             return false;
         }
 
-        if (self.palette.open || self.key_help_open)
+        if (self.palette.open || self.label_picker.open || self.key_help_open || self.search.open)
             && !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt
@@ -2805,7 +3252,7 @@ impl NormieApp {
             return true;
         }
 
-        if self.palette.open || self.key_help_open {
+        if self.palette.open || self.label_picker.open || self.key_help_open || self.search.open {
             return false;
         }
 
@@ -2821,6 +3268,10 @@ impl NormieApp {
                         if let Some(tx) = tx {
                             tx.focus("composer-body", false);
                         }
+                        return true;
+                    }
+                    if c.identity_picker_open {
+                        c.identity_picker_open = false;
                         return true;
                     }
                     if c.dismiss_active_suggestions() {
@@ -2898,6 +3349,10 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     }
     if state.palette.open {
         root = root.child(palette::view(state, palette));
+    } else if state.label_picker.open {
+        root = root.child(label_picker::view(state, palette));
+    } else if state.search.open {
+        root = root.child(search::view(state, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
     }
