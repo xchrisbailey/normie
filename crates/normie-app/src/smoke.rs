@@ -10,6 +10,7 @@ use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
+use normie_core::splits::load_splits_file;
 use normie_core::store::Store;
 use normie_core::themes::ThemeType;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
@@ -98,6 +99,35 @@ pub fn run_smoke_suite() -> Result<(), String> {
     )
     .map_err(|e| format!("seed smoke store: {e}"))?;
 
+    // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
+    const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
+    let work_account_id = WORK_ACCOUNT_ID;
+    store
+        .with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO accounts(id, kind, email) VALUES (?1, 'fake', 'work@acme.com')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO vip(address) VALUES ('ceo@acme.com')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-1', 'Board update', 'CEO', 1699990000000, 'Please review', 1, 1, 1, 0, 0, 'ceo@acme.com', '[]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed second smoke account: {e}"))?;
+
     let expected_rows = store
         .unified_inbox(100)
         .map_err(|e| format!("query smoke inbox: {e}"))?;
@@ -110,9 +140,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
+    let splits_path = tmp.dir.join("splits.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
+    let init_splits_path = splits_path.clone();
     let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
@@ -136,13 +168,23 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 init_themes_dir,
             )
             .expect("load NormieApp from seeded store")
-            .with_accounts(vec![Account {
-                id: fake_account_id.to_string(),
-                kind: AccountKind::Fake,
-                email: "me@example.com".to_string(),
-                status: AccountStatus::NeedsSignIn,
-                identities: Vec::new(),
-            }])
+            .with_accounts(vec![
+                Account {
+                    id: fake_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::NeedsSignIn,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: work_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "work@acme.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
         })
@@ -422,8 +464,108 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     send_key(&mut rt, Key::Escape);
 
+    // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
+    if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
+        return Err("missing split-tab-inbox or account-filter-bar".to_string());
+    }
+    let inbox_count = rt.state.rows.len();
+    rt.try_click("split-tab-newsletters")
+        .map_err(|e| format!("click split-tab-newsletters: {e}"))?;
+    if rt.state.active_split_id != "newsletters" || rt.state.rows.len() >= inbox_count {
+        return Err("clicking Newsletters Split tab must filter Unified Inbox".to_string());
+    }
+    send_text(&mut rt, "[");
+    if rt.state.active_split_id != "other" {
+        return Err(format!(
+            "expected '[' to step back to 'other', got {}",
+            rt.state.active_split_id
+        ));
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("click split-tab-inbox: {e}"))?;
+
+    // Account filter bar narrows Unified Inbox and updates Split unread counts immediately.
+    rt.try_click(&format!("account-filter-{work_account_id}"))
+        .map_err(|e| format!("click account filter pill: {e}"))?;
+    if rt.state.account_filter.as_deref() != Some(work_account_id) || rt.state.rows.len() != 2 {
+        return Err(
+            "Account filter pill must narrow Unified Inbox to the selected Account".to_string(),
+        );
+    }
+    if rt
+        .state
+        .split_summaries()
+        .get("inbox")
+        .map(|s| s.unread_count)
+        != Some(1)
+    {
+        return Err("Split unread count did not update when Account filter narrowed".to_string());
+    }
+    send_text(&mut rt, "0");
+    if rt.state.account_filter.is_some() || rt.state.rows.len() != inbox_count {
+        return Err("pressing '0' must restore All Accounts filter".to_string());
+    }
+
+    // Overflow fitting moves extra Split tabs into More when viewport narrows.
+    rt.set_viewport((460.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("split-more-btn").is_none() {
+        return Err("narrow viewport must show More Splits overflow button".to_string());
+    }
+    rt.set_viewport((1280.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+
+    // Create and reorder a custom Split in Settings -> Splits and verify live tab bar update.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Splits: {e}"))?;
+    rt.try_click("settings-tab-splits")
+        .map_err(|e| format!("open Splits settings tab: {e}"))?;
+    rt.try_click("split-form-name")
+        .map_err(|e| format!("focus split-form-name: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-label")
+        .map_err(|e| format!("focus split-form-label: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-save")
+        .map_err(|e| format!("save new Split: {e}"))?;
+    if rt.find("split-row-receipts").is_none() {
+        return Err("created 'receipts' Split missing from Settings Splits list".to_string());
+    }
+    let idx_before = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry".to_string())?;
+    rt.try_click("split-up-receipts")
+        .map_err(|e| format!("reorder receipts Split up: {e}"))?;
+    let idx_after = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry after move".to_string())?;
+    if idx_after != idx_before - 1 {
+        return Err("reordering Split up did not move entry".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.find("split-tab-receipts").is_none() {
+        return Err("newly created Split tab must appear live in header tab bar".to_string());
+    }
+
+    let persisted_split_accounts = rt.state.split_accounts();
+
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
+
+    let persisted_splits = load_splits_file(&splits_path, &persisted_split_accounts);
+    if !persisted_splits.splits.iter().any(|s| s.id == "receipts") {
+        return Err("splits.json did not persist newly created 'receipts' Split".to_string());
+    }
 
     let persisted_settings = load_settings_or_default(&settings_path);
     if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {

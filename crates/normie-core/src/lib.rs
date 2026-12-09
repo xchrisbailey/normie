@@ -5,6 +5,7 @@ pub mod fake;
 pub mod keymap;
 pub mod paths;
 pub mod safe_storage;
+pub mod splits;
 pub mod store;
 pub mod themes;
 pub mod watcher;
