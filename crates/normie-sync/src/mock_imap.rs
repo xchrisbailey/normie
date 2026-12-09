@@ -269,6 +269,13 @@ impl MockImapServer {
         self.state.lock().await.rejected_error = error;
     }
 
+    /// Configures expected username and password for `LOGIN` checks.
+    pub async fn set_expected_credentials(&self, user: Option<String>, password: Option<String>) {
+        let mut st = self.state.lock().await;
+        st.expected_user = user;
+        st.expected_password = password;
+    }
+
     /// Forces the next `SELECT`/`EXAMINE` command to fail with `NO`.
     pub async fn fail_next_select(&self, reason: Option<String>) {
         self.state.lock().await.fail_next_select = reason;
@@ -576,6 +583,28 @@ async fn handle_connection(
                     writer
                         .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] {err}\r\n").as_bytes())
                         .await?;
+                } else if st.expected_user.is_some() || st.expected_password.is_some() {
+                    let parsed = parse_login_args(args);
+                    let user_ok = match (&st.expected_user, &parsed) {
+                        (Some(exp), Some((got, _))) => got == exp,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    let pass_ok = match (&st.expected_password, &parsed) {
+                        (Some(exp), Some((_, got))) => got == exp,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if user_ok && pass_ok {
+                        let caps = st.capabilities.join(" ");
+                        writer
+                            .write_all(format!("{tag} OK [CAPABILITY {caps}] Logged in\r\n").as_bytes())
+                            .await?;
+                    } else {
+                        writer
+                            .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").as_bytes())
+                            .await?;
+                    }
                 } else {
                     let caps = st.capabilities.join(" ");
                     writer
@@ -1425,6 +1454,40 @@ fn format_label(label: &str) -> String {
     } else {
         format!("\"{}\"", escape_quoted(label))
     }
+}
+
+fn parse_imap_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                if let Some((_, next_ch)) = chars.next() {
+                    out.push(next_ch);
+                }
+            } else if ch == '"' {
+                return Some((out, &rest[idx + 1..]));
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        Some((trimmed[..end].to_string(), &trimmed[end..]))
+    }
+}
+
+fn parse_login_args(args: &str) -> Option<(String, String)> {
+    let (user, rest) = parse_imap_token(args)?;
+    let (pass, _) = parse_imap_token(rest)?;
+    Some((user, pass))
 }
 
 fn parse_select_args(args: &str) -> (String, bool) {

@@ -1,3 +1,4 @@
+pub mod add_account;
 pub mod composer;
 pub mod inbox;
 pub mod key_help;

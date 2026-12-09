@@ -392,6 +392,40 @@ impl Store {
         })
     }
 
+    /// Removes all local SQLite state for `account_id` (matching `Store.removeAccount` in `store.ts`).
+    pub fn remove_account(&self, account_id: &str) -> Result<(), StoreError> {
+        let account_id = account_id.to_string();
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM bodies WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+                params![account_id],
+            )?;
+            for table in [
+                "threads",
+                "messages",
+                "mailboxes",
+                "pending_changes",
+                "muted_threads",
+                "outbox",
+                "drafts",
+                "draft_deletions",
+                "thread_refs",
+                "identities",
+                "snoozes",
+                "reminders",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?1"),
+                    params![account_id],
+                )?;
+            }
+            tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Returns the `Unified Inbox` `Thread`s across all `Account`s, newest first.
     ///
     /// Matches `Store.rows('inbox', limit)` in `src/core/store.ts`: merges `in_inbox = 1`,
