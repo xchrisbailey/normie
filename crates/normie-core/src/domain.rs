@@ -248,6 +248,15 @@ pub struct PendingChange {
     pub attempts: i64,
 }
 
+/// Available `Label`s for an [`Account`]: multi-label tags on Gmail, or folder destinations on folder-only servers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSet {
+    /// `true` on folder-only servers where applying a `Label` moves the `Thread` (at most one `Label`).
+    pub moves: bool,
+    pub names: Vec<String>,
+}
+
 /// Counts of pending triage/outbox operations and those waiting after at least one server error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PendingStatus {
@@ -313,9 +322,8 @@ fn is_valid_email_addr(addr: &str) -> bool {
     if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return false;
     }
-    let bad = |c: char| {
-        c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | ':' | '"')
-    };
+    let bad =
+        |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | ':' | '"');
     if local.chars().any(bad) || domain.chars().any(bad) {
         return false;
     }

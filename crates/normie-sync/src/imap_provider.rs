@@ -265,6 +265,7 @@ pub struct ImapProvider {
     session: Option<Session<ImapStream>>,
     caps: Caps,
     has_special_use: bool,
+    has_uidplus: bool,
     selected_mailbox: Option<String>,
 }
 
@@ -278,6 +279,7 @@ impl ImapProvider {
                 ..Caps::default()
             },
             has_special_use: false,
+            has_uidplus: false,
             selected_mailbox: None,
         }
     }
@@ -381,6 +383,7 @@ impl AsyncMailProvider for ImapProvider {
             saves_sent: self.config.saves_sent,
         };
         self.has_special_use = server_caps.has_str("SPECIAL-USE") || server_caps.has_str("XLIST");
+        self.has_uidplus = server_caps.has_str("UIDPLUS");
         self.selected_mailbox = None;
         self.session = Some(session);
         Ok(())
@@ -671,36 +674,88 @@ impl AsyncMailProvider for ImapProvider {
         let uid_set = join_uids(uids);
         let encoded_dest = encode_utf7_imap(destination.to_string());
         let move_cap = self.caps.move_cap;
-        let session = self.session_mut()?;
+        let has_uidplus = self.has_uidplus;
 
-        let copy_uid = if move_cap {
-            session
-                .uid_mv(&uid_set, &encoded_dest)
-                .await
-                .map_err(map_imap_err)?
-        } else {
-            let copied = session
-                .uid_copy(&uid_set, &encoded_dest)
+        // Collect Message-IDs before moving so we can still resolve destination UIDs if COPYUID is absent.
+        let mut msg_ids: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        {
+            let session = self.session_mut()?;
+            let stream = session
+                .uid_fetch(&uid_set, "(UID ENVELOPE)")
                 .await
                 .map_err(map_imap_err)?;
-            session
-                .run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
-                .await
-                .map_err(map_imap_err)?;
-            let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
-            let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
-            copied
+            let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+            for f in fetches {
+                if let Some(uid) = f.uid
+                    && let Some(mid) = f
+                        .envelope()
+                        .and_then(|e| e.message_id.as_deref())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .and_then(|s| normalize_envelope_message_ids(s).into_iter().next())
+                {
+                    msg_ids.insert(uid, mid);
+                }
+            }
+        }
+
+        let copy_uid = {
+            let session = self.session_mut()?;
+            if move_cap {
+                session
+                    .uid_mv(&uid_set, &encoded_dest)
+                    .await
+                    .map_err(map_imap_err)?
+            } else {
+                let copied = session
+                    .uid_copy(&uid_set, &encoded_dest)
+                    .await
+                    .map_err(map_imap_err)?;
+                session
+                    .run_command_and_check_ok(format!(
+                        "UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"
+                    ))
+                    .await
+                    .map_err(map_imap_err)?;
+                if has_uidplus {
+                    let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
+                    let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
+                } else {
+                    let exp = session.expunge().await.map_err(map_imap_err)?;
+                    let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
+                }
+                copied
+            }
         };
 
-        if let Some(cu) = copy_uid {
+        let mut out = if let Some(cu) = copy_uid {
             let map: std::collections::HashMap<u32, u32> = cu.uid_map().into_iter().collect();
-            Ok(uids
-                .iter()
+            uids.iter()
                 .map(|u| map.get(u).copied().unwrap_or(0))
-                .collect())
+                .collect()
         } else {
-            Ok(vec![0; uids.len()])
+            vec![0; uids.len()]
+        };
+
+        if out.contains(&0) && !msg_ids.is_empty() {
+            self.open_mailbox(destination, false).await?;
+            let session = self.session_mut()?;
+            for (idx, &src_uid) in uids.iter().enumerate() {
+                if out[idx] != 0 {
+                    continue;
+                }
+                if let Some(mid) = msg_ids.get(&src_uid) {
+                    let escaped = mid.replace('\\', "\\\\").replace('"', "\\\"");
+                    let query = format!("HEADER Message-ID \"{escaped}\"");
+                    if let Ok(found) = session.uid_search(&query).await
+                        && let Some(max_uid) = found.into_iter().max()
+                    {
+                        out[idx] = max_uid;
+                    }
+                }
+            }
         }
+
+        Ok(out)
     }
 
     async fn append(
@@ -837,6 +892,25 @@ fn role_of(path: &str, attrs: &[NameAttribute<'_>], has_special_use: bool) -> Op
             NameAttribute::Junk => Some(MailboxRole::Junk),
             NameAttribute::Sent => Some(MailboxRole::Sent),
             NameAttribute::Trash => Some(MailboxRole::Trash),
+            NameAttribute::Extension(ext) => {
+                if ext.eq_ignore_ascii_case("\\All") {
+                    Some(MailboxRole::All)
+                } else if ext.eq_ignore_ascii_case("\\Archive") {
+                    Some(MailboxRole::Archive)
+                } else if ext.eq_ignore_ascii_case("\\Drafts") {
+                    Some(MailboxRole::Drafts)
+                } else if ext.eq_ignore_ascii_case("\\Flagged") {
+                    Some(MailboxRole::Flagged)
+                } else if ext.eq_ignore_ascii_case("\\Junk") {
+                    Some(MailboxRole::Junk)
+                } else if ext.eq_ignore_ascii_case("\\Sent") {
+                    Some(MailboxRole::Sent)
+                } else if ext.eq_ignore_ascii_case("\\Trash") {
+                    Some(MailboxRole::Trash)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if role.is_some() {
@@ -844,21 +918,25 @@ fn role_of(path: &str, attrs: &[NameAttribute<'_>], has_special_use: bool) -> Op
         }
     }
     if !has_special_use {
+        let leaf = path
+            .rsplit(['/', '.'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
         let lower = path.to_ascii_lowercase();
-        if lower == "sent" || lower == "sent messages" || lower == "sent items" {
-            return Some(MailboxRole::Sent);
-        }
-        if lower == "drafts" {
-            return Some(MailboxRole::Drafts);
-        }
-        if lower == "archive" {
-            return Some(MailboxRole::Archive);
-        }
-        if lower == "trash" || lower == "deleted messages" || lower == "deleted items" {
-            return Some(MailboxRole::Trash);
-        }
-        if lower == "junk" || lower == "spam" {
-            return Some(MailboxRole::Junk);
+        for name in [lower.as_str(), leaf.as_str()] {
+            match name {
+                "sent" | "sent messages" | "sent items" | "sent mail" => {
+                    return Some(MailboxRole::Sent);
+                }
+                "drafts" => return Some(MailboxRole::Drafts),
+                "archive" | "archives" => return Some(MailboxRole::Archive),
+                "trash" | "deleted messages" | "deleted items" | "deleted" | "bin" => {
+                    return Some(MailboxRole::Trash);
+                }
+                "junk" | "spam" => return Some(MailboxRole::Junk),
+                _ => {}
+            }
         }
     }
     None
@@ -944,6 +1022,33 @@ fn parse_rfc2822_date_ms(bytes: &[u8]) -> Option<i64> {
     mail_parser::DateTime::parse_rfc822(s).map(|dt| dt.to_timestamp() * 1000)
 }
 
+fn normalize_envelope_message_ids(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+            out.push(format!("<{inner}>"));
+        }
+        rest = &after[end + 1..];
+    }
+    if out.is_empty() {
+        let bare = trimmed.trim_matches(|c| c == '<' || c == '>').trim();
+        if !bare.is_empty() {
+            out.push(format!("<{bare}>"));
+        }
+    }
+    out
+}
+
 fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> RemoteHeader {
     let uid = fetch.uid.unwrap_or(0);
     let remote_id = if gmail {
@@ -976,15 +1081,13 @@ fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> Remote
     let message_id = env
         .and_then(|e| e.message_id.as_deref())
         .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let in_reply_to = env
+        .and_then(|s| normalize_envelope_message_ids(s).into_iter().next());
+    let in_reply_to_ids = env
         .and_then(|e| e.in_reply_to.as_deref())
         .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(normalize_envelope_message_ids)
+        .unwrap_or_default();
+    let in_reply_to = in_reply_to_ids.first().cloned();
     let date = env
         .and_then(|e| e.date.as_deref())
         .and_then(parse_rfc2822_date_ms)
@@ -1006,9 +1109,15 @@ fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> Remote
     let references = if gmail {
         None
     } else {
-        header_bytes
+        let mut refs = header_bytes
             .map(references_from_headers)
-            .filter(|v| !v.is_empty())
+            .unwrap_or_default();
+        for extra in in_reply_to_ids.into_iter().skip(1) {
+            if !refs.contains(&extra) {
+                refs.push(extra);
+            }
+        }
+        if refs.is_empty() { None } else { Some(refs) }
     };
     let is_list = header_bytes.map(is_list_headers);
 

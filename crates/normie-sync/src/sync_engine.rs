@@ -209,11 +209,26 @@ impl SyncEngine {
         if exists {
             return Ok(());
         }
-        let boxes = {
+        let (mut boxes, caps) = {
             let mut prov = self.provider.lock().await;
             prov.create_mailbox(path).await?;
-            prov.list_mailboxes().await?
+            let boxes = prov.list_mailboxes().await?;
+            let caps = prov.caps();
+            (boxes, caps)
         };
+        if !caps.labels {
+            if path.eq_ignore_ascii_case("Archive")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Archive))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Archive);
+            } else if path.eq_ignore_ascii_case("Trash")
+                && !boxes.iter().any(|m| m.role == Some(MailboxRole::Trash))
+                && let Some(mb) = boxes.iter_mut().find(|m| m.path == path)
+            {
+                mb.role = Some(MailboxRole::Trash);
+            }
+        }
         self.store
             .set_mailboxes(&self.cfg.account_id, &boxes)
             .map_err(|e| SyncError::Other(e.to_string()))?;
@@ -324,7 +339,10 @@ impl SyncEngine {
         Ok(outcome)
     }
 
-    async fn synced_mailboxes(&self) -> Vec<String> {
+    /// Returns the mailboxes kept in sync for this `Account`.
+    ///
+    /// Gmail syncs `All Mail`; folder-only servers sync `Inbox`, `Sent`, `Archive`, `Trash`, and `Snoozed`.
+    pub async fn synced_mailboxes(&self) -> Vec<String> {
         let meta = self.state.lock().await;
         let Some(ref primary) = meta.primary else {
             return Vec::new();

@@ -2,9 +2,10 @@
 
 use crate::domain::{
     AccountId, AccountKind, Address, AttachmentInfo, ChangeResult, FLAGGED_FLAG, FlagChange,
-    INBOX_LABEL, Mailbox, MailboxRole, MessageEdit, OutboxItem, OutboxState, OutgoingMessage,
-    PendingChange, PendingStatus, RemoteHeader, RowTags, SEEN_FLAG, SNOOZED_LABEL, SyncState,
-    TRASH_LABEL, ThreadAction, ThreadMessage, ThreadRow, parse_thread_key, thread_row_key,
+    INBOX_LABEL, LabelSet, Mailbox, MailboxRole, MessageEdit, OutboxItem, OutboxState,
+    OutgoingMessage, PendingChange, PendingStatus, RemoteHeader, RowTags, SEEN_FLAG, SNOOZED_LABEL,
+    SyncState, TRASH_LABEL, ThreadAction, ThreadMessage, ThreadRow, parse_thread_key,
+    thread_row_key,
 };
 use crate::mime::{
     AttachmentContent, ParsedBody, extract_attachment_content, parse_message_body,
@@ -12,7 +13,7 @@ use crate::mime::{
 };
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -572,6 +573,21 @@ impl Store {
                 return Ok(inverse.map(|_| c.account_id));
             }
             let tx = conn.transaction()?;
+            let edit: MessageEdit = serde_json::from_str(&c.edit_json).unwrap_or_default();
+            if let (Some(dest), Some(res)) = (edit.move_to.as_deref(), result.as_ref())
+                && let Some(moved_uids) = res.moved_uids.as_deref()
+            {
+                let orig_uids: Vec<u32> = serde_json::from_str(&c.uids_json).unwrap_or_default();
+                relocate_moved_messages(
+                    &tx,
+                    &c.account_id,
+                    &c.thread_key,
+                    &c.mailbox,
+                    &orig_uids,
+                    dest,
+                    moved_uids,
+                )?;
+            }
             tx.execute(
                 "UPDATE pending_changes SET state = 'applied', last_error = NULL, result_json = ?1 WHERE id = ?2",
                 params![result_json, id],
@@ -960,6 +976,12 @@ impl Store {
             })?;
             rows.collect()
         })
+    }
+
+    /// Lists available `Label`s for `account_id` (multi-label tags on Gmail; folder destinations elsewhere).
+    pub fn labels(&self, account_id: &str) -> Result<LabelSet, StoreError> {
+        let account_id = account_id.to_string();
+        self.with_reader(move |conn| query_labels(conn, &account_id))
     }
 
     /// Returns the stored [`SyncState`] for `(account_id, path)`, if synced at least once.
@@ -1546,13 +1568,44 @@ fn note_contacts(
     Ok(())
 }
 
+fn extract_message_ids(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+            out.push(format!("<{inner}>"));
+        }
+        rest = &after[end + 1..];
+    }
+    if out.is_empty() {
+        let bare = trimmed.trim_matches(|c| c == '<' || c == '>').trim();
+        if !bare.is_empty() {
+            out.push(format!("<{bare}>"));
+        }
+    }
+    out
+}
+
 fn merge_threads(
     conn: &Connection,
     account_id: &str,
     from_key: &str,
     into_key: &str,
     touched: &mut BTreeSet<String>,
+    merges: &mut HashMap<String, String>,
 ) -> rusqlite::Result<()> {
+    if from_key == into_key {
+        return Ok(());
+    }
     for table in ["messages", "thread_refs", "pending_changes"] {
         let sql =
             format!("UPDATE {table} SET thread_key = ?1 WHERE account_id = ?2 AND thread_key = ?3");
@@ -1568,8 +1621,27 @@ fn merge_threads(
             params![account_id, into_key],
         )?;
     }
+    if let Some((wake_at, change_ids_json)) = conn
+        .query_row(
+            "SELECT wake_at, change_ids_json FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+            params![account_id, from_key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "DELETE FROM snoozes WHERE account_id = ?1 AND thread_key = ?2",
+            params![account_id, from_key],
+        )?;
+        conn.execute(
+            "INSERT INTO snoozes(account_id, thread_key, wake_at, change_ids_json)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![account_id, into_key, wake_at, change_ids_json],
+        )?;
+    }
     touched.insert(from_key.to_string());
     touched.insert(into_key.to_string());
+    merges.insert(from_key.to_string(), into_key.to_string());
     Ok(())
 }
 
@@ -1578,25 +1650,27 @@ fn local_thread(
     account_id: &str,
     header: &RemoteHeader,
     touched: &mut BTreeSet<String>,
+    merges: &mut HashMap<String, String>,
 ) -> rusqlite::Result<String> {
     let mut ids: Vec<String> = Vec::new();
     let mut seen_id = HashSet::new();
-    if let Some(refs) = &header.references {
-        for r in refs {
-            if seen_id.insert(r.clone()) {
-                ids.push(r.clone());
+    let mut push_raw = |raw: &str| {
+        for id in extract_message_ids(raw) {
+            if seen_id.insert(id.clone()) {
+                ids.push(id);
             }
         }
+    };
+    if let Some(refs) = &header.references {
+        for r in refs {
+            push_raw(r);
+        }
     }
-    if let Some(irt) = &header.in_reply_to
-        && seen_id.insert(irt.clone())
-    {
-        ids.push(irt.clone());
+    if let Some(irt) = &header.in_reply_to {
+        push_raw(irt);
     }
-    if let Some(mid) = &header.message_id
-        && seen_id.insert(mid.clone())
-    {
-        ids.push(mid.clone());
+    if let Some(mid) = &header.message_id {
+        push_raw(mid);
     }
     let Some(first) = ids.first().cloned() else {
         return Ok(header.remote_id.clone());
@@ -1621,7 +1695,7 @@ fn local_thread(
 
     let key = known.first().cloned().unwrap_or(first);
     for other in known.iter().skip(1) {
-        merge_threads(conn, account_id, other, &key, touched)?;
+        merge_threads(conn, account_id, other, &key, touched, merges)?;
     }
 
     let mut put = conn.prepare_cached(
@@ -1744,7 +1818,9 @@ fn refresh_thread(
         let rows = stmt.query_map(params![account_id, thread_key], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<String>>>()?
     } else {
-        Vec::new()
+        folder_thread_label(conn, account_id, thread_key)?
+            .into_iter()
+            .collect()
     };
     let labels_json = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
     let in_inbox_i = in_inbox.unwrap_or(0);
@@ -1818,6 +1894,7 @@ fn apply_changes_tx(
     let mut touched = BTreeSet::new();
     let mut arrived = BTreeSet::new();
     let mut news = BTreeSet::new();
+    let mut merges: HashMap<String, String> = HashMap::new();
     let mut inbox_changed = false;
 
     let tx = conn.transaction()?;
@@ -1860,7 +1937,7 @@ fn apply_changes_tx(
         }
         let thread_key = match &h.thread_id {
             Some(tid) => tid.clone(),
-            None => local_thread(&tx, account_id, h, &mut touched)?,
+            None => local_thread(&tx, account_id, h, &mut touched, &mut merges)?,
         };
         if old.is_none() {
             arrived.insert(thread_key.clone());
@@ -2042,8 +2119,22 @@ fn apply_changes_tx(
         }
     }
 
+    let resolve_merged = |mut k: String| -> String {
+        let mut hops = 0;
+        while let Some(next) = merges.get(&k) {
+            if next == &k || hops >= merges.len() {
+                break;
+            }
+            k = next.clone();
+            hops += 1;
+        }
+        k
+    };
+    let resolved_news: BTreeSet<String> = news.into_iter().map(&resolve_merged).collect();
+    let resolved_arrived: BTreeSet<String> = arrived.into_iter().map(&resolve_merged).collect();
+
     let mut arrived_threads = Vec::new();
-    for key in &news {
+    for key in &resolved_news {
         let in_inbox_now: i64 = tx
             .query_row(
                 "SELECT in_inbox FROM threads WHERE account_id = ?1 AND thread_key = ?2",
@@ -2066,7 +2157,7 @@ fn apply_changes_tx(
     }
 
     let mut replay_needed = false;
-    for key in &arrived {
+    for key in &resolved_arrived {
         let muted: bool = tx
             .query_row(
                 "SELECT 1 FROM muted_threads WHERE account_id = ?1 AND thread_key = ?2",
@@ -2576,15 +2667,23 @@ fn edit_messages_tx(
             .optional()?
             .flatten();
         let inbox = i64::from(dest_role.as_deref() == Some("inbox"));
+        let is_gmail = is_gmail_account(conn, account_id)?;
+        let dest_labels_json = if is_gmail {
+            None
+        } else {
+            Some(serde_json::to_string(&[dest]).unwrap_or_else(|_| "[]".to_string()))
+        };
         let mut stmt = conn.prepare_cached(
-            "UPDATE messages SET in_inbox = ?1
-             WHERE account_id = ?2 AND mailbox = ?3 AND uid = ?4
+            "UPDATE messages
+             SET in_inbox = ?1, labels_json = COALESCE(?2, labels_json)
+             WHERE account_id = ?3 AND mailbox = ?4 AND uid = ?5
              RETURNING thread_key",
         )?;
         for &uid in uids {
-            let rows = stmt.query_map(params![inbox, account_id, mailbox, uid as i64], |r| {
-                r.get::<_, String>(0)
-            })?;
+            let rows = stmt.query_map(
+                params![inbox, dest_labels_json, account_id, mailbox, uid as i64],
+                |r| r.get::<_, String>(0),
+            )?;
             for res in rows {
                 let k = res?;
                 if seen_keys.insert(k.clone()) {
@@ -2605,13 +2704,15 @@ fn edit_messages_tx(
         .flatten();
     let is_inbox_mailbox = box_role.as_deref() == Some("inbox");
 
+    let labels_touched = edit.add_labels.is_some() || edit.remove_labels.is_some();
+
     let mut get_stmt = conn.prepare_cached(
         "SELECT flags_json, labels_json, thread_key FROM messages
          WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
     )?;
     let mut set_stmt = conn.prepare_cached(
         "UPDATE messages
-         SET flags_json = ?1, labels_json = ?2, unread = ?3, starred = ?4, in_inbox = ?5
+         SET flags_json = ?1, labels_json = ?2, unread = ?3, starred = ?4, in_inbox = COALESCE(?5, in_inbox)
          WHERE account_id = ?6 AND mailbox = ?7 AND uid = ?8",
     )?;
 
@@ -2638,7 +2739,8 @@ fn edit_messages_tx(
         );
         let unread = i64::from(!next_flags.iter().any(|f| f == SEEN_FLAG));
         let starred = i64::from(next_flags.iter().any(|f| f == FLAGGED_FLAG));
-        let in_inbox = i64::from(is_inbox_mailbox || next_labels.iter().any(|l| l == INBOX_LABEL));
+        let in_inbox = labels_touched
+            .then(|| i64::from(is_inbox_mailbox || next_labels.iter().any(|l| l == INBOX_LABEL)));
         set_stmt.execute(params![
             serde_json::to_string(&next_flags).unwrap_or_else(|_| "[]".to_string()),
             serde_json::to_string(&next_labels).unwrap_or_else(|_| "[]".to_string()),
@@ -2901,4 +3003,152 @@ fn revert_locally_tx(
         }
     }
     Ok(inbox_changed)
+}
+
+fn is_gmail_account(conn: &Connection, account_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM mailboxes WHERE account_id = ?1 AND role = 'all'",
+        params![account_id],
+        |_| Ok(true),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(false))
+}
+
+fn is_user_label_folder(path: &str, role: Option<&str>) -> bool {
+    role.is_none()
+        && !path.eq_ignore_ascii_case("INBOX")
+        && path != SNOOZED_LABEL
+        && !path.starts_with("[Gmail]/")
+        && !path.starts_with("[Google Mail]/")
+}
+
+fn query_labels(conn: &Connection, account_id: &str) -> rusqlite::Result<LabelSet> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT path, role FROM mailboxes WHERE account_id = ?1 ORDER BY path COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map(params![account_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let boxes: Vec<(String, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
+    if boxes.is_empty() {
+        return Ok(LabelSet {
+            moves: false,
+            names: Vec::new(),
+        });
+    }
+    let moves = !boxes.iter().any(|(_, role)| role.as_deref() == Some("all"));
+    let names = boxes
+        .into_iter()
+        .filter(|(path, role)| is_user_label_folder(path, role.as_deref()))
+        .map(|(path, _)| path)
+        .collect();
+    Ok(LabelSet { moves, names })
+}
+
+fn folder_thread_label(
+    conn: &Connection,
+    account_id: &str,
+    thread_key: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut role_stmt =
+        conn.prepare_cached("SELECT path, role FROM mailboxes WHERE account_id = ?1")?;
+    let roles: HashMap<String, Option<String>> = role_stmt
+        .query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut msg_stmt = conn.prepare_cached(
+        "SELECT labels_json, mailbox FROM messages
+         WHERE account_id = ?1 AND thread_key = ?2
+         ORDER BY date DESC, id DESC",
+    )?;
+    let rows = msg_stmt.query_map(params![account_id, thread_key], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (labels_json, mailbox) = row?;
+        let candidates: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+        let folder = candidates.into_iter().next().unwrap_or(mailbox);
+        let role = roles.get(&folder).and_then(|r| r.as_deref());
+        if is_user_label_folder(&folder, role) {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
+}
+
+fn relocate_moved_messages(
+    tx: &Connection,
+    account_id: &str,
+    thread_key: &str,
+    src_mailbox: &str,
+    orig_uids: &[u32],
+    dest: &str,
+    moved_uids: &[u32],
+) -> rusqlite::Result<()> {
+    let is_gmail = is_gmail_account(tx, account_id)?;
+    let dest_in_inbox = i64::from(
+        tx.query_row(
+            "SELECT role FROM mailboxes WHERE account_id = ?1 AND path = ?2",
+            params![account_id, dest],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .as_deref()
+            == Some("inbox"),
+    );
+    let dest_labels_json = if is_gmail {
+        None
+    } else {
+        Some(serde_json::to_string(&[dest]).unwrap_or_else(|_| "[]".to_string()))
+    };
+    for (&old_uid, &new_uid) in orig_uids.iter().zip(moved_uids.iter()) {
+        if new_uid == 0 {
+            continue;
+        }
+        let dest_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
+                params![account_id, dest, new_uid as i64],
+                |r| r.get::<_, i64>(0),
+            )?
+            != 0;
+        if dest_exists {
+            tx.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+                params![account_id, src_mailbox, old_uid as i64],
+            )?;
+        } else {
+            let new_remote_id = if is_gmail {
+                None
+            } else {
+                Some(format!("{dest}:{new_uid}"))
+            };
+            tx.execute(
+                "UPDATE messages
+                 SET mailbox = ?1,
+                     uid = ?2,
+                     remote_id = COALESCE(?3, remote_id),
+                     labels_json = COALESCE(?4, labels_json),
+                     in_inbox = ?5
+                 WHERE account_id = ?6 AND mailbox = ?7 AND uid = ?8",
+                params![
+                    dest,
+                    new_uid as i64,
+                    new_remote_id,
+                    dest_labels_json,
+                    dest_in_inbox,
+                    account_id,
+                    src_mailbox,
+                    old_uid as i64,
+                ],
+            )?;
+        }
+    }
+    let mine = my_addresses(tx)?;
+    let _ = refresh_thread(tx, account_id, thread_key, &mine)?;
+    Ok(())
 }
