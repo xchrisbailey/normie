@@ -9,6 +9,7 @@ use crate::ui::palette::{self, PaletteState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
 use crate::ui::{inbox, key_help, reader};
+use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
 use normie_core::config::{
     Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
 };
@@ -267,6 +268,11 @@ pub struct NormieApp {
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    pub updater: Updater,
+    pub update_state: UpdateState,
+    pub update_note: Option<String>,
+    pub update_history: Vec<UpdateState>,
+    pub last_opened_url: Option<String>,
     started_at: Instant,
 }
 
@@ -367,6 +373,11 @@ impl NormieApp {
             reader: None,
             reader_host: ReaderHost::new(),
             app_handle: None,
+            updater: Updater::new(UpdaterConfig::from_env()),
+            update_state: UpdateState::Idle,
+            update_note: None,
+            update_history: Vec::new(),
+            last_opened_url: None,
             started_at: Instant::now(),
         };
         app.recompute_visible_rows();
@@ -475,6 +486,108 @@ impl NormieApp {
             });
         }));
         self.sync_native_color_scheme();
+    }
+
+    /// Overrides the self-updater engine (used in tests and smoke harnesses).
+    pub fn with_updater(mut self, updater: Updater) -> Self {
+        self.update_state = updater.state();
+        self.updater = updater;
+        self
+    }
+
+    /// Applies an [`UpdateState`] transition to UI state and updates the quiet status note.
+    pub fn apply_update_state(&mut self, next: UpdateState, explicit: bool) {
+        let current_version = self.updater.config().current_version.clone();
+        self.update_note = match &next {
+            UpdateState::Idle => {
+                if explicit {
+                    Some(update_note(&next, &current_version))
+                } else {
+                    None
+                }
+            }
+            _ => Some(update_note(&next, &current_version)),
+        };
+        self.update_state = next.clone();
+        self.update_history.push(next);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Triggers an update check (async via `AppHandle` in GUI runs, synchronous in headless/test runs).
+    pub fn check_for_updates(&mut self, _tx: Option<&mut Tx>) {
+        if matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
+            let current_version = self.updater.config().current_version.clone();
+            self.update_note = Some(update_note(&self.update_state, &current_version));
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            self.update_note = Some("Checking for updates…".to_string());
+            self.version = self.version.wrapping_add(1);
+            return;
+        }
+
+        if let Some(handle) = self.app_handle.clone() {
+            self.apply_update_state(UpdateState::Checking, true);
+            self.updater.spawn_check(move |state| {
+                handle.update(move |app, _tx| {
+                    app.apply_update_state(state, true);
+                });
+            });
+        } else {
+            let mut states = Vec::new();
+            self.updater.check_now_blocking(|s| states.push(s));
+            for state in states {
+                self.apply_update_state(state, true);
+            }
+        }
+    }
+
+    /// Installs and relaunches when ready, or opens the browser download URL on `ManualDownload`.
+    pub fn install_or_download_update(&mut self, tx: Option<&mut Tx>) -> bool {
+        match self.update_state.clone() {
+            UpdateState::ReadyToRestart { .. } => match self.updater.install_and_relaunch() {
+                Ok(()) => {
+                    if let Some(tx) = tx {
+                        tx.quit();
+                    }
+                    if let Some(ref handle) = self.app_handle {
+                        handle.quit();
+                    }
+                    true
+                }
+                Err(err) => {
+                    self.apply_update_state(
+                        UpdateState::Error {
+                            message: err.to_string(),
+                        },
+                        true,
+                    );
+                    false
+                }
+            },
+            UpdateState::ManualDownload { url, .. } => {
+                self.last_opened_url = Some(url.clone());
+                if let Some(tx) = tx {
+                    let _ = tx.open_url(&url);
+                } else {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg(&url)
+                        .spawn();
+                }
+                true
+            }
+            _ => {
+                self.update_note = Some(
+                    "No update is ready to install. Check for Updates looks for one.".to_string(),
+                );
+                self.version = self.version.wrapping_add(1);
+                false
+            }
+        }
     }
 
     /// Refreshes the open Reader if a background prefetch completed for its active `Thread`.
