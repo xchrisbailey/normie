@@ -1,4 +1,5 @@
 pub mod app;
+pub mod attachments;
 pub mod commands;
 pub mod credentials;
 pub mod reader;

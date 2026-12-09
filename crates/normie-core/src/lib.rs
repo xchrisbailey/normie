@@ -3,6 +3,7 @@ pub mod credentials;
 pub mod domain;
 pub mod fake;
 pub mod keymap;
+pub mod mime;
 pub mod paths;
 pub mod reader_cache;
 pub mod safe_storage;

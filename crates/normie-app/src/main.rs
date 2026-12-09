@@ -82,7 +82,9 @@ fn main() -> ExitCode {
                 eprintln!("normie: failed to seed fake mailbox: {err}");
                 return ExitCode::FAILURE;
             }
-            providers.push(Box::new(FakeMailProvider::gmail("me@example.com")));
+            providers.push(Box::new(
+                FakeMailProvider::gmail("me@example.com").with_account_id("fake:me@example.com"),
+            ));
             let accounts = vec![Account {
                 id: "fake:me@example.com".to_string(),
                 kind: AccountKind::Fake,

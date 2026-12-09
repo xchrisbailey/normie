@@ -3,5 +3,5 @@
 pub mod actor;
 pub mod migrations;
 
-pub use actor::{Store, StoreConfig, StoreError, StoreStats};
+pub use actor::{MessageLocator, Store, StoreConfig, StoreError, StoreStats};
 pub use migrations::{MIGRATIONS, SchemaError, apply_migrations};

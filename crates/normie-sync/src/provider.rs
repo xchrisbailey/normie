@@ -3,6 +3,7 @@
 use normie_core::domain::{
     Caps, ChangeSet, Mailbox, MailboxRole, MessageEdit, RawMessage, RemoteHeader, SyncState,
 };
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Errors returned by a [`MailProvider`].
@@ -33,6 +34,11 @@ pub struct ServerQuery {
 ///
 /// Differences between servers are expressed through [`Caps`] rather than separate provider code paths.
 pub trait MailProvider: Send + Sync {
+    /// Optional [`AccountId`](normie_core::domain::AccountId) bound to this provider instance.
+    fn account_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns the server's capability flags.
     fn caps(&self) -> Caps;
 
@@ -100,16 +106,19 @@ pub const ICLOUD_CAPS: Caps = Caps {
 /// In-memory [`MailProvider`] skeleton for tests and local fake accounts.
 #[derive(Debug, Clone)]
 pub struct FakeMailProvider {
+    account_id: Option<String>,
     caps: Caps,
     mailboxes: Vec<Mailbox>,
     connected: bool,
     email: String,
+    raw_messages: HashMap<(String, u32), Vec<u8>>,
 }
 
 impl FakeMailProvider {
     /// Creates a Gmail-shaped fake provider.
     pub fn gmail(email: impl Into<String>) -> Self {
         Self {
+            account_id: None,
             caps: GMAIL_CAPS,
             mailboxes: vec![
                 Mailbox {
@@ -131,12 +140,14 @@ impl FakeMailProvider {
             ],
             connected: false,
             email: email.into(),
+            raw_messages: HashMap::new(),
         }
     }
 
     /// Creates an iCloud-shaped fake provider.
     pub fn icloud(email: impl Into<String>) -> Self {
         Self {
+            account_id: None,
             caps: ICLOUD_CAPS,
             mailboxes: vec![
                 Mailbox {
@@ -162,7 +173,20 @@ impl FakeMailProvider {
             ],
             connected: false,
             email: email.into(),
+            raw_messages: HashMap::new(),
         }
+    }
+
+    /// Binds this provider to an explicit [`AccountId`](normie_core::domain::AccountId).
+    pub fn with_account_id(mut self, account_id: impl Into<String>) -> Self {
+        self.account_id = Some(account_id.into());
+        self
+    }
+
+    /// Registers raw RFC 5322 bytes served by [`MailProvider::fetch_bodies`].
+    pub fn with_raw_message(mut self, mailbox: impl Into<String>, uid: u32, raw: Vec<u8>) -> Self {
+        self.raw_messages.insert((mailbox.into(), uid), raw);
+        self
     }
 
     /// Returns the account email configured for this fake provider.
@@ -172,6 +196,10 @@ impl FakeMailProvider {
 }
 
 impl MailProvider for FakeMailProvider {
+    fn account_id(&self) -> Option<&str> {
+        self.account_id.as_deref()
+    }
+
     fn caps(&self) -> Caps {
         self.caps
     }
@@ -217,8 +245,18 @@ impl MailProvider for FakeMailProvider {
         Ok(Vec::new())
     }
 
-    fn fetch_bodies(&self, _mailbox: &str, _uids: &[u32]) -> Result<Vec<RawMessage>, SyncError> {
-        Ok(Vec::new())
+    fn fetch_bodies(&self, mailbox: &str, uids: &[u32]) -> Result<Vec<RawMessage>, SyncError> {
+        Ok(uids
+            .iter()
+            .filter_map(|uid| {
+                self.raw_messages
+                    .get(&(mailbox.to_string(), *uid))
+                    .map(|raw| RawMessage {
+                        uid: *uid,
+                        raw: raw.clone(),
+                    })
+            })
+            .collect())
     }
 
     fn edit(
