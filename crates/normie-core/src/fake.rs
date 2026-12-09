@@ -137,6 +137,20 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
             let remote_id = format!("gm-{uid}");
             let msg_id_header = format!("<fake-all-{uid}@normie.test>");
 
+            let topic_label = if topic_idx == 4 {
+                Some("Receipts")
+            } else if topic_idx == 1 || topic_idx == 6 {
+                Some("Travel")
+            } else {
+                None
+            };
+            let msg_labels_json = match topic_label {
+                Some(lbl) => {
+                    serde_json::to_string(&[INBOX_LABEL, lbl]).unwrap_or_else(|_| labels_json.clone())
+                }
+                None => labels_json.clone(),
+            };
+
             tx.execute(
                 "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
                  VALUES (?1, '[Gmail]/All Mail', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, 1, ?14, 0)",
@@ -151,7 +165,7 @@ pub fn seed_fake_store_if_empty(store: &Store, opts: FakeSeedOptions) -> Result<
                     to_json,
                     date,
                     flags_json,
-                    labels_json,
+                    msg_labels_json,
                     i64::from(unread),
                     snippet,
                     i64::from(starred),

@@ -731,7 +731,32 @@ impl Store {
                         "UPDATE pending_changes SET state = 'undone' WHERE id = ?1",
                         params![c.id],
                     )?;
-                    if let Some(inv) = inverse_change(&c, c.result_json.as_deref()) {
+                    if let Some(mut inv) = inverse_change(&c, c.result_json.as_deref()) {
+                        if inv.edit.move_to.is_some() {
+                            let has_exact: bool = inv.uids.iter().any(|&uid| {
+                                tx.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
+                                    params![c.account_id, inv.mailbox, uid as i64],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .unwrap_or(0)
+                                    != 0
+                            });
+                            if !has_exact {
+                                let mut stmt = tx.prepare_cached(
+                                    "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
+                                )?;
+                                let actual: Vec<u32> = stmt
+                                    .query_map(
+                                        params![c.account_id, c.thread_key, inv.mailbox],
+                                        |r| Ok(r.get::<_, i64>(0)? as u32),
+                                    )?
+                                    .collect::<rusqlite::Result<_>>()?;
+                                if !actual.is_empty() {
+                                    inv.uids = actual;
+                                }
+                            }
+                        }
                         queue_change_tx(
                             &tx,
                             &c.account_id,
@@ -1970,9 +1995,11 @@ fn refresh_thread(
     let labels: Vec<String> = if is_gmail {
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT j.value FROM messages m, json_each(m.labels_json) j
-             WHERE m.account_id = ?1 AND m.thread_key = ?2 AND substr(j.value, 1, 1) != '\\'",
+             WHERE m.account_id = ?1 AND m.thread_key = ?2 AND substr(j.value, 1, 1) != '\\' AND j.value != ?3",
         )?;
-        let rows = stmt.query_map(params![account_id, thread_key], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![account_id, thread_key, SNOOZED_LABEL], |r| {
+            r.get::<_, String>(0)
+        })?;
         rows.collect::<rusqlite::Result<Vec<String>>>()?
     } else {
         folder_thread_label(conn, account_id, thread_key)?
@@ -2865,7 +2892,6 @@ fn edit_messages_tx(
     let is_inbox_mailbox = box_role.as_deref() == Some("inbox");
 
     let labels_touched = edit.add_labels.is_some() || edit.remove_labels.is_some();
-
     let mut get_stmt = conn.prepare_cached(
         "SELECT flags_json, labels_json, thread_key FROM messages
          WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
@@ -2951,6 +2977,17 @@ fn record_action_tx(
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+
+    if let ThreadAction::Label { label, on: true } = action
+        && !label.trim().is_empty()
+        && !label.trim().starts_with('\\')
+        && is_user_label_folder(label.trim(), None)
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO mailboxes(account_id, path, role) VALUES (?1, ?2, NULL)",
+            params![account_id, label],
+        )?;
+    }
 
     if let ThreadAction::Mute { on } = action {
         if *on {
@@ -3145,6 +3182,21 @@ fn revert_locally_tx(
             let moved: Vec<u32> = moved.into_iter().filter(|&u| u > 0).collect();
             if !moved.is_empty() {
                 for k in edit_messages_tx(conn, &c.account_id, dest, &moved, &back)? {
+                    keys.insert(k);
+                }
+            }
+        }
+        if keys.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
+            )?;
+            let actual: Vec<u32> = stmt
+                .query_map(params![c.account_id, c.thread_key, dest], |r| {
+                    Ok(r.get::<_, i64>(0)? as u32)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !actual.is_empty() {
+                for k in edit_messages_tx(conn, &c.account_id, dest, &actual, &back)? {
                     keys.insert(k);
                 }
             }

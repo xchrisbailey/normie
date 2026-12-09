@@ -102,6 +102,16 @@ pub struct Mailbox {
     pub role: Option<MailboxRole>,
 }
 
+/// Available `Label`s for one [`Account`] and whether applying one moves the `Thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSet {
+    /// True on folder-only servers where applying a `Label` moves the `Thread`.
+    pub moves: bool,
+    /// Sorted user `Label` names for this `Account`.
+    pub names: Vec<String>,
+}
+
 /// Server capability flags driving [`MailProvider`](normie_sync) behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,15 +256,6 @@ pub struct PendingChange {
     pub uids: Vec<u32>,
     pub edit: MessageEdit,
     pub attempts: i64,
-}
-
-/// Available `Label`s for an [`Account`]: multi-label tags on Gmail, or folder destinations on folder-only servers.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelSet {
-    /// `true` on folder-only servers where applying a `Label` moves the `Thread` (at most one `Label`).
-    pub moves: bool,
-    pub names: Vec<String>,
 }
 
 /// Counts of pending triage/outbox operations and those waiting after at least one server error.
