@@ -1,6 +1,7 @@
 //! Thin entry point for Normie (`v0.2.0`).
 
 use normie_app::app::{NormieApp, app_spec};
+use normie_app::reader::webview;
 use normie_app::smoke;
 use normie_core::config::load_settings_or_default;
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
@@ -23,6 +24,19 @@ fn main() -> ExitCode {
         }
         println!("[normie-smoke] ok");
         return ExitCode::SUCCESS;
+    }
+
+    if args.iter().any(|a| a == "--webview-selftest") {
+        match webview::run_webview_selftest() {
+            Ok(summary) => {
+                println!("[normie-webview-selftest] PASS {summary}");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("[normie-webview-selftest] FAILED: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let use_fake = args.iter().any(|a| a == "--fake");
@@ -58,18 +72,22 @@ fn main() -> ExitCode {
 
     let rune_args: Vec<String> = args.into_iter().filter(|a| a != "--fake").collect();
 
-    App::new(app_spec(placeholder_init))
-        .args(rune_args)
-        .init(move || {
-            NormieApp::from_store_with_providers(
-                store,
-                providers,
-                settings.appearance,
-                settings.color_mode,
-            )
-            .expect("failed to load Unified Inbox from SQLite")
-        })
-        .run();
+    let app = App::new(app_spec(placeholder_init))
+        .on_key_capture(normie_app::app::on_key_capture)
+        .args(rune_args);
+    let handle = app.handle();
+    app.init(move || {
+        let mut state = NormieApp::from_store_with_providers(
+            store,
+            providers,
+            settings.appearance,
+            settings.color_mode,
+        )
+        .expect("failed to load Unified Inbox from SQLite");
+        state.set_app_handle(handle.clone());
+        state
+    })
+    .run();
 
     ExitCode::SUCCESS
 }

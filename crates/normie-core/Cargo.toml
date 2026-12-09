@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+cssparser = "0.38"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40.1"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
