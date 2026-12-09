@@ -1,6 +1,7 @@
 pub mod composer;
 pub mod inbox;
 pub mod key_help;
+pub mod label_picker;
 pub mod palette;
 pub mod reader;
 pub mod settings;

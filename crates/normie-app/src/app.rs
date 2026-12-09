@@ -6,6 +6,7 @@ use crate::commands::{
     token_of_key_event,
 };
 use crate::reader::{OpenReader, ReaderHost};
+use crate::ui::label_picker::{self, LabelPickerState};
 use crate::ui::palette::{self, PaletteState};
 use crate::ui::settings::{self, SettingsTab};
 use crate::ui::theme::ThemePalette;
@@ -301,6 +302,7 @@ pub struct NormieApp {
     pub resolver: KeyResolver,
     pub keymap_problems: Vec<String>,
     pub palette: PaletteState,
+    pub label_picker: LabelPickerState,
     pub key_help_open: bool,
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
@@ -420,6 +422,7 @@ impl NormieApp {
             resolver,
             keymap_problems: merged.problems,
             palette: PaletteState::default(),
+            label_picker: LabelPickerState::default(),
             key_help_open: false,
             last_command: None,
             reader: None,
@@ -743,9 +746,13 @@ impl NormieApp {
         }
     }
 
-    /// Whether any modal overlay (`Palette`, `KeyHelp`, `Settings`, or `Composer`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `KeyHelp`, `Settings`, or `Composer`) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
-        self.palette.open || self.key_help_open || self.settings_open || self.composer.is_some()
+        self.palette.open
+            || self.label_picker.open
+            || self.key_help_open
+            || self.settings_open
+            || self.composer.is_some()
     }
 
     /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
@@ -1456,6 +1463,9 @@ impl NormieApp {
         self.palette.selected = 0;
         if self.palette.open {
             self.reader_host.resign_focus();
+            self.label_picker.open = false;
+            self.label_picker.query.clear();
+            self.label_picker.selected = 0;
             self.key_help_open = false;
         } else if let Some(tx) = tx {
             tx.blur();
@@ -1466,6 +1476,31 @@ impl NormieApp {
         self.resolver.reset();
     }
 
+    /// Opens the fuzzy-searchable `Label` picker modal overlay (`l`) for the selected `Thread`.
+    pub fn open_label_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let Some(row) = self.selected_row().cloned() else {
+            return false;
+        };
+        let label_set = self.store.labels(&row.account_id).unwrap_or_default();
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.key_help_open = false;
+        self.label_picker = LabelPickerState {
+            open: true,
+            thread_key: row.key,
+            account_id: row.account_id,
+            moves: label_set.moves,
+            available: label_set.names,
+            applied: row.tags.labels,
+            query: TextEdit::new(""),
+            selected: 0,
+        };
+        self.resolver.reset();
+        true
+    }
+
     /// Opens or closes the `?` keyboard shortcut help overlay, resigning `WKWebView` focus on open.
     pub fn toggle_key_help(&mut self, tx: Option<&mut Tx>) {
         self.key_help_open = !self.key_help_open;
@@ -1474,6 +1509,9 @@ impl NormieApp {
             self.palette.open = false;
             self.palette.query.clear();
             self.palette.selected = 0;
+            self.label_picker.open = false;
+            self.label_picker.query.clear();
+            self.label_picker.selected = 0;
         } else if let Some(tx) = tx {
             tx.blur();
             if self.reader.is_some() && !self.reader_host.native_view.in_window() {
@@ -1483,12 +1521,15 @@ impl NormieApp {
         self.resolver.reset();
     }
 
-    /// Dismisses any open modal overlay (`Palette` or `KeyHelp`).
+    /// Dismisses any open modal overlay (`Palette`, `LabelPicker`, or `KeyHelp`).
     pub fn close_overlays(&mut self, tx: Option<&mut Tx>) {
-        let was_open = self.palette.open || self.key_help_open;
+        let was_open = self.palette.open || self.label_picker.open || self.key_help_open;
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected = 0;
+        self.label_picker.open = false;
+        self.label_picker.query.clear();
+        self.label_picker.selected = 0;
         self.key_help_open = false;
         self.resolver.reset();
         if was_open && let Some(tx) = tx {
@@ -1863,6 +1904,49 @@ impl NormieApp {
         )
     }
 
+    /// Applies or removes a `Label` on the currently selected `Thread` optimistically and queues server replay.
+    pub fn apply_label_to_selected(&mut self, label: &str, on: bool, tx: Option<&mut Tx>) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(row) = self.selected_row() else {
+            return false;
+        };
+        let moves = self
+            .store
+            .labels(&row.account_id)
+            .map(|ls| ls.moves)
+            .unwrap_or(false);
+        if moves && !on {
+            return false;
+        }
+        let label_owned = trimmed.to_string();
+        self.triage_selected(
+            ThreadAction::Label {
+                label: label_owned.clone(),
+                on,
+            },
+            move |r| {
+                if moves {
+                    None
+                } else {
+                    let mut next = r.clone();
+                    if on {
+                        if !next.tags.labels.iter().any(|l| l == &label_owned) {
+                            next.tags.labels.push(label_owned.clone());
+                        }
+                    } else {
+                        next.tags.labels.retain(|l| l != &label_owned);
+                    }
+                    Some(next)
+                }
+            },
+            None,
+            tx,
+        )
+    }
+
     /// Unmutes the currently selected `Thread`.
     pub fn unmute_selected(&mut self, tx: Option<&mut Tx>) -> bool {
         self.triage_selected(
@@ -1948,7 +2032,7 @@ impl NormieApp {
             return false;
         }
 
-        if (self.palette.open || self.key_help_open)
+        if (self.palette.open || self.label_picker.open || self.key_help_open)
             && !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt
@@ -1958,7 +2042,7 @@ impl NormieApp {
             return true;
         }
 
-        if self.palette.open || self.key_help_open {
+        if self.palette.open || self.label_picker.open || self.key_help_open {
             return false;
         }
 
@@ -2027,6 +2111,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     }
     if state.palette.open {
         root = root.child(palette::view(state, palette));
+    } else if state.label_picker.open {
+        root = root.child(label_picker::view(state, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
     }

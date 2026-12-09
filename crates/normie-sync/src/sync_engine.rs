@@ -258,10 +258,25 @@ impl SyncEngine {
                             Err(err) => Err(err),
                         }
                     } else {
-                        let mut prov = self.provider.lock().await;
-                        prov.edit(&change.mailbox, &change.uids, &change.edit)
-                            .await
-                            .map(|()| None)
+                        let mut ensure_err = None;
+                        if let Some(labels) = change.edit.add_labels.as_deref() {
+                            for label in labels {
+                                if !label.starts_with('\\')
+                                    && let Err(err) = self.ensure_mailbox(label).await
+                                {
+                                    ensure_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = ensure_err {
+                            Err(err)
+                        } else {
+                            let mut prov = self.provider.lock().await;
+                            prov.edit(&change.mailbox, &change.uids, &change.edit)
+                                .await
+                                .map(|()| None)
+                        }
                     };
 
                 match res {
@@ -342,6 +357,11 @@ impl SyncEngine {
                 && !out.contains(&path)
             {
                 out.push(path);
+            }
+        }
+        for mb in &meta.mailboxes {
+            if mb.role.is_none() && !out.contains(&mb.path) {
+                out.push(mb.path.clone());
             }
         }
         if let Some(snoozed) = meta

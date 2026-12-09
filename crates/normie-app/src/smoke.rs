@@ -694,6 +694,19 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Escape must close Key Help and restore Reader NativeView".to_string());
     }
 
+    // `l` Label picker above Reader also unmounts NativeView and restores it on Escape.
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open
+        || rt.find("label-picker-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'l' above Reader must open Label picker and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.label_picker.open || rt.native_views().len() != 1 {
+        return Err("Escape must close Label picker and restore Reader NativeView".to_string());
+    }
+
     // Escape closes Reader back to Unified Inbox.
     send_key(&mut rt, Key::Escape);
     if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
@@ -812,6 +825,65 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_text(&mut rt, "z");
     if rt.state.rows.len() != rows_before_mute {
         return Err("pressing 'z' must undo held Delete and restore Thread".to_string());
+    }
+
+    // Verify Label picker (`l`), fuzzy filtering, creating/applying Labels, badges, and Undo (`z`).
+    let labels_before = rt.state.rows[rt.state.selected].tags.labels.clone();
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open || rt.find("label-picker-modal").is_none() {
+        return Err("pressing 'l' must open Label picker modal".to_string());
+    }
+    for ch in "rece".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-item-Receipts").is_none()
+        || rt.find("label-picker-item-Travel").is_some()
+    {
+        return Err("typing in Label picker must fuzzy-filter Labels".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.label_picker.open
+        || !rt.state.rows[rt.state.selected]
+            .tags
+            .labels
+            .contains(&"Receipts".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-Receipts",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err("applying Label from picker must update Thread and render chip".to_string());
+    }
+
+    send_text(&mut rt, "l");
+    for ch in "SmokeUrgent".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-create").is_none() {
+        return Err("typing an unknown Label must offer a Create option".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt.state.rows[rt.state.selected]
+        .tags
+        .labels
+        .contains(&"SmokeUrgent".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-SmokeUrgent",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err(
+            "creating and applying a new Label must update Thread and render chip".to_string(),
+        );
+    }
+    send_text(&mut rt, "z");
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].tags.labels != labels_before {
+        return Err("pressing 'z' must undo newly created/applied Labels".to_string());
     }
 
     // Exercise permanent server rejection rollback + visible toast notification.
