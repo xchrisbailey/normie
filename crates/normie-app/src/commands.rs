@@ -287,9 +287,22 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         "go.inbox" => {
             app.close_overlays(tx.as_deref_mut());
             app.close_reader(tx.as_deref_mut());
+            app.open_split("inbox", tx.as_deref_mut());
             app.select_index(0, tx);
             true
         }
+        "split.next" => app.step_split(1, tx),
+        "split.prev" => app.step_split(-1, tx),
+        "filter.all" => app.set_account_filter(None, tx),
+        "filter.1" => app.filter_account_number(1, tx),
+        "filter.2" => app.filter_account_number(2, tx),
+        "filter.3" => app.filter_account_number(3, tx),
+        "filter.4" => app.filter_account_number(4, tx),
+        "filter.5" => app.filter_account_number(5, tx),
+        "filter.6" => app.filter_account_number(6, tx),
+        "filter.7" => app.filter_account_number(7, tx),
+        "filter.8" => app.filter_account_number(8, tx),
+        "filter.9" => app.filter_account_number(9, tx),
         "theme.mode.system" => {
             app.set_color_mode(ColorMode::System);
             true
@@ -301,6 +314,15 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         "theme.mode.dark" => {
             app.set_color_mode(ColorMode::Dark);
             true
+        }
+        "update.check" => {
+            app.close_overlays(tx.as_deref_mut());
+            app.check_for_updates(tx);
+            true
+        }
+        "update.install" => {
+            app.close_overlays(tx.as_deref_mut());
+            app.install_or_download_update(tx)
         }
         _ => true,
     };

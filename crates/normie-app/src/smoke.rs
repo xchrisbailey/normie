@@ -6,19 +6,29 @@ use crate::attachments::{AttachmentOpener, AttachmentSaveChooser, AttachmentServ
 use crate::commands::configure_app_menus;
 use crate::credentials::RuneCredentialStore;
 use crate::ui::palette;
+use crate::updater::{
+    CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
+    sha256_file_hex,
+};
 use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
+use normie_core::splits::load_splits_file;
 use normie_core::store::Store;
 use normie_core::themes::ThemeType;
+use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -115,6 +125,168 @@ fn placeholder_init() -> NormieApp {
     unreachable!("App::init overrides AppSpec::init")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StubFeedMode {
+    Current,
+    Broken,
+    Valid,
+}
+
+struct StubUpdateFeed {
+    url: String,
+    mode: Arc<Mutex<StubFeedMode>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StubUpdateFeed {
+    fn start(zip_bytes: Vec<u8>, zip_sha256: String) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind stub update feed: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set nonblocking on stub feed: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("stub feed local_addr: {e}"))?
+            .port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let feed_url = format!("{base_url}/latest-mac.json");
+        let mode = Arc::new(Mutex::new(StubFeedMode::Current));
+        let mode_srv = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let zip_size = zip_bytes.len() as u64;
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let cur = *mode_srv.lock().unwrap();
+                        let (status, ct, body) = if path == "/latest-mac.json" {
+                            match cur {
+                                StubFeedMode::Current => (204, "text/plain", Vec::new()),
+                                StubFeedMode::Broken => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/missing.zip","sha256":"{}","size":128,"notes":"Broken smoke release"}}"#,
+                                        "f".repeat(64)
+                                    )
+                                    .into_bytes(),
+                                ),
+                                StubFeedMode::Valid => (
+                                    200,
+                                    "application/json",
+                                    format!(
+                                        r#"{{"version":"99.0.0","url":"{base_url}/Normie-99.0.0-arm64-mac.zip","sha256":"{zip_sha256}","size":{zip_size},"notes":"Valid smoke release"}}"#
+                                    )
+                                    .into_bytes(),
+                                ),
+                            }
+                        } else if path == "/Normie-99.0.0-arm64-mac.zip" {
+                            (200, "application/zip", zip_bytes.clone())
+                        } else {
+                            (404, "text/plain", b"not found".to_vec())
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            204 => "No Content",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            url: feed_url,
+            mode,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn serve(&self, mode: StubFeedMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+impl Drop for StubUpdateFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn build_smoke_app_bundle(parent: &Path, version: &str) -> Result<PathBuf, String> {
+    let app = parent.join("Normie.app");
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    std::fs::create_dir_all(&macos).map_err(|e| format!("create smoke app MacOS: {e}"))?;
+    std::fs::create_dir_all(&resources).map_err(|e| format!("create smoke app Resources: {e}"))?;
+    std::fs::copy("/usr/bin/true", macos.join("Normie"))
+        .map_err(|e| format!("copy smoke bundle binary: {e}"))?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>Normie</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.normie.app</string>
+  <key>CFBundleName</key>
+  <string>Normie</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(contents.join("Info.plist"), plist)
+        .map_err(|e| format!("write smoke Info.plist: {e}"))?;
+    std::fs::write(contents.join("PkgInfo"), b"APPL????")
+        .map_err(|e| format!("write smoke PkgInfo: {e}"))?;
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app)
+        .status()
+        .map_err(|e| format!("codesign smoke bundle: {e}"))?;
+    if !status.success() {
+        return Err(format!("codesign smoke bundle failed ({status})"));
+    }
+    Ok(app)
+}
+
 /// Runs the `rune-headless` smoke suite against a seeded fake SQLite store.
 pub fn run_smoke_suite() -> Result<(), String> {
     let tmp = TempSmokeDir::new()?;
@@ -128,6 +300,35 @@ pub fn run_smoke_suite() -> Result<(), String> {
     )
     .map_err(|e| format!("seed smoke store: {e}"))?;
 
+    // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
+    const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
+    let work_account_id = WORK_ACCOUNT_ID;
+    store
+        .with_writer(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO accounts(id, kind, email) VALUES (?1, 'fake', 'work@acme.com')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO vip(address) VALUES ('ceo@acme.com')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-1', 'Board update', 'CEO', 1699990000000, 'Please review', 1, 1, 1, 0, 0, 'ceo@acme.com', '[]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.execute(
+                "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
+                 VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
+                [WORK_ACCOUNT_ID],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed second smoke account: {e}"))?;
+
     let expected_rows = store
         .unified_inbox(100)
         .map_err(|e| format!("query smoke inbox: {e}"))?;
@@ -140,9 +341,11 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
+    let splits_path = tmp.dir.join("splits.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
+    let init_splits_path = splits_path.clone();
     let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
@@ -157,6 +360,42 @@ pub fn run_smoke_suite() -> Result<(), String> {
     });
     let smoke_att_service = AttachmentService::new(smoke_opener, smoke_save_chooser)
         .with_temp_root(tmp.dir.join("open-tmp"));
+
+    // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
+    let apps_dir = tmp.dir.join("Applications");
+    let build_dir = tmp.dir.join("build-update");
+    std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
+    std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
+    let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
+    let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
+    let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
+    let zip_status = Command::new("/usr/bin/ditto")
+        .args(["-ck", "--keepParent"])
+        .arg(&smoke_new_app)
+        .arg(&smoke_zip)
+        .status()
+        .map_err(|e| format!("ditto smoke zip: {e}"))?;
+    if !zip_status.success() {
+        return Err(format!("ditto smoke zip failed ({zip_status})"));
+    }
+    let zip_bytes = std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
+    let zip_sha =
+        sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
+    let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
+    let env_feed = std::env::var(UPDATE_FEED_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
+    if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
+        return Err("default updater feed URL mismatch".to_string());
+    }
+    let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
+    updater_cfg.target_app = smoke_target_app;
+    updater_cfg.code_sign_policy =
+        CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
+    updater_cfg.background_enabled = false;
+    let smoke_updater = Updater::new(updater_cfg);
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
@@ -175,16 +414,27 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 init_themes_dir,
             )
             .expect("load NormieApp from seeded store")
-            .with_accounts(vec![Account {
-                id: fake_account_id.to_string(),
-                kind: AccountKind::Fake,
-                email: "me@example.com".to_string(),
-                status: AccountStatus::NeedsSignIn,
-                identities: Vec::new(),
-            }])
+            .with_accounts(vec![
+                Account {
+                    id: fake_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::NeedsSignIn,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: work_account_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "work@acme.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_splits_path(init_splits_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
             .with_attachment_service(smoke_att_service)
+            .with_updater(smoke_updater)
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -214,9 +464,44 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
 
     // Verify virtualized Unified Inbox elements and accessibility tree rendered.
-    if rt.find("top-bar").is_none() || rt.find("inbox-scroll").is_none() {
-        return Err("missing top-bar or inbox-scroll in rendered element tree".to_string());
+    if rt.find("top-bar").is_none()
+        || rt.find("inbox-scroll").is_none()
+        || rt.find("sync-badge").is_none()
+    {
+        return Err(
+            "missing top-bar, sync-badge, or inbox-scroll in rendered element tree".to_string(),
+        );
     }
+
+    // Verify quiet sync-badge reflects Syncing, Error, and Idle states cleanly.
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Syncing);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Syncing")
+    {
+        return Err("sync-badge did not reflect Syncing state".to_string());
+    }
+    rt.state.set_sync_status(
+        fake_account_id,
+        AccountSyncStatus::Error("network timeout".to_string()),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Error (network timeout)")
+    {
+        return Err("sync-badge did not reflect Error state".to_string());
+    }
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Idle);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     let first_row_key = format!(
         "row-{}-{}",
         rt.state.rows[0].account_id, rt.state.rows[0].thread_key
@@ -623,8 +908,210 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     send_key(&mut rt, Key::Escape);
 
+    // Verify self-updater via local NORMIE_UPDATE_FEED stub server in rune-headless:
+    // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
+    stub_feed.serve(StubFeedMode::Current);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-update.check").is_none() {
+        return Err("Command Palette missing 'update.check'".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.update_state != UpdateState::Idle
+        || !rt
+            .state
+            .update_note
+            .as_deref()
+            .is_some_and(|n| n.contains("is the latest version"))
+        || rt.find("update-note").is_none()
+    {
+        return Err("Check for Updates (204) did not report latest version".to_string());
+    }
+
+    // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
+    stub_feed.serve(StubFeedMode::Broken);
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for update check: {e}"))?;
+    rt.try_click("settings-tab-general")
+        .map_err(|e| format!("open settings general tab: {e}"))?;
+    rt.try_click("settings-update-check")
+        .map_err(|e| format!("click settings-update-check: {e}"))?;
+    send_key(&mut rt, Key::Escape);
+    if !matches!(rt.state.update_state, UpdateState::Error { .. })
+        || rt.find("update-badge-error").is_none()
+        || rt.find("update-badge-ready").is_some()
+    {
+        return Err("broken update feed did not surface Error state and badge".to_string());
+    }
+
+    // 3) Restart to Update when nothing is ready shows "No update is ready" note.
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt
+        .state
+        .update_note
+        .as_deref()
+        .is_some_and(|n| n.contains("No update is ready"))
+    {
+        return Err(
+            "Restart to Update with no update ready did not report status note".to_string(),
+        );
+    }
+
+    // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
+    rt.state.update_history.clear();
+    stub_feed.serve(StubFeedMode::Valid);
+    send_cmd(&mut rt, 'p');
+    for ch in [
+        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+    ] {
+        send_text(&mut rt, ch);
+    }
+    send_key(&mut rt, Key::Enter);
+    let saw_checking = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Checking));
+    let saw_available = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"));
+    let saw_downloading = rt
+        .state
+        .update_history
+        .iter()
+        .any(|s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"));
+    if !saw_checking
+        || !saw_available
+        || !saw_downloading
+        || !matches!(
+            rt.state.update_state,
+            UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
+        )
+        || rt.find("update-badge-ready").is_none()
+    {
+        return Err(format!(
+            "valid stub update did not exercise expected UpdateState transitions: {:?}",
+            rt.state.update_history
+        ));
+    }
+    rt.state.apply_update_state(UpdateState::Idle, false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
+    if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
+        return Err("missing split-tab-inbox or account-filter-bar".to_string());
+    }
+    let inbox_count = rt.state.rows.len();
+    rt.try_click("split-tab-newsletters")
+        .map_err(|e| format!("click split-tab-newsletters: {e}"))?;
+    if rt.state.active_split_id != "newsletters" || rt.state.rows.len() >= inbox_count {
+        return Err("clicking Newsletters Split tab must filter Unified Inbox".to_string());
+    }
+    send_text(&mut rt, "[");
+    if rt.state.active_split_id != "other" {
+        return Err(format!(
+            "expected '[' to step back to 'other', got {}",
+            rt.state.active_split_id
+        ));
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("click split-tab-inbox: {e}"))?;
+
+    // Account filter bar narrows Unified Inbox and updates Split unread counts immediately.
+    rt.try_click(&format!("account-filter-{work_account_id}"))
+        .map_err(|e| format!("click account filter pill: {e}"))?;
+    if rt.state.account_filter.as_deref() != Some(work_account_id) || rt.state.rows.len() != 2 {
+        return Err(
+            "Account filter pill must narrow Unified Inbox to the selected Account".to_string(),
+        );
+    }
+    if rt
+        .state
+        .split_summaries()
+        .get("inbox")
+        .map(|s| s.unread_count)
+        != Some(1)
+    {
+        return Err("Split unread count did not update when Account filter narrowed".to_string());
+    }
+    send_text(&mut rt, "0");
+    if rt.state.account_filter.is_some() || rt.state.rows.len() != inbox_count {
+        return Err("pressing '0' must restore All Accounts filter".to_string());
+    }
+
+    // Overflow fitting moves extra Split tabs into More when viewport narrows.
+    rt.set_viewport((460.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("split-more-btn").is_none() {
+        return Err("narrow viewport must show More Splits overflow button".to_string());
+    }
+    rt.set_viewport((1280.0, 820.0), 2.0);
+    rt.frame(1.0 / 60.0);
+
+    // Create and reorder a custom Split in Settings -> Splits and verify live tab bar update.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Splits: {e}"))?;
+    rt.try_click("settings-tab-splits")
+        .map_err(|e| format!("open Splits settings tab: {e}"))?;
+    rt.try_click("split-form-name")
+        .map_err(|e| format!("focus split-form-name: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-label")
+        .map_err(|e| format!("focus split-form-label: {e}"))?;
+    for ch in ["R", "e", "c", "e", "i", "p", "t", "s"] {
+        send_text(&mut rt, ch);
+    }
+    rt.try_click("split-form-save")
+        .map_err(|e| format!("save new Split: {e}"))?;
+    if rt.find("split-row-receipts").is_none() {
+        return Err("created 'receipts' Split missing from Settings Splits list".to_string());
+    }
+    let idx_before = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry".to_string())?;
+    rt.try_click("split-up-receipts")
+        .map_err(|e| format!("reorder receipts Split up: {e}"))?;
+    let idx_after = rt
+        .state
+        .split_entries
+        .iter()
+        .position(|e| e.id == "receipts")
+        .ok_or_else(|| "missing receipts entry after move".to_string())?;
+    if idx_after != idx_before - 1 {
+        return Err("reordering Split up did not move entry".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.find("split-tab-receipts").is_none() {
+        return Err("newly created Split tab must appear live in header tab bar".to_string());
+    }
+
+    let persisted_split_accounts = rt.state.split_accounts();
+
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
+
+    let persisted_splits = load_splits_file(&splits_path, &persisted_split_accounts);
+    if !persisted_splits.splits.iter().any(|s| s.id == "receipts") {
+        return Err("splits.json did not persist newly created 'receipts' Split".to_string());
+    }
 
     let persisted_settings = load_settings_or_default(&settings_path);
     if persisted_settings.theme != "dracula" || persisted_settings.color_mode != ColorMode::Light {

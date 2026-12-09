@@ -1,5 +1,5 @@
-//! RFC 5322 / MIME parsing: `cid:` inline image resolution, attachment metadata,
-//! and attachment byte extraction using `mail-parser`.
+//! RFC 5322 / MIME parsing: text/HTML extraction, `cid:` inline image resolution,
+//! attachment metadata, and attachment byte extraction using `mail-parser`.
 
 use crate::domain::AttachmentInfo;
 use base64::Engine as _;
@@ -9,6 +9,14 @@ use std::collections::HashMap;
 
 /// Maximum total inline image bytes embedded as `data:` URIs per message (8 MiB).
 pub const INLINE_IMAGE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// An inline `cid:` image asset extracted from a MIME message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAsset {
+    pub content_id: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
 
 /// Decoded attachment payload extracted from a raw RFC 5322 message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,36 +103,76 @@ fn is_inline_cid_image(part: &MessagePart<'_>, content_type: &str) -> bool {
         && content_type.starts_with("image/")
 }
 
-/// Parses raw RFC 5322 message bytes into text, HTML (with `cid:` -> `data:` resolution),
-/// and non-inline attachment metadata.
-pub fn parse_message_body(raw: &[u8]) -> ParsedBody {
-    if raw.is_empty() {
-        return ParsedBody::default();
-    }
-    let Some(message) = MessageParser::default().parse(raw) else {
-        return ParsedBody::default();
-    };
-
-    let text = message
+/// Extracts the plain-text body (actual `text/plain` parts only) from a parsed message.
+pub fn extract_plain_text_from_message(message: &Message<'_>) -> Option<String> {
+    message
         .text_body()
         .filter(|p| matches!(p.kind(), PartKind::Text))
         .filter_map(|p| p.text())
         .map(|s| s.replace("\r\n", "\n"))
         .map(|s| s.trim().to_string())
-        .find(|s| !s.is_empty());
+        .find(|s| !s.is_empty())
+}
 
+/// Extracts plain text from a parsed message, falling back to HTML-to-text for HTML-only mail.
+pub fn extract_text_with_html_fallback(message: &Message<'_>) -> String {
+    let mut parts = Vec::new();
+    for i in 0..message.text_body().len() {
+        if let Some(chunk) = message.body_text(i) {
+            let normalized = chunk.replace("\r\n", "\n");
+            if !normalized.trim().is_empty() {
+                parts.push(normalized);
+            }
+        }
+    }
+    if parts.is_empty() {
+        for i in 0..message.html_body().len() {
+            if let Some(html) = message.body_html(i) {
+                let converted = mail_parser::html_to_text(&html);
+                let normalized = converted.replace("\r\n", "\n");
+                if !normalized.trim().is_empty() {
+                    parts.push(normalized);
+                }
+            }
+        }
+    }
+    parts.join("\n").trim().to_string()
+}
+
+/// Extracts the raw HTML body (actual `text/html` parts only) from a parsed message.
+pub fn extract_html_from_message(message: &Message<'_>) -> Option<String> {
     let html_parts: Vec<String> = message
         .html_body()
         .filter(|p| matches!(p.kind(), PartKind::Html))
         .filter_map(|p| p.text().map(|t| t.into_owned()))
         .collect();
-    let raw_html = if html_parts.is_empty() {
-        None
-    } else {
-        Some(html_parts.join("\n"))
-    };
+    (!html_parts.is_empty()).then(|| html_parts.join("\n"))
+}
 
-    let attachments = message
+/// Extracts inline `cid:` image assets from a parsed message.
+pub fn extract_inline_assets_from_message(message: &Message<'_>) -> Vec<InlineAsset> {
+    let mut out = Vec::new();
+    for part in message.parts() {
+        let content_type = part_content_type(&part);
+        if is_inline_cid_image(&part, &content_type)
+            && let Some(cid) = part.content_id()
+        {
+            let clean_cid = normalize_cid(cid);
+            if !clean_cid.is_empty() {
+                out.push(InlineAsset {
+                    content_id: clean_cid,
+                    content_type,
+                    data: part.decoded().into_owned(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Extracts non-inline attachment metadata (`index`, `filename`, `content_type`, `size`, `part_id`, `content_id`).
+pub fn extract_attachments_from_message(message: &Message<'_>) -> Vec<AttachmentInfo> {
+    message
         .attachments()
         .enumerate()
         .filter_map(|(index, part)| {
@@ -148,8 +196,22 @@ pub fn parse_message_body(raw: &[u8]) -> ParsedBody {
                 content_id,
             })
         })
-        .collect();
+        .collect()
+}
 
+/// Parses raw RFC 5322 message bytes into text, HTML (with `cid:` -> `data:` resolution),
+/// and non-inline attachment metadata.
+pub fn parse_message_body(raw: &[u8]) -> ParsedBody {
+    if raw.is_empty() {
+        return ParsedBody::default();
+    }
+    let Some(message) = MessageParser::default().parse(raw) else {
+        return ParsedBody::default();
+    };
+
+    let text = extract_plain_text_from_message(&message);
+    let raw_html = extract_html_from_message(&message);
+    let attachments = extract_attachments_from_message(&message);
     let html =
         raw_html.map(|h| resolve_cid_images_in_message(&h, &message, INLINE_IMAGE_BUDGET_BYTES));
 
@@ -173,6 +235,30 @@ pub fn resolve_cid_images(html: &str, raw: &[u8]) -> String {
     resolve_cid_images_in_message(html, &message, INLINE_IMAGE_BUDGET_BYTES)
 }
 
+/// Rewrites `cid:` references in `html` to self-contained `data:` URLs using pre-extracted
+/// [`InlineAsset`]s up to `budget_bytes`.
+pub fn embed_inline_cid_images(
+    html: &str,
+    inline_assets: &[InlineAsset],
+    budget_bytes: usize,
+) -> String {
+    if inline_assets.is_empty() || !contains_cid_scheme(html) {
+        return html.to_string();
+    }
+    let entries: Vec<(&str, &str, usize)> = inline_assets
+        .iter()
+        .filter(|a| is_safe_inline_image_mime(&a.content_type))
+        .map(|a| (a.content_id.as_str(), a.content_type.as_str(), a.data.len()))
+        .collect();
+    replace_cid_tokens(html, &entries, budget_bytes, |idx| {
+        let asset = inline_assets
+            .iter()
+            .filter(|a| is_safe_inline_image_mime(&a.content_type))
+            .nth(idx)?;
+        Some(asset.data.as_slice().into())
+    })
+}
+
 /// Extracts decoded attachment bytes for attachment `index` from a raw RFC 5322 message.
 pub fn extract_attachment_content(raw: &[u8], index: usize) -> Option<AttachmentContent> {
     if raw.is_empty() {
@@ -191,8 +277,9 @@ pub fn extract_attachment_content(raw: &[u8], index: usize) -> Option<Attachment
 }
 
 fn contains_cid_scheme(html: &str) -> bool {
-    let bytes = html.as_bytes();
-    bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"cid:"))
+    html.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"cid:"))
 }
 
 fn decode_percent_cid(input: &str) -> Option<String> {
@@ -229,10 +316,7 @@ fn resolve_cid_images_in_message(html: &str, message: &Message<'_>, budget: usiz
         return html.to_string();
     }
 
-    let mut exact_map: HashMap<String, usize> = HashMap::new();
-    let mut lower_map: HashMap<String, usize> = HashMap::new();
-    let mut inline_parts: Vec<(String, MessagePart<'_>)> = Vec::new();
-
+    let mut inline_parts: Vec<(String, String, MessagePart<'_>)> = Vec::new();
     for part in message.parts() {
         let Some(raw_cid) = part.content_id() else {
             continue;
@@ -245,18 +329,44 @@ fn resolve_cid_images_in_message(html: &str, message: &Message<'_>, budget: usiz
         if cid.is_empty() {
             continue;
         }
-        let slot = inline_parts.len();
-        inline_parts.push((ctype, part));
-        exact_map.entry(cid.clone()).or_insert(slot);
-        lower_map.entry(cid.to_ascii_lowercase()).or_insert(slot);
+        inline_parts.push((cid, ctype, part));
     }
 
-    if inline_parts.is_empty() {
+    let entries: Vec<(&str, &str, usize)> = inline_parts
+        .iter()
+        .map(|(cid, ctype, part)| (cid.as_str(), ctype.as_str(), part.decoded_len()))
+        .collect();
+
+    replace_cid_tokens(html, &entries, budget, |idx| {
+        Some(inline_parts[idx].2.decoded())
+    })
+}
+
+fn replace_cid_tokens<'a>(
+    html: &str,
+    entries: &[(&str, &str, usize)],
+    budget: usize,
+    decode_bytes: impl Fn(usize) -> Option<std::borrow::Cow<'a, [u8]>>,
+) -> String {
+    if entries.is_empty() || !contains_cid_scheme(html) {
+        return html.to_string();
+    }
+
+    let mut exact_map: HashMap<String, usize> = HashMap::new();
+    let mut lower_map: HashMap<String, usize> = HashMap::new();
+    for (slot, (raw_cid, _, _)) in entries.iter().enumerate() {
+        let cid = normalize_cid(raw_cid);
+        if !cid.is_empty() {
+            exact_map.entry(cid.clone()).or_insert(slot);
+            lower_map.entry(cid.to_ascii_lowercase()).or_insert(slot);
+        }
+    }
+    if exact_map.is_empty() {
         return html.to_string();
     }
 
     let mut remaining_budget = budget;
-    let mut encoded_cache: Vec<Option<Option<String>>> = vec![None; inline_parts.len()];
+    let mut encoded_cache: Vec<Option<Option<String>>> = vec![None; entries.len()];
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0;
@@ -296,9 +406,11 @@ fn resolve_cid_images_in_message(html: &str, message: &Message<'_>, budget: usiz
 
         if let Some(idx) = slot {
             if encoded_cache[idx].is_none() {
-                let (ref ctype, part) = inline_parts[idx];
-                let decoded = part.decoded();
-                if !decoded.is_empty() && decoded.len() <= remaining_budget {
+                let ctype = entries[idx].1;
+                if let Some(decoded) = decode_bytes(idx)
+                    && !decoded.is_empty()
+                    && decoded.len() <= remaining_budget
+                {
                     remaining_budget -= decoded.len();
                     let b64 = STANDARD.encode(&*decoded);
                     encoded_cache[idx] = Some(Some(format!("data:{ctype};base64,{b64}")));

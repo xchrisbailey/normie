@@ -1,10 +1,14 @@
 //! `MailProvider` trait skeleton and capability flags (ADR-0003).
 
+use async_trait::async_trait;
 use normie_core::domain::{
-    Caps, ChangeSet, Mailbox, MailboxRole, MessageEdit, RawMessage, RemoteHeader, SyncState,
+    Caps, ChangeSet, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage, RemoteHeader,
+    SyncState,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::{mpsc, watch};
 
 /// Errors returned by a [`MailProvider`].
 #[derive(Debug, Error)]
@@ -81,6 +85,113 @@ pub trait MailProvider: Send + Sync {
         uids: &[u32],
         destination: &str,
     ) -> Result<Vec<u32>, SyncError>;
+}
+
+/// Dedicated second-connection `IDLE` watcher handle (independent of the command session lock).
+#[async_trait]
+pub trait IdleWatcher: Send + Sync {
+    async fn watch_idle(
+        &self,
+        mailbox: &str,
+        cancel: watch::Receiver<bool>,
+        events: mpsc::UnboundedSender<MailEvent>,
+    ) -> Result<(), SyncError>;
+}
+
+struct NoopIdleWatcher;
+
+#[async_trait]
+impl IdleWatcher for NoopIdleWatcher {
+    async fn watch_idle(
+        &self,
+        _mailbox: &str,
+        mut cancel: watch::Receiver<bool>,
+        _events: mpsc::UnboundedSender<MailEvent>,
+    ) -> Result<(), SyncError> {
+        while !*cancel.borrow() {
+            if cancel.changed().await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Async [`MailProvider`] abstraction driven by the background Tokio [`SyncEngine`](crate::sync_engine::SyncEngine).
+#[async_trait]
+pub trait AsyncMailProvider: Send + Sync {
+    /// Returns the server's capability flags.
+    fn caps(&self) -> Caps;
+
+    /// Connects and authenticates with the mail server.
+    async fn connect(&mut self) -> Result<(), SyncError>;
+
+    /// Closes the mail server connection.
+    async fn close(&mut self) -> Result<(), SyncError>;
+
+    /// Lists mailboxes with detected special-use [`MailboxRole`]s.
+    async fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>, SyncError>;
+
+    /// Pulls new headers, flag deltas, and vanished UIDs since `since`.
+    async fn changes(
+        &mut self,
+        mailbox: &str,
+        since: Option<&SyncState>,
+        opts: ChangesOptions,
+    ) -> Result<ChangeSet, SyncError>;
+
+    /// Lists all UIDs inside the sync window for deletion diffing when `QRESYNC` is unavailable.
+    async fn uids(&mut self, mailbox: &str, opts: ChangesOptions) -> Result<Vec<u32>, SyncError>;
+
+    /// Lists all UIDs dated strictly before `before_ms` for older header backfill.
+    async fn uids_before(&mut self, mailbox: &str, before_ms: i64) -> Result<Vec<u32>, SyncError>;
+
+    /// Fetches headers for specific UIDs.
+    async fn headers(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<RemoteHeader>, SyncError>;
+
+    /// Fetches raw RFC 5322 message bodies for specific UIDs.
+    async fn fetch_bodies(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<RawMessage>, SyncError>;
+
+    /// Applies flag or label edits to messages in `mailbox`.
+    async fn edit(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        edit: &MessageEdit,
+    ) -> Result<(), SyncError>;
+
+    /// Searches a mailbox on the server and returns matching UIDs.
+    async fn search(&mut self, mailbox: &str, query: &ServerQuery) -> Result<Vec<u32>, SyncError>;
+
+    /// Moves messages to `destination` and returns new UIDs (0 where unknown).
+    async fn move_messages(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        destination: &str,
+    ) -> Result<Vec<u32>, SyncError>;
+
+    /// Appends a raw message to `mailbox`, returning its `APPENDUID` if provided by `UIDPLUS`.
+    async fn append(
+        &mut self,
+        mailbox: &str,
+        raw: &[u8],
+        flags: &[String],
+    ) -> Result<Option<u32>, SyncError>;
+
+    /// Creates a mailbox on the server.
+    async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError>;
+
+    /// Returns a standalone [`IdleWatcher`] that opens its own second connection for `IDLE`.
+    fn idle_watcher(&self) -> Arc<dyn IdleWatcher>;
 }
 
 /// Gmail default capability flags (Labels, server `X-GM-THRID`, `CONDSTORE` without `QRESYNC`).
@@ -285,5 +396,109 @@ impl MailProvider for FakeMailProvider {
             return Err(SyncError::NotConnected);
         }
         Ok(vec![0; uids.len()])
+    }
+}
+
+#[async_trait]
+impl AsyncMailProvider for FakeMailProvider {
+    fn caps(&self) -> Caps {
+        MailProvider::caps(self)
+    }
+
+    async fn connect(&mut self) -> Result<(), SyncError> {
+        MailProvider::connect(self)
+    }
+
+    async fn close(&mut self) -> Result<(), SyncError> {
+        MailProvider::close(self)
+    }
+
+    async fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>, SyncError> {
+        MailProvider::list_mailboxes(self)
+    }
+
+    async fn changes(
+        &mut self,
+        mailbox: &str,
+        since: Option<&SyncState>,
+        opts: ChangesOptions,
+    ) -> Result<ChangeSet, SyncError> {
+        MailProvider::changes(self, mailbox, since, opts)
+    }
+
+    async fn uids(&mut self, mailbox: &str, opts: ChangesOptions) -> Result<Vec<u32>, SyncError> {
+        MailProvider::uids(self, mailbox, opts)
+    }
+
+    async fn uids_before(
+        &mut self,
+        _mailbox: &str,
+        _before_ms: i64,
+    ) -> Result<Vec<u32>, SyncError> {
+        Ok(Vec::new())
+    }
+
+    async fn headers(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<RemoteHeader>, SyncError> {
+        MailProvider::headers(self, mailbox, uids)
+    }
+
+    async fn fetch_bodies(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<RawMessage>, SyncError> {
+        MailProvider::fetch_bodies(self, mailbox, uids)
+    }
+
+    async fn edit(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        edit: &MessageEdit,
+    ) -> Result<(), SyncError> {
+        MailProvider::edit(self, mailbox, uids, edit)
+    }
+
+    async fn search(&mut self, mailbox: &str, query: &ServerQuery) -> Result<Vec<u32>, SyncError> {
+        MailProvider::search(self, mailbox, query)
+    }
+
+    async fn move_messages(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+        destination: &str,
+    ) -> Result<Vec<u32>, SyncError> {
+        MailProvider::move_messages(self, mailbox, uids, destination)
+    }
+
+    async fn append(
+        &mut self,
+        _mailbox: &str,
+        _raw: &[u8],
+        _flags: &[String],
+    ) -> Result<Option<u32>, SyncError> {
+        if !self.connected {
+            return Err(SyncError::NotConnected);
+        }
+        Ok(None)
+    }
+
+    async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError> {
+        if !self.mailboxes.iter().any(|m| m.path == mailbox) {
+            self.mailboxes.push(Mailbox {
+                path: mailbox.to_string(),
+                role: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn idle_watcher(&self) -> Arc<dyn IdleWatcher> {
+        Arc::new(NoopIdleWatcher)
     }
 }

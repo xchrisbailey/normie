@@ -3,10 +3,12 @@
 use crate::app::NormieApp;
 use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
-use rune::{Color, Cursor, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
+use crate::ui::update_badge;
+use crate::ui::{splits, sync_badge};
+use rune::{Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, col, el, row, text};
 
 /// Builds the root `Unified Inbox` element tree using Rune's `virtual_rows`.
-pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
+pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -> El {
     let base_size = f32::from(state.appearance.size);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
@@ -15,65 +17,64 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
     let row_height = state.appearance.row_height_px();
 
     let count = state.rows.len();
+    let show_hints = cx.window_size().0 >= 980.0;
+    let mut tools = row().gap(10.0).center_y();
+    if let Some(badge) = update_badge::view(state, palette) {
+        tools = tools.child(badge);
+    }
+    tools = tools.child(sync_badge::view(state, palette, label_style));
+    if show_hints {
+        tools = tools.child(
+            text("j/k move · Tab/] split · 0-9 acct · ⌘K")
+                .key("key-hints")
+                .font(mono_style)
+                .color(palette.fg3),
+        );
+    }
+    tools = tools.child(
+        el().key("settings-open-btn")
+            .role("button")
+            .label("Settings")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(palette.well)
+            .border(1.0, palette.line)
+            .on_press(|app: &mut NormieApp| {
+                app.open_settings(SettingsTab::Appearance);
+            })
+            .child(text("Settings").font(label_style).color(palette.fg)),
+    );
+
     let header = row()
         .key("top-bar")
         .w_full()
         .h(44.0)
         .px(16.0)
+        .gap(12.0)
         .center_y()
         .justify_between()
         .fill(palette.ground)
         .border(1.0, palette.line)
-        .child(
-            row().gap(8.0).center_y().child(
-                el().key("split-inbox")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(palette.sel)
-                    .child(
-                        text(format!("Unified Inbox ({count})"))
-                            .font(bold_style)
-                            .color(palette.fg),
-                    ),
-            ),
-        )
-        .child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text("j/k move · e done · ⌘K commands · ? keys")
-                        .key("key-hints")
-                        .font(mono_style)
-                        .color(palette.fg3),
-                )
-                .child(
-                    el().key("settings-open-btn")
-                        .role("button")
-                        .label("Settings")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.line)
-                        .on_press(|app: &mut NormieApp| {
-                            app.open_settings(SettingsTab::Appearance);
-                        })
-                        .child(text("Settings").font(label_style).color(palette.fg)),
-                ),
-        );
+        .child(splits::tab_bar(state, cx, palette))
+        .child(tools);
 
     let content = if count == 0 {
         el().key("inbox-empty").w_full().grow(1.0).center().child(
-            text("No Threads in Unified Inbox")
+            text(format!("No Threads in {}", state.active_split().name))
                 .font(body_style)
                 .color(palette.fg3),
         )
     } else {
-        let ver = (state.version, state.selected, count);
+        let ver = (
+            state.version,
+            state.selected,
+            count,
+            state.active_split_id.clone(),
+            state.account_filter.clone(),
+        );
         let p = *palette;
         let list = col()
             .key("inbox-rows")
@@ -158,10 +159,17 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .w_full()
         .h_full()
         .fill(palette.ground)
-        .child(header)
-        .child(content);
+        .child(header);
+    if let Some(acct_bar) = splits::account_filter_bar(state, palette) {
+        root = root.child(acct_bar);
+    }
+    root = root.child(content);
     if let Some(banner) = needs_sign_in_banner(state, palette, label_style, bold_style) {
         root = root.child(banner);
+    }
+    root = root.child(splits::measure_row(state, palette));
+    if let Some(more_menu) = splits::more_menu(state, cx, palette) {
+        root = root.child(more_menu);
     }
     root
 }
