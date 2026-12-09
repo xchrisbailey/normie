@@ -1,6 +1,6 @@
 # Normie
 
-A keyboard-first desktop mail client for macOS. Normie puts Gmail, iCloud and any IMAP/SMTP server into one fast inbox that you drive almost entirely from the keyboard.
+A keyboard-first desktop mail client for macOS, built in Rust with [Rune](https://github.com/anomalyco/rune). Normie puts Gmail, iCloud and any IMAP/SMTP server into one fast inbox that you drive almost entirely from the keyboard.
 
 There's no Normie server: the app talks straight to your mail servers and keeps its copy of your mail in a local SQLite database on your Mac.
 
@@ -11,15 +11,15 @@ There's no Normie server: the app talks straight to your mail servers and keeps 
 - **Writing**: reply, reply all, forward, Undo Send, Send Later, Reminders (the Thread comes back if nobody writes back), snippets, attachments by drag and drop, drafts, and several From addresses (Identities) per Account.
 - **Search** across your mail with `from:`, `to:`, `subject:` and quoted phrases.
 - **Privacy**: remote images stay hidden until you ask for them, per Thread or per sender.
-- **Looks**: 14 bundled themes (Normie, Catppuccin, Dracula, GitHub, Nord, Solarized, Tokyo Night), or any VS Code color theme you drop in. Two typefaces, Geist and Katagami, with a choice of faces, text size, row height and column width.
+- **Looks**: 20 bundled Themes (including Normie Light/Dark, Catppuccin, Dracula, GitHub, Gruvbox, Kanagawa, Nord, Rose Pine, Solarized, Tokyo Night), or any VS Code color theme you drop in. Two typefaces, Geist and Katagami, with a choice of faces, text size, row height, column width, and Color Mode (Light, Dark, System).
 - **Lives in the menu bar** when its window is closed, with an unread or Inbox count, notifications, and start at login.
 - **Your own keys, snippets and Splits** in plain JSON files that apply without a restart.
 
 ## Requirements
 
-- A Mac with Apple silicon (the packaged build is arm64 only).
-- [Node.js](https://nodejs.org) 26 and npm 12 (`npm install -g npm@12`). npm 12 is needed for the `allowScripts` field in `package.json`, which approves better-sqlite3's install script.
-- Xcode Command Line Tools (`xcode-select --install`), for `codesign` and git.
+- A Mac with Apple silicon (the packaged build is arm64).
+- A [Rust toolchain](https://rustup.rs/) (stable, with `clippy`).
+- Xcode Command Line Tools (`xcode-select --install`), for Apple SDKs, `codesign` and git.
 - For Gmail: a Google Cloud OAuth client of your own (see [Adding Accounts](#adding-accounts)). iCloud and other IMAP servers need nothing extra.
 
 ## Quick start
@@ -27,37 +27,39 @@ There's no Normie server: the app talks straight to your mail servers and keeps 
 ```sh
 git clone https://github.com/xchrisbailey/normie.git
 cd normie
-npm install
-npm run start:fake
+cargo run -p normie-app -- --fake
 ```
 
-`npm run start:fake` builds the app and opens it on a fake mailbox, so you can try every key without signing in to anything. Its data lives in `.normie-fake/` in the repo.
+`cargo run -p normie-app -- --fake` opens Normie on a seeded fake mailbox (`normie-fake.sqlite` in the data folder, or set `NORMIE_USER_DATA` / `NORMIE_DB` to isolate it), so you can try every key without signing in to anything.
 
-`npm start` runs the same build against your real Accounts. For a permanent install, use the steps below.
+`cargo run -p normie-app` runs the app against your real Accounts. For a permanent install, use the steps below.
 
 ## Installing Normie as an app
 
 **From a release:** download `Normie-<version>-arm64.dmg` from [Releases](https://github.com/xchrisbailey/normie/releases), open it and drag Normie to Applications. Release builds are signed with a Developer ID and notarized by Apple, so macOS opens them without a warning.
 
-A release build updates itself. It checks GitHub Releases shortly after launch and every few hours after that, and downloads a new version in the background. When the download finishes, **Update** shows in the header: click it, or choose Restart to Update from the palette or the Normie menu. Normie never restarts on its own. Check for Updates (palette, or Normie menu) checks right away. Updates only work from the Applications folder, so if Normie is running from somewhere else, Check for Updates offers to move it there. Builds from source (`npm run install-app`, `npm start`) and v0.1.0 don't update themselves. Download a later release from Releases once to switch over.
+A release build updates itself from GitHub Releases (`latest-mac.json`). It checks shortly after launch and periodically after that, and downloads a new version in the background. When the download finishes, **Update** shows in the header: click it, or choose Restart to Update from the palette or the Normie menu. Normie never restarts on its own. Check for Updates (palette, or Normie menu) checks right away. Updates only work from the Applications folder, so if Normie is running from somewhere else, Check for Updates offers to move it there.
 
 **From source:**
 
-1. **Signing, once per Mac.** Normie keeps your Account passwords and tokens in the Keychain under "normie Safe Storage". Whether macOS asks for them after an update depends on what the build is signed with; `npm run package` picks the best certificate in your keychain and says which:
-   - **A "Developer ID Application" certificate** (from an Apple Developer account, in your login keychain): answer "Always Allow" once and it holds for every later build. macOS remembers the app by its Team ID.
-   - **No Apple account:** `npm run signing-cert` makes a self-signed "Normie Local Signing" certificate (macOS asks for your password once, to trust it). A self-signed certificate has no Team ID, so macOS remembers each build by its exact contents and asks once after every update. Without any certificate, builds are signed ad-hoc and behave the same way.
+1. **Signing, once per Mac.** Normie keeps your Account passwords and tokens in the macOS Keychain. Builds signed with a **Developer ID Application** certificate preserve Keychain access across updates cleanly; ad-hoc or self-signed builds are tied to the binary signature and may ask once after a rebuild.
 
-2. **Build and install:** `npm run install-app`. It builds Normie.app, replaces the copy in `/Applications` (or a folder you pass: `npm run install-app -- ~/Applications`), and checks the signature. It refuses while Normie is running, so quit it first.
+2. **Build and package:**
+   ```sh
+   cargo build --release -p normie-app -p normie-bundle
+   target/release/normie-bundle package \
+     --version 0.2.0 \
+     --binary target/release/normie-app \
+     --shipit-bin target/release/shipit \
+     --out-dir dist
+   ```
+   (Use `normie-bundle app` if you only want `dist/Normie.app` without a `.zip` and `.dmg`, and pass `--identity <NAME>` if you want a specific certificate in your keychain.) Copy `dist/Normie.app` into `/Applications`.
 
-   If you'd rather have a disk image, `npm run package` makes a DMG and a zip in `dist/`; open `dist/Normie-<version>-arm64.dmg` and drag Normie to Applications.
+3. **Open it** from Applications. A build that is not signed with Developer ID and notarized will need right-click → Open once if downloaded or quarantined.
 
-3. **Open it** from Applications. A build signed with Normie Local Signing or ad-hoc isn't notarized, so if macOS says it can't check the developer (for example, after copying the app from another Mac), right-click it and choose Open once.
+Normie starts at login by default and stays in the menu bar when you close its window. Quit (`Cmd-Q`, or Quit Normie in the menu bar envelope) really quits. Start at login can be turned off in Settings → General.
 
-Normie starts at login and stays in the menu bar when you close its window. Quit (`Cmd-Q`, or Quit Normie in the menu bar envelope) really quits. Start at login can be turned off in Settings → General.
-
-**To update**, pull the latest code, quit Normie and run `npm run install-app` again. The menu bar menu and About Normie show which build you're running: its commit and when it was built.
-
-Your mail, Accounts and settings stay in `~/Library/Application Support/normie/` across updates. The development build (`npm start`) and the installed app share that folder, so run one at a time. They can each keep their passwords under their own Keychain key, so the first time the installed app runs an Account may show "Sign in again"; signing in once fixes it.
+Your mail, Accounts and settings stay in `~/Library/Application Support/normie/` across updates (`normie.sqlite`, `settings.json`, `splits.json`, `snippets.json`, `keymap.json`, `themes/`). Upgrading from Electron `v0.1.x` automatically migrates existing `normie.sqlite`, settings, and macOS Keychain credentials (`normie Safe Storage`).
 
 ## Adding Accounts
 
@@ -84,24 +86,25 @@ Then choose Gmail… in Settings → Accounts, and sign in in the browser window
 
 ## Settings
 
-Settings (`Cmd-,`) has four tabs. Every change applies at once and is kept in `settings.json` in the data folder.
+Settings (`Cmd-,`) has five tabs. Changes save to `~/Library/Application Support/normie/` and apply immediately.
 
 | Tab            | What's there                                                                                                                                                               |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Accounts**   | Add, remove and sign in to Accounts again; edit each Account's Identities (the From addresses it sends as)                                                                 |
-| **Appearance** | Typeface (Geist or Katagami), Font (Sans, Serif and Mono; Katagami adds Round and Text), text size, row height, column width, reduce motion, and the theme                 |
-| **Mail**       | When Threads are marked read, remote images (ask, from people you know, always), where to go after Done or Snooze, the Undo Send window, and the default From for new mail |
-| **General**    | Start at login, notifications (off, Important, all new mail), the menu bar count (Inbox, unread, none), and 12- or 24-hour time                                            |
+| **Splits**     | Reorder, edit, create, or delete Inbox Splits (`splits.json`)                                                                                                              |
+| **Appearance** | Typeface (Geist or Katagami), Font (Sans, Serif and Mono; Katagami adds Round and Text), text size, row height, column width, Color Mode, reduce motion, and the Theme     |
+| **Mail**       | When Threads are marked read, remote images (ask, from people you know, always), where to go after Done or Snooze, the Undo Send window, default From, and Snippets        |
+| **General**    | Start at login, notifications (off, Important, all new mail), the menu bar count (Inbox, unread, none), 12- or 24-hour time, and updates                                   |
 
 ### Typefaces
 
-Normie bundles two typeface families. **Geist** is the default, in Sans, Serif and Mono. **Katagami** (by Kevin Liu, under the SIL Open Font License, in `src/renderer/fonts/katagami/`) adds five faces: Sans, Round, Text, Serif and Mono. With Katagami chosen, the app's small mono labels use Katagami Mono too. Katagami's Sans, Round, Text and Serif carry Latin, Greek and Cyrillic; other scripts fall back to the system's fonts.
+Normie bundles two typeface families. **Geist** is the default, in Sans, Serif and Mono. **Katagami** (by Kevin Liu, under the SIL Open Font License, in `assets/fonts/katagami/`) adds five faces: Sans, Round, Text, Serif and Mono. With Katagami chosen, the app's small mono labels use Katagami Mono too. Katagami's Sans, Round, Text and Serif carry Latin, Greek and Cyrillic; other scripts fall back to the system's fonts.
 
 ### Themes
 
-By default Normie follows the system's light and dark with Normie Light and Normie Dark. In Settings → Appearance you can turn that off and pick one theme, or keep following the system and choose which theme stands in for light and which for dark. `Cmd-K` → "Theme: Follow the System" goes back to following it.
+By default Normie follows the system's light and dark with Normie Light and Normie Dark. In Settings → Appearance you can pick Light, Dark, or System Color Mode, and choose any light/dark Theme pair. `Cmd-K` → "Theme: Follow the System" goes back to following the system.
 
-Any VS Code color theme works: put its `.json` in a `themes/` folder in the data folder and it shows up without a restart. A file with a bundled theme's name replaces that theme. Normie uses only a theme's `colors`.
+Any VS Code color theme works: put its `.json` in a `themes/` folder in the data folder and it shows up without a restart. A file with a bundled Theme's name replaces that Theme. Normie uses only a theme's `colors`.
 
 ## Keys
 
@@ -137,7 +140,7 @@ These files live in the data folder, `~/Library/Application Support/normie/`. Ea
 
 ### Your own keys: `keymap.json`
 
-Each entry replaces an action's keys; `[]` unbinds it. Action ids are in `src/renderer/commands/registry.ts`. Problems (unknown actions, malformed keys, clashes) show as a note in the top bar.
+Each entry replaces an action's keys; `[]` unbinds it. Action ids are in [`crates/normie-core/src/keymap.rs`](crates/normie-core/src/keymap.rs). Problems (unknown actions, malformed keys, clashes) show as a note in the top bar.
 
 ```json
 { "thread.done": ["e", "y"], "thread.star": "Shift-S", "thread.mute": [] }
@@ -145,7 +148,7 @@ Each entry replaces an action's keys; `[]` unbinds it. Action ids are in `src/re
 
 ### Snippets: `snippets.json`
 
-Type `;` and a trigger in a message, then Tab, to expand it; or pick one by name from `Cmd-K` while writing.
+Type `;` and a trigger in a message, then Tab, to expand it; or pick one by name from `Cmd-K` while writing. You can also manage snippets in Settings → Mail.
 
 ```json
 { "thanks": "Thanks so much!", "sig": { "name": "Signature", "text": "Chris\nSent from Normie" } }
@@ -173,40 +176,30 @@ VS Code color theme files; see [Themes](#themes).
 
 ## Development
 
-The spec is [#3](https://github.com/xchrisbailey/normie/issues/3); the vocabulary (Account, Thread, Split, Done…) is in [`GLOSSARY.md`](GLOSSARY.md) and decisions are in [`docs/adr/`](docs/adr/).
+The vocabulary (Account, Thread, Split, Done…) is in [`GLOSSARY.md`](GLOSSARY.md) and decisions are in [`docs/adr/`](docs/adr/).
 
-`npm run dev:fake` runs with hot reload against the fake mailbox: window edits apply in place, and main, data and sync edits restart the app. `npm run dev` does the same with your real Accounts.
-
-`npm install` points git at `.githooks/`, whose pre-push hook runs `npm run verify`. CI runs the same check on macOS for every pull request and for `main` (`.github/workflows/verify.yml`).
+Enable `.githooks/` (`git config core.hooksPath .githooks`) so the pre-push hook checks every push before it leaves your Mac. CI runs the same verification suite on macOS for every pull request and push to `main` (`.github/workflows/verify.yml`).
 
 ### Commands
 
-| Command                                   | What it does                                                                                                                                                                           |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run build`                           | Build every process into `out/` with electron-vite (`electron.vite.config.mts`)                                                                                                        |
-| `npm run dev` / `npm run dev:fake`        | Run with hot reload. `dev:fake` uses the fake mailbox and its own data folder                                                                                                          |
-| `npm start`                               | Build and run the app                                                                                                                                                                  |
-| `npm run start:fake`                      | Build and run against a fake mailbox, no Account needed                                                                                                                                |
-| `npm run verify`                          | Typecheck, lint, format check, tests, process-boundary check and smoke: what the pre-push hook and CI run                                                                              |
-| `npm run lint`                            | oxlint with `@cloudflare/oxlint-config` (`oxlint.config.mts`), type-aware; warnings fail too                                                                                           |
-| `npm run format`                          | oxfmt (`.oxfmtrc.json`); verify runs `npm run format:check`                                                                                                                            |
-| `npm test`                                | Core tests over the fake provider                                                                                                                                                      |
-| `npm run typecheck`                       | TypeScript                                                                                                                                                                             |
-| `npm run smoke`                           | Launch the app hidden with the fake provider and drive it through its main screens                                                                                                     |
-| `npm run package`                         | The Mac app, a DMG and a zip in `dist/` (`npm run package:dir` for just the app)                                                                                                       |
-| `npm run signing-cert`                    | Once per Mac without a Developer ID certificate: a self-signed one to sign builds with (see [Installing](#installing-normie-as-an-app))                                                |
-| `npm run install-app`                     | Build the app and replace the copy in `/Applications` (refuses while Normie is running)                                                                                                |
-| `npm run smoke:packaged`                  | The smoke check against the packaged app                                                                                                                                               |
-| `npm run real-copy -- <probe.ts>`         | Run a probe (see `scripts/probes/`) against a read-only copy of your real store                                                                                                        |
-| `npm run bench`                           | The performance budgets against a 100,000-message fixture                                                                                                                              |
-| `GMAIL_USER=you@domain npm run test:live` | Read-only checks against real Gmail (browser sign-in). Add `GMAIL_LIVE_WRITE=1` to also mark one message Done and put it back, and `GMAIL_LIVE_SEND=1` to send one message to yourself |
+| Command                                                     | What it does                                                                              |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `cargo run -p normie-app`                                   | Build and launch Normie against your real Accounts                                        |
+| `cargo run -p normie-app -- --fake`                         | Build and launch against a seeded fake mailbox, no Account needed                         |
+| `cargo clippy --workspace --all-targets -- -D warnings`     | Lint the workspace (warnings fail)                                                        |
+| `cargo test --workspace`                                    | Run unit and integration tests across every crate                                         |
+| `cargo run -p normie-app -- --smoke`                        | Drive the UI headlessly through its main workflows against a fake mailbox                 |
+| `cargo run -p normie-app -- --webview-selftest`             | Verify the embedded `WKWebView` Reader CSP, Shadow DOM, and focus handoff                 |
+| `cargo run --release -p normie-bench -- --smoke`            | Quick release-mode benchmark check against a synthetic fixture                            |
+| `cargo run --release -p normie-bench`                       | Run full performance budgets against `bench/.fixtures/store-100k.sqlite`                  |
+| `cargo build --release -p normie-app -p normie-bundle`      | Build release binaries (`normie-app`, `normie-bundle`, `shipit`)                          |
 
 ### Releasing
 
-1. Bump `version` in `package.json` (and `package-lock.json`: `npm version <x.y.z> --no-git-tag-version` does both) and merge that to `main`.
+1. Bump the workspace `version` in `Cargo.toml` and merge that to `main`.
 2. Tag the merge commit and push the tag: `git tag v<x.y.z> && git push origin v<x.y.z>`.
 
-The `release` workflow then builds the app, signs it with the Developer ID certificate, has Apple notarize the app and the DMG, smokes the signed build, and attaches the DMG and zip to a GitHub Release. It fails when the tag doesn't match `package.json`. Pull requests that change the signing (the workflow, `build/entitlements.mac.plist`, `scripts/package.mjs`) run the same steps without the Release.
+The `release` workflow builds `Normie.app`, signs it with the Developer ID certificate, has Apple notarize the app and the DMG, runs `Normie --smoke` on the signed bundle, generates `latest-mac.json`, and attaches the DMG, zip, and manifest to a GitHub Release. It fails when the tag doesn't match `Cargo.toml`. Pull requests touching `.github/workflows/release.yml`, `build/entitlements.mac.plist`, `build/icon.png`, `crates/normie-bundle/**`, or `Cargo.toml` run the same packaging, signing, and notarization checks without creating a Release.
 
 It needs these repository secrets:
 
@@ -219,13 +212,16 @@ It needs these repository secrets:
 ### Layout
 
 ```
-src/
-├── core/      # the core: store, data service, sync engine, provider interface, fake provider, rpc
-├── main/      # Electron main: windows, menu bar, accounts and sign-in, themes, smoke and drive
-├── data/      # data utility process: owns SQLite
-├── sync/      # sync utility process: talks to mail servers
-├── preload/   # forwards the core's MessagePort into the page
-└── renderer/  # React UI; reaches the core only through its MessagePort
+crates/
+├── normie-core/    # SQLite WAL store, domains, config, themes, keymap, HTML sanitizer
+├── normie-sync/    # IMAP/SMTP client, Gmail OAuth2 PKCE, Account manager, sync & scheduler
+├── normie-app/     # Rune GPU UI, WKWebView Reader, macOS tray/menu/notifications, updater, smoke
+├── normie-bundle/  # Repo-owned macOS bundler, icon generator, signer, notarizer & shipit trampoline
+└── normie-bench/   # 100k-message performance benchmark and budget harness
+vendor/
+└── async-imap/     # Vendored IMAP client with Normie patches
+assets/             # Bundled Geist/Katagami fonts, VS Code themes, menu bar tray icons
+build/              # App icon (icon.png) and macOS entitlements (entitlements.mac.plist)
 ```
 
-New UI gets a step in `src/main/smoke.ts` that reaches it the way a person would, through `src/main/drive.ts`.
+New UI gets coverage in `crates/normie-app/src/smoke.rs` through `rune::HeadlessRuntime`.

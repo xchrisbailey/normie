@@ -12,14 +12,17 @@ Uses the default label names: needs-triage, needs-info, ready-for-agent, ready-f
 
 Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
-### ui-sdk
-
-Before using ui-sdk, follow the ui-sdk skill if it's installed, and read `node_modules/@ui-sdk/react/docs/llms.txt`. To build a new component, also search `node_modules/@ui-sdk/react/docs/core.md` by heading, and read `rendering.md` next to it.
-
 ### Checks
 
-`npm run verify` runs on every push (pre-push hook) and in CI on pull requests and `main` (`.github/workflows/verify.yml`, macOS); `npm run format` fixes what its format check finds. New UI gets a step in `src/main/smoke.ts` that reaches it the way a person does, through `src/main/drive.ts`; a bug fix's step fails on the old code first. `npm run bench` checks the budgets when a change touches the key path, memory or startup. `npm run dev:fake` is for looking at UI by hand; checks run against the build.
+Every push (`.githooks/pre-push`) and CI (`.github/workflows/verify.yml`, macOS) runs:
 
-### Rust rewrite (v0.2.0)
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `cargo run -p normie-app -- --smoke`
+- `cargo run --release -p normie-bench -- --smoke`
 
-Active Rust + Rune implementation lives on the `rust` branch; `main` stays on Electron `v0.1.x` in maintenance-only mode until cutover. See `docs/adr/0004-rust-and-rune.md` and `docs/architecture/rust-rune-v0.2.md`.
+New UI gets coverage in `crates/normie-app/src/smoke.rs` (driven through `rune::HeadlessRuntime`); a bug fix's check fails on the old code first. Run `cargo run -p normie-app -- --webview-selftest` when touching the `WKWebView` Reader, `cargo run --release -p normie-bench` when touching the key path, memory, or startup, and `cargo run -p normie-app -- --fake` for looking at UI by hand.
+
+### Architecture (v0.2.0)
+
+`main` runs the Rust + Rune `v0.2.0` workspace (`Cargo.toml`); legacy Electron `v0.1.x` is archived at tag `v0.1.3`. See `docs/adr/0004-rust-and-rune.md` and `docs/architecture/rust-rune-v0.2.md`.

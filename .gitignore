@@ -8,5 +8,5 @@ spikes/
 bench/.fixtures/
 /target
 
-# Fake-mailbox runs (npm run dev:fake, start:fake) keep their data here, away from the real app.
+# Fake-mailbox runs (--fake) keep their data here, away from the real app.
 .normie-fake/
