@@ -274,7 +274,7 @@ fn settings_accounts_tab_creates_reorders_edits_removes_and_persists_identities(
     click_key(&mut rt, "settings-open-btn");
     click_key(&mut rt, "settings-tab-accounts");
     assert_eq!(rt.state.settings_tab, SettingsTab::Accounts);
-    assert!(rt.find("account-row-fake:me@example.com").is_some());
+    assert!(rt.find("settings-account-fake:me@example.com").is_some());
 
     // Open Identities editor for the Account.
     click_key(&mut rt, "account-identities-btn-fake:me@example.com");
