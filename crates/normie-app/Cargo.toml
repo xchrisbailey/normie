@@ -1,0 +1,12 @@
+[package]
+name = "normie-app"
+version.workspace = true
+edition.workspace = true
+
+[features]
+tooling = ["rune/tooling"]
+
+[dependencies]
+normie-core.workspace = true
+normie-sync.workspace = true
+rune.workspace = true
