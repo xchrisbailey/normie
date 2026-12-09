@@ -2,10 +2,14 @@
 //! `j`/`k` navigation, `Done` persistence, and headless `--tree` tooling.
 
 use crate::app::{NormieApp, app_spec};
+use crate::commands::configure_app_menus;
+use crate::ui::palette;
 use normie_core::config::{Appearance, ColorMode};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,6 +49,28 @@ fn send_key(rt: &mut rune::Runtime<NormieApp>, key: Key) {
     rt.key(KeyEvent {
         key,
         mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_cmd(rt: &mut rune::Runtime<NormieApp>, ch: char) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_shift_text(rt: &mut rune::Runtime<NormieApp>, ch: &str) {
+    rt.key(KeyEvent {
+        key: Key::Text(ch.to_string()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
     });
     rt.frame(1.0 / 60.0);
 }
@@ -183,7 +209,125 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread still present in NormieApp state".to_string());
     }
 
-    // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree run.
+    // Verify Cmd+K Command Palette open, fuzzy filter, arrow & j/k selection, Escape, and Enter execution.
+    send_cmd(&mut rt, 'k');
+    if !rt.state.palette.open || rt.find("palette-modal").is_none() {
+        return Err("Cmd+K must open the Command Palette modal".to_string());
+    }
+    for ch in ["t", "h", "r", "e", "a", "d"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.state.palette.query.text != "thread" {
+        return Err(format!(
+            "expected palette query 'thread', got {:?}",
+            rt.state.palette.query.text
+        ));
+    }
+    if palette::filtered_items(&rt.state).len() < 2 {
+        return Err("expected at least 2 matches for 'thread' in Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Down);
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Down, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Up);
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after Up, got {}",
+            rt.state.palette.selected
+        ));
+    }
+    // Tab moves focus to palette-list where j/k also move selection.
+    send_key(&mut rt, Key::Tab);
+    send_text(&mut rt, "j");
+    if rt.state.palette.selected != 1 {
+        return Err(format!(
+            "expected palette selected=1 after Tab + 'j', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_text(&mut rt, "k");
+    if rt.state.palette.selected != 0 {
+        return Err(format!(
+            "expected palette selected=0 after 'k', got {}",
+            rt.state.palette.selected
+        ));
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Escape must dismiss the Command Palette".to_string());
+    }
+
+    // Reopen Command Palette with Cmd+K, filter to "done", and press Enter to mark Done.
+    send_cmd(&mut rt, 'k');
+    for ch in ["d", "o", "n", "e"] {
+        send_text(&mut rt, ch);
+    }
+    if rt.find("palette-item-thread.done").is_none() {
+        return Err("palette missing 'thread.done' when filtering for 'done'".to_string());
+    }
+    let count_before_palette = rt.state.rows.len();
+    send_key(&mut rt, Key::Enter);
+    if rt.state.palette.open || rt.find("palette-modal").is_some() {
+        return Err("Enter must close Command Palette after running command".to_string());
+    }
+    if rt.state.rows.len() != count_before_palette - 1
+        || rt.state.last_command.as_deref() != Some("thread.done")
+    {
+        return Err("Executing 'Mark Done' from Cmd+K did not mark thread Done".to_string());
+    }
+
+    // Verify '?' Key Help overlay opens, shows shortcuts, and closes with Escape.
+    send_shift_text(&mut rt, "?");
+    if !rt.state.key_help_open || rt.find("key-help-modal").is_none() {
+        return Err("'?' must open the Key Help overlay".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.key_help_open || rt.find("key-help-modal").is_some() {
+        return Err("Escape must dismiss the Key Help overlay".to_string());
+    }
+
+    // Verify dynamic keymap.json reload updates keybindings, Cmd+K shortcut, and '?' help sheet.
+    let keymap_path = tmp.dir.join("keymap.json");
+    std::fs::write(
+        &keymap_path,
+        r#"{"thread.done": "d", "palette.open": "Cmd-P"}"#,
+    )
+    .map_err(|e| format!("write smoke keymap.json: {e}"))?;
+    rt.state.reload_keymap_from_path(&keymap_path);
+    rt.frame(1.0 / 60.0);
+
+    let count_before_rebind = rt.state.rows.len();
+    send_text(&mut rt, "e");
+    if rt.state.rows.len() != count_before_rebind {
+        return Err(
+            "old 'e' binding should not run thread.done after keymap.json reload".to_string(),
+        );
+    }
+    send_text(&mut rt, "d");
+    if rt.state.rows.len() != count_before_rebind - 1 {
+        return Err("new 'd' binding from keymap.json must run thread.done".to_string());
+    }
+
+    // Rebound Cmd-P opens the Command Palette.
+    send_cmd(&mut rt, 'p');
+    if !rt.state.palette.open {
+        return Err("rebound 'Cmd-P' must open the Command Palette".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // '?' Key Help overlay reflects custom 'D' and '⌘P' bindings.
+    send_shift_text(&mut rt, "?");
+    let help_a11y = rt.accessibility_json().to_string();
+    if !help_a11y.contains("⌘P") {
+        return Err("Key Help overlay did not reflect overridden '⌘P' binding".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
     drop(rt);
 
     let reopened = Store::open(&tmp.db).map_err(|e| format!("reopen smoke store: {e}"))?;
@@ -197,19 +341,38 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Done thread was not persisted as archived in SQLite".to_string());
     }
 
-    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--tree`).
+    // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus).
     let tree_path = tmp.dir.join("tree.json");
     let tree_arg = tree_path
         .to_str()
         .ok_or_else(|| "non-utf8 temp path".to_string())?
         .to_string();
+    let script_path = tmp.dir.join("script.json");
+    std::fs::write(
+        &script_path,
+        serde_json::to_string(&json!([
+            {"t": 0.02, "menu": "palette.open"}
+        ]))
+        .map_err(|e| format!("serialize smoke script: {e}"))?,
+    )
+    .map_err(|e| format!("write smoke script: {e}"))?;
+    let script_arg = script_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 script path".to_string())?
+        .to_string();
 
-    App::new(app_spec(placeholder_init))
+    let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    configure_app_menus(app, &actions)
         .init(move || {
             NormieApp::from_store(reopened, Appearance::default(), ColorMode::System)
                 .expect("load NormieApp for --tree")
+                .with_app_handle(handle)
         })
         .args([
+            "--script".to_string(),
+            script_arg,
             "--tree".to_string(),
             tree_arg,
             "--scale".to_string(),
@@ -219,8 +382,13 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     let tree_json =
         std::fs::read_to_string(&tree_path).map_err(|e| format!("read tree.json: {e}"))?;
-    if !tree_json.contains("top-bar") || !tree_json.contains("inbox-scroll") {
-        return Err("tree.json missing expected Unified Inbox nodes".to_string());
+    if !tree_json.contains("top-bar")
+        || !tree_json.contains("inbox-scroll")
+        || !tree_json.contains("palette-modal")
+    {
+        return Err(
+            "tree.json missing expected Unified Inbox or Command Palette nodes".to_string(),
+        );
     }
 
     Ok(())

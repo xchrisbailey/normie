@@ -1,12 +1,22 @@
 //! Application state, bundled fonts, and keyboard/command routing.
 
+use crate::commands::{color_scheme_of, dispatch_command, sync_native_menu, token_of_key_event};
 use crate::ui::inbox;
+use crate::ui::key_help;
+use crate::ui::palette::{self, PaletteState};
 use crate::ui::theme::ThemePalette;
 use normie_core::config::{Appearance, ColorMode};
 use normie_core::domain::ThreadRow;
+use normie_core::keymap::{
+    Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
+    merge_keymap,
+};
 use normie_core::store::{Store, StoreError};
 use normie_sync::provider::MailProvider;
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx};
+use rune::{AppHandle, AppSpec, Cx, El, KeyEvent, Tx};
+use serde_json::Value;
+use std::path::Path;
+use std::time::Instant;
 
 /// Default `Unified Inbox` query limit.
 pub const INBOX_LIMIT: usize = 5000;
@@ -39,6 +49,14 @@ pub struct NormieApp {
     pub version: u64,
     pub color_mode: ColorMode,
     pub appearance: Appearance,
+    pub actions: Vec<ResolvedAction>,
+    pub resolver: KeyResolver,
+    pub keymap_problems: Vec<String>,
+    pub palette: PaletteState,
+    pub key_help_open: bool,
+    pub last_command: Option<String>,
+    pub app_handle: Option<AppHandle<NormieApp>>,
+    started_at: Instant,
 }
 
 impl NormieApp {
@@ -59,6 +77,8 @@ impl NormieApp {
         color_mode: ColorMode,
     ) -> Result<Self, StoreError> {
         let rows = store.unified_inbox(INBOX_LIMIT)?;
+        let merged = merge_keymap(DEFAULT_ACTIONS, None);
+        let resolver = KeyResolver::new(&merged.actions, 1000);
         Ok(Self {
             store,
             providers,
@@ -67,7 +87,44 @@ impl NormieApp {
             version: 1,
             color_mode,
             appearance,
+            actions: merged.actions,
+            resolver,
+            keymap_problems: merged.problems,
+            palette: PaletteState::default(),
+            key_help_open: false,
+            last_command: None,
+            app_handle: None,
+            started_at: Instant::now(),
         })
+    }
+
+    /// Attaches an [`AppHandle<NormieApp>`] for dynamic native menu and color-scheme updates.
+    pub fn with_app_handle(mut self, handle: AppHandle<NormieApp>) -> Self {
+        self.app_handle = Some(handle);
+        self
+    }
+
+    /// Active keyboard/command context (`List` in the Unified Inbox).
+    pub fn active_context(&self) -> Context {
+        Context::List
+    }
+
+    /// Reloads keybindings from a parsed `keymap.json` value and refreshes native menus.
+    pub fn reload_keymap(&mut self, value: Option<&Value>) {
+        let merged = merge_keymap(DEFAULT_ACTIONS, value);
+        self.actions = merged.actions;
+        self.keymap_problems = merged.problems;
+        self.resolver.set_actions(&self.actions);
+        sync_native_menu(self);
+    }
+
+    /// Reloads keybindings from `path` (`keymap.json`) on disk and refreshes native menus.
+    pub fn reload_keymap_from_path(&mut self, path: &Path) {
+        let merged = load_keymap_or_default(path);
+        self.actions = merged.actions;
+        self.keymap_problems = merged.problems;
+        self.resolver.set_actions(&self.actions);
+        sync_native_menu(self);
     }
 
     /// Returns the currently selected [`ThreadRow`], if any.
@@ -75,13 +132,12 @@ impl NormieApp {
         self.rows.get(self.selected)
     }
 
-    /// Moves selection by `delta` (`+1` for `j`/`Down`, `-1` for `k`/`Up`) and scrolls into view.
-    pub fn move_selection(&mut self, delta: isize, tx: Option<&mut Tx>) {
+    /// Moves selection to `index` (clamped to valid bounds) and scrolls into view.
+    pub fn select_index(&mut self, index: usize, tx: Option<&mut Tx>) {
         if self.rows.is_empty() {
             return;
         }
-        let max = self.rows.len() - 1;
-        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
+        let next = index.min(self.rows.len() - 1);
         if next != self.selected {
             self.selected = next;
             if let Some(tx) = tx
@@ -92,6 +148,55 @@ impl NormieApp {
                     format!("row-{}-{}", row.account_id, row.thread_key),
                 );
             }
+        }
+    }
+
+    /// Moves selection by `delta` (`+1` for `j`/`Down`, `-1` for `k`/`Up`) and scrolls into view.
+    pub fn move_selection(&mut self, delta: isize, tx: Option<&mut Tx>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max = self.rows.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max as isize) as usize;
+        self.select_index(next, tx);
+    }
+
+    /// Opens or closes the `Cmd+K` Command Palette overlay.
+    pub fn toggle_palette(&mut self, _tx: Option<&mut Tx>) {
+        self.palette.open = !self.palette.open;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        if self.palette.open {
+            self.key_help_open = false;
+        }
+        self.resolver.reset();
+    }
+
+    /// Opens or closes the `?` keyboard shortcut help overlay.
+    pub fn toggle_key_help(&mut self, _tx: Option<&mut Tx>) {
+        self.key_help_open = !self.key_help_open;
+        if self.key_help_open {
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.palette.selected = 0;
+        }
+        self.resolver.reset();
+    }
+
+    /// Dismisses any open modal overlay (`Palette` or `KeyHelp`).
+    pub fn close_overlays(&mut self, _tx: Option<&mut Tx>) {
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.key_help_open = false;
+        self.resolver.reset();
+    }
+
+    /// Updates [`ColorMode`] and notifies the attached [`AppHandle`] if present.
+    pub fn set_color_mode(&mut self, mode: ColorMode) {
+        self.color_mode = mode;
+        if let Some(handle) = &self.app_handle {
+            handle.set_color_scheme(color_scheme_of(mode));
         }
     }
 
@@ -121,30 +226,16 @@ impl NormieApp {
         true
     }
 
-    /// Routes keyboard events (`j`/`k`, `Down`/`Up`, `e`).
+    /// Routes keyboard events uniformly through the central command registry & [`KeyResolver`].
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
-        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        let Some(token) = token_of_key_event(ev) else {
             return false;
-        }
-        match &ev.key {
-            Key::Down => {
-                self.move_selection(1, tx);
-                true
-            }
-            Key::Up => {
-                self.move_selection(-1, tx);
-                true
-            }
-            Key::Text(t) if t == "j" => {
-                self.move_selection(1, tx);
-                true
-            }
-            Key::Text(t) if t == "k" => {
-                self.move_selection(-1, tx);
-                true
-            }
-            Key::Text(t) if t == "e" => self.mark_selected_done(tx),
-            _ => false,
+        };
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        match self.resolver.feed(&token, self.active_context(), now_ms) {
+            Resolution::Action(id) => dispatch_command(self, &id, tx),
+            Resolution::Pending => true,
+            Resolution::None => false,
         }
     }
 }
@@ -157,7 +248,13 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Top-level view builder passed to [`AppSpec`].
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let palette = ThemePalette::resolve(state.color_mode, cx.system_dark());
-    inbox::view(state, &palette)
+    let mut root = inbox::view(state, &palette);
+    if state.palette.open {
+        root = root.child(palette::view(state, &palette));
+    } else if state.key_help_open {
+        root = root.child(key_help::view(state, &palette));
+    }
+    root
 }
 
 /// Builds the [`AppSpec`] configured with Normie's bundled Geist & Katagami fonts.
