@@ -1,0 +1,130 @@
+name: release-rust
+
+# Builds Normie.app from the Rust workspace, signs inside-out with Developer ID Application,
+# notarizes and staples both Normie.app and the DMG, and attaches the DMG and zip to a GitHub Release.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [rust]
+    paths:
+      - .github/workflows/release-rust.yml
+      - build/entitlements.mac.plist
+      - build/icon.svg
+      - crates/normie-bundle/**
+      - Cargo.toml
+  workflow_dispatch:
+
+concurrency:
+  group: release-rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # Fork pull requests get no secrets, so there is nothing to sign or notarize with.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read workspace version
+        id: meta
+        run: |
+          version=$(grep '^version = ' Cargo.toml | head -n1 | sed -E 's/version = "(.*)"/\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Tag matches Cargo.toml workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ "${GITHUB_REF_NAME#v}" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml version ${{ steps.meta.outputs.version }}"
+            exit 1
+          fi
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release -p normie-app -p normie-bundle
+
+      - name: Import Developer ID certificate into ephemeral keychain
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/normie-signing.keychain-db"
+          keychain_pass=$(uuidgen)
+          p12="$RUNNER_TEMP/cert.p12"
+          echo "$CSC_LINK" | base64 --decode > "$p12"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security import "$p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+          rm -f "$p12"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Write App Store Connect API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          echo "APPLE_API_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Assemble, sign, notarize, and package Normie.app, zip, and DMG
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          target/release/normie-bundle package \
+            --version "${{ steps.meta.outputs.version }}" \
+            --binary target/release/normie-app \
+            --shipit-bin target/release/shipit \
+            --svg build/icon.svg \
+            --entitlements build/entitlements.mac.plist \
+            --out-dir dist \
+            --require-developer-id \
+            --team-id 5U2B7W5F39 \
+            --notarize \
+            --verify-gatekeeper
+
+      - name: Verify Developer ID, Hardened Runtime, and packaged smoke test
+        run: |
+          signature=$(codesign -dvv dist/Normie.app 2>&1)
+          echo "$signature" | grep '^Authority=Developer ID Application:'
+          echo "$signature" | grep '^TeamIdentifier=5U2B7W5F39'
+          echo "$signature" | grep 'flags=.*(runtime)'
+          ./dist/Normie.app/Contents/MacOS/Normie --smoke
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: normie-mac
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.zip --verify-tag --title "Normie ${GITHUB_REF_NAME#v}" --generate-notes

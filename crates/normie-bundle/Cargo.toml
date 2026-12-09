@@ -1,0 +1,12 @@
+[package]
+name = "normie-bundle"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "shipit"
+path = "src/bin/shipit.rs"
+
+[dependencies]
+resvg = "0.50"
+thiserror.workspace = true
