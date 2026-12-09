@@ -57,6 +57,8 @@ pub struct DraftSyncOutcome {
 pub type StatusCallback = Arc<dyn Fn(&str, AccountSyncStatus) + Send + Sync>;
 /// Callback invoked when synced changes alter the `Unified Inbox`.
 pub type InboxChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
+/// Callback invoked with newly arrived `Thread` keys (`"account_id:thread_key"`) after incremental sync.
+pub type ArrivedThreadsCallback = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 /// Callback invoked when the pending triage/outbox status changes.
 pub type PendingStatusCallback = Arc<dyn Fn(PendingStatus) + Send + Sync>;
 /// Callback invoked when a change fails permanently and is rolled back locally.
@@ -67,6 +69,7 @@ pub type ChangeFailedCallback = Arc<dyn Fn(ChangeRollbackNotice) + Send + Sync>;
 pub struct SyncObserver {
     pub on_status: StatusCallback,
     pub on_inbox_changed: InboxChangedCallback,
+    pub on_arrived_threads: ArrivedThreadsCallback,
     pub on_pending_changed: PendingStatusCallback,
     pub on_change_failed: ChangeFailedCallback,
 }
@@ -76,6 +79,7 @@ impl Default for SyncObserver {
         Self {
             on_status: Arc::new(|_, _| {}),
             on_inbox_changed: Arc::new(|_| {}),
+            on_arrived_threads: Arc::new(|_| {}),
             on_pending_changed: Arc::new(|_| {}),
             on_change_failed: Arc::new(|_| {}),
         }
@@ -687,6 +691,7 @@ impl SyncEngine {
         let now_ms = current_epoch_ms();
         let mut any_inbox_changed = false;
         let mut any_replay_needed = false;
+        let mut arrived_threads = Vec::new();
 
         if cs.headers.is_empty() {
             let batch = ApplyChangesBatch {
@@ -702,6 +707,7 @@ impl SyncEngine {
                 .map_err(|e| SyncError::Other(e.to_string()))?;
             any_inbox_changed |= res.inbox_changed;
             any_replay_needed |= res.replay_needed;
+            arrived_threads.extend(res.arrived_threads);
         } else {
             let total = cs.headers.len();
             let mut flag_changes = Some(cs.flag_changes);
@@ -732,11 +738,15 @@ impl SyncEngine {
                     .map_err(|e| SyncError::Other(e.to_string()))?;
                 any_inbox_changed |= res.inbox_changed;
                 any_replay_needed |= res.replay_needed;
+                arrived_threads.extend(res.arrived_threads);
             }
         }
 
         if any_inbox_changed {
             self.emit_inbox_changed();
+        }
+        if !arrived_threads.is_empty() {
+            (self.observer.on_arrived_threads)(arrived_threads);
         }
         if any_replay_needed {
             self.emit_pending_changed();

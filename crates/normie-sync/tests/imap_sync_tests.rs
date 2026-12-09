@@ -1095,3 +1095,95 @@ async fn server_search_uses_standard_uid_search_on_generic_imap_and_merges_older
     assert_eq!(results[0].subject, "Legacy COBOL Report");
     assert!(results[0].snippet.contains("Deep archive COBOL analysis"));
 }
+
+#[tokio::test]
+async fn sync_observer_emits_arrived_threads_only_after_initial_sync() {
+    let server = MockImapServer::start_gmail().await.unwrap();
+    let cur_ms = now_ms();
+    let initial_raw = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@gmail.com",
+        "Initial thread",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<init-1@example.com>",
+        "Initial body",
+    );
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            initial_raw,
+            vec![],
+            vec!["\\Inbox".to_string()],
+            Some(9101),
+            cur_ms - 5_000,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "gmail:me@gmail.com".to_string();
+    let arrived = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let observer = SyncObserver {
+        on_arrived_threads: {
+            let arrived = Arc::clone(&arrived);
+            Arc::new(move |keys| {
+                arrived.lock().unwrap().push(keys);
+            })
+        },
+        ..SyncObserver::default()
+    };
+
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@gmail.com".to_string(),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        observer,
+    );
+
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+    assert!(
+        arrived.lock().unwrap().is_empty(),
+        "initial sync must not emit arrived_threads"
+    );
+
+    // Deliver a fresh message after initial sync (with current RFC 2822 Date header).
+    let fresh_date = chrono::DateTime::from_timestamp_millis(now_ms())
+        .unwrap()
+        .to_rfc2822();
+    let fresh_raw = sample_rfc5322(
+        "Grace <grace@example.com>",
+        "me@gmail.com",
+        "Fresh arrival",
+        &fresh_date,
+        "<fresh-2@example.com>",
+        "Fresh body",
+    );
+    server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            fresh_raw,
+            vec![],
+            vec!["\\Inbox".to_string()],
+            Some(9102),
+            cur_ms,
+        )
+        .await;
+
+    engine.sync_once().await.unwrap();
+    let batches = arrived.lock().unwrap().clone();
+    assert_eq!(
+        batches,
+        vec![vec![normie_core::domain::thread_row_key(&acct_id, "9102")]]
+    );
+}

@@ -2500,6 +2500,7 @@ dependencies = [
  "objc2-web-kit",
  "reqwest",
  "rune",
+ "rune-notify",
  "rusqlite",
  "semver",
  "serde",
@@ -4008,6 +4009,22 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3b22dcb52ce08243f6ebfe9daf6d42ba695efd27#3b22dcb52ce08243f6ebfe9daf6d42ba695efd27"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3b22dcb52ce08243f6ebfe9daf6d42ba695efd27#3b22dcb52ce08243f6ebfe9daf6d42ba695efd27"
+dependencies = [
+ "async-channel 2.5.0",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core",
+ "windows-registry",
+ "zbus",
+]
 
 [[package]]
 name = "rune-paint"
