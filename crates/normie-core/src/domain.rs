@@ -61,6 +61,22 @@ pub struct Identity {
     pub name: Option<String>,
 }
 
+impl Identity {
+    /// Converts this [`Identity`] into an [`Address`] for Composer/MIME headers.
+    pub fn to_address(&self) -> Address {
+        Address {
+            name: self.name.clone().filter(|n| !n.trim().is_empty()),
+            address: self.address.clone(),
+        }
+    }
+}
+
+impl From<&Identity> for Address {
+    fn from(value: &Identity) -> Self {
+        value.to_address()
+    }
+}
+
 /// One mailbox the user signs into on one mail server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +87,32 @@ pub struct Account {
     pub status: AccountStatus,
     #[serde(default)]
     pub identities: Vec<Identity>,
+}
+
+impl Account {
+    /// Returns this Account's configured [`Identity`] list, falling back to its login email.
+    pub fn effective_identities(&self) -> Vec<Identity> {
+        if self.identities.is_empty() {
+            vec![Identity {
+                account_id: self.id.clone(),
+                address: self.email.clone(),
+                name: None,
+            }]
+        } else {
+            self.identities.clone()
+        }
+    }
+
+    /// Returns this Account's default sending [`Address`] (first `Identity`, or `email` if none).
+    pub fn default_identity_address(&self) -> Address {
+        self.identities
+            .first()
+            .map(Identity::to_address)
+            .unwrap_or_else(|| Address {
+                name: None,
+                address: self.email.clone(),
+            })
+    }
 }
 
 /// A saved filter over the `Unified Inbox`, shown as a tab.
@@ -100,6 +142,16 @@ pub struct Mailbox {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MailboxRole>,
+}
+
+/// Available `Label`s for one [`Account`] and whether applying one moves the `Thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelSet {
+    /// True on folder-only servers where applying a `Label` moves the `Thread`.
+    pub moves: bool,
+    /// Sorted user `Label` names for this `Account`.
+    pub names: Vec<String>,
 }
 
 /// Server capability flags driving [`MailProvider`](normie_sync) behavior.
@@ -248,15 +300,6 @@ pub struct PendingChange {
     pub attempts: i64,
 }
 
-/// Available `Label`s for an [`Account`]: multi-label tags on Gmail, or folder destinations on folder-only servers.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelSet {
-    /// `true` on folder-only servers where applying a `Label` moves the `Thread` (at most one `Label`).
-    pub moves: bool,
-    pub names: Vec<String>,
-}
-
 /// Counts of pending triage/outbox operations and those waiting after at least one server error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PendingStatus {
@@ -313,6 +356,37 @@ impl OutboxState {
 pub struct ParsedAddresses {
     pub addresses: Vec<Address>,
     pub invalid: Vec<String>,
+}
+
+/// The entry currently being typed in an address field (everything after the last `,` or `;`
+/// outside quotes and `<...>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CurrentAddressEntry {
+    pub head: String,
+    pub entry: String,
+}
+
+/// Splits `input` into `(head, entry)` where `entry` is the trimmed trailing segment after
+/// the last `,` or `;` outside quotes and angle brackets.
+pub fn current_address_entry(input: &str) -> CurrentAddressEntry {
+    let mut quoted = false;
+    let mut angle = 0usize;
+    let mut cut = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '<' && !quoted {
+            angle += 1;
+        } else if ch == '>' && !quoted {
+            angle = angle.saturating_sub(1);
+        } else if (ch == ',' || ch == ';') && !quoted && angle == 0 {
+            cut = idx + ch.len_utf8();
+        }
+    }
+    CurrentAddressEntry {
+        head: input[..cut].to_string(),
+        entry: input[cut..].trim().to_string(),
+    }
 }
 
 fn is_valid_email_addr(addr: &str) -> bool {

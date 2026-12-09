@@ -161,11 +161,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
             label_style,
             note_style,
         ),
-        SettingsTab::Mail => placeholder_tab(
-            "Mail",
-            "Notifications and triage preferences land in M3/M5.",
+        SettingsTab::Mail => mail_tab(
+            state,
             palette,
             heading_style,
+            body_style,
+            label_style,
             note_style,
         ),
         SettingsTab::General => general_tab(
@@ -189,11 +190,13 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, system_dark: bool) -> El 
                 col()
                     .key("settings-body")
                     .w_full()
-                    .max_w(if state.settings_tab == SettingsTab::Splits {
-                        920.0
-                    } else {
-                        720.0
-                    })
+                    .max_w(
+                        if matches!(state.settings_tab, SettingsTab::Splits | SettingsTab::Mail) {
+                            920.0
+                        } else {
+                            720.0
+                        },
+                    )
                     .gap(28.0)
                     .child(body_content),
             ),
@@ -263,13 +266,28 @@ fn accounts_tab(
             let kind_label = account_kind_label(state, acct);
             let confirming = state.removing_account_id.as_deref() == Some(acct.id.as_str());
 
-            let mut info = col().gap(2.0).child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(&acct.email).font(label_style).color(palette.fg))
-                    .child(text(kind_label).font(note_style).color(palette.fg3)),
-            );
+            let default_addr = acct.default_identity_address();
+            let default_display = match &default_addr.name {
+                Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), default_addr.address),
+                _ => default_addr.address.clone(),
+            };
+            let idents_count = acct.effective_identities().len();
+            let idents_summary = if idents_count > 1 {
+                format!("Default: {default_display} ({idents_count} identities)")
+            } else {
+                format!("From: {default_display}")
+            };
+
+            let mut info = col()
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(&acct.email).font(label_style).color(palette.fg))
+                        .child(text(kind_label).font(note_style).color(palette.fg3)),
+                )
+                .child(text(idents_summary).font(note_style).color(palette.fg3));
             if acct.status == AccountStatus::NeedsSignIn {
                 let err_text = state
                     .sign_in_errors
@@ -341,6 +359,18 @@ fn accounts_tab(
                             .child(text("Sign in again").font(note_style).color(palette.accent)),
                     );
                 }
+                let id_idents = acct_id.clone();
+                row_actions = row_actions.child(action_pill(
+                    format!("account-identities-btn-{id_idents}"),
+                    "Identities…",
+                    format!("Identities for {}", acct.email),
+                    true,
+                    palette,
+                    note_style,
+                    move |app| {
+                        app.open_identity_editor(&id_idents);
+                    },
+                ));
                 let id_rem = acct_id.clone();
                 row_actions.child(action_pill(
                     format!("settings-account-remove-{id_rem}"),
@@ -415,20 +445,528 @@ fn accounts_tab(
         ));
 
     root = root.child(add_bar);
+    if let Some(ed) = &state.identity_editor {
+        root = root.child(identity_editor_panel(
+            ed,
+            palette,
+            heading_style,
+            body_style,
+            label_style,
+            note_style,
+        ));
+    }
     root
 }
 
-fn placeholder_tab(
-    title: &str,
-    note: &str,
+fn mail_tab(
+    state: &NormieApp,
     palette: &ThemePalette,
     heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
-    col()
+    let mono_style = TextStyle::new((f32::from(state.appearance.size) - 2.0).max(10.0), 500.0)
+        .family(Family::Mono);
+    let mut list_col = col()
+        .key("settings-snippets-list")
+        .grow(1.0)
+        .min_w(0.0)
         .gap(8.0)
-        .child(text(title).font(heading_style).color(palette.fg))
-        .child(text(note).font(note_style).color(palette.fg3))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(text("Snippets").font(heading_style).color(palette.fg))
+                        .child(
+                            text("Reusable text in snippets.json. Type ;trigger then Tab in the Composer, or open the Snippet picker.")
+                                .font(note_style)
+                                .color(palette.fg3),
+                        ),
+                )
+                .child(action_pill(
+                    "snippet-new-btn".to_string(),
+                    "+ New Snippet",
+                    "New Snippet".to_string(),
+                    true,
+                    palette,
+                    label_style,
+                    |app| {
+                        app.snippet_editor.reset();
+                    },
+                )),
+        );
+
+    if state.snippets.is_empty() {
+        list_col = list_col.child(
+            el().key("settings-snippets-empty")
+                .w_full()
+                .px(12.0)
+                .py(14.0)
+                .radius(8.0)
+                .fill(palette.paper)
+                .border(1.0, palette.line)
+                .child(
+                    text("No Snippets yet. Add one on the right or edit snippets.json directly.")
+                        .font(note_style)
+                        .color(palette.fg3),
+                ),
+        );
+    } else {
+        for s in &state.snippets {
+            let trig = s.trigger.clone();
+            let trig_edit = s.clone();
+            let trig_del = trig.clone();
+            let is_editing = state
+                .snippet_editor
+                .editing_trigger
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&trig));
+            let preview_line = s.text.lines().next().unwrap_or("").trim();
+
+            list_col = list_col.child(
+                row()
+                    .key(format!("snippet-row-{trig}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .radius(8.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(if is_editing {
+                        palette.sel
+                    } else {
+                        palette.paper
+                    })
+                    .border(
+                        1.0,
+                        if is_editing {
+                            palette.accent
+                        } else {
+                            palette.line
+                        },
+                    )
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(text(&s.name).font(label_style).color(palette.fg))
+                                    .child(
+                                        el().px(6.0).py(1.0).radius(4.0).fill(palette.well).child(
+                                            text(format!(";{trig}"))
+                                                .font(mono_style)
+                                                .color(palette.fg2),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                text(preview_line)
+                                    .font(note_style)
+                                    .color(palette.fg3)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(action_pill(
+                                format!("snippet-edit-{trig}"),
+                                "Edit",
+                                format!("Edit snippet {trig}"),
+                                true,
+                                palette,
+                                note_style,
+                                move |app| {
+                                    app.snippet_editor.load_snippet(&trig_edit);
+                                },
+                            ))
+                            .child(action_pill(
+                                format!("snippet-delete-{trig}"),
+                                "Delete",
+                                format!("Delete snippet {trig}"),
+                                true,
+                                palette,
+                                note_style,
+                                move |app| {
+                                    if app
+                                        .snippet_editor
+                                        .editing_trigger
+                                        .as_deref()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case(&trig_del))
+                                    {
+                                        app.snippet_editor.reset();
+                                    }
+                                    let _ = app.delete_snippet(&trig_del);
+                                },
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let ed = &state.snippet_editor;
+    let form_title = match &ed.editing_trigger {
+        Some(t) => format!("Edit Snippet (;{t})"),
+        None => "Create Snippet".to_string(),
+    };
+    let save_label = if ed.editing_trigger.is_some() {
+        "Save Snippet"
+    } else {
+        "Create Snippet"
+    };
+
+    let mut form = col()
+        .key("settings-snippet-form")
+        .w(360.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line)
+        .child(text(form_title).font(heading_style).color(palette.fg))
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("Trigger (typed after ;)")
+                        .font(note_style)
+                        .color(palette.fg2),
+                )
+                .child(field_input(
+                    "snippet-form-trigger",
+                    &ed.trigger,
+                    "thanks",
+                    palette,
+                    body_style,
+                    |app| &mut app.snippet_editor.trigger,
+                )),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Name (optional)").font(note_style).color(palette.fg2))
+                .child(field_input(
+                    "snippet-form-name",
+                    &ed.name,
+                    "Thanks so much",
+                    palette,
+                    body_style,
+                    |app| &mut app.snippet_editor.name,
+                )),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Text").font(note_style).color(palette.fg2))
+                .child(
+                    text_input(&ed.text, body_style)
+                        .key("snippet-form-text")
+                        .label("Snippet text")
+                        .w_full()
+                        .min_h(90.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.line2)
+                        .color(palette.fg)
+                        .placeholder("Thanks so much!", palette.fg3)
+                        .caret(palette.accent, palette.sel)
+                        .return_inserts_newline(true)
+                        .on_edit(|app: &mut NormieApp| &mut app.snippet_editor.text),
+                ),
+        );
+
+    if let Some(ref err) = ed.error {
+        form = form.child(
+            text(err)
+                .key("snippet-form-error")
+                .font(note_style)
+                .color(palette.ansi[1]),
+        );
+    }
+
+    let mut form_actions = row().gap(8.0).child(
+        el().key("snippet-form-save")
+            .role("button")
+            .label(save_label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(14.0)
+            .py(7.0)
+            .radius(6.0)
+            .fill(palette.accent)
+            .on_press(|app: &mut NormieApp| {
+                let orig = app.snippet_editor.editing_trigger.clone();
+                let res = app
+                    .snippet_editor
+                    .to_snippet()
+                    .and_then(|snippet| app.save_snippet(orig.as_deref(), snippet));
+                match res {
+                    Ok(()) => app.snippet_editor.reset(),
+                    Err(err) => app.snippet_editor.error = Some(err),
+                }
+            })
+            .child(text(save_label).font(label_style).color(palette.accent_fg)),
+    );
+    if ed.editing_trigger.is_some() {
+        form_actions = form_actions.child(action_pill(
+            "snippet-form-cancel".to_string(),
+            "Cancel",
+            "Cancel editing Snippet".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.snippet_editor.reset();
+            },
+        ));
+    }
+    form = form.child(form_actions);
+
+    let columns = row()
+        .w_full()
+        .gap(24.0)
+        .items_start()
+        .child(list_col)
+        .child(form);
+    let mut root = col()
+        .key("settings-snippets-section")
+        .w_full()
+        .gap(16.0)
+        .child(columns);
+    if !state.snippet_problems.is_empty() {
+        root = root.child(
+            text(format!(
+                "snippets.json notes: {}",
+                state.snippet_problems.join("; ")
+            ))
+            .font(note_style)
+            .color(palette.ansi[1]),
+        );
+    }
+    root
+}
+
+fn identity_editor_panel(
+    ed: &crate::app::IdentityEditorState,
+    palette: &ThemePalette,
+    heading_style: TextStyle,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let mut editor = col()
+        .key("identity-editor")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line2)
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text(format!("Identities for {}", ed.account_email))
+                        .font(heading_style)
+                        .color(palette.fg),
+                )
+                .child(
+                    text("The first Identity is the default for new mail. The server must allow sending as each address.")
+                        .font(note_style)
+                        .color(palette.fg3)
+                        .wrap(),
+                ),
+        );
+
+    let can_remove = ed.rows.len() > 1;
+    for (idx, row_edit) in ed.rows.iter().enumerate() {
+        let is_default = idx == 0;
+        let default_btn = el()
+            .key(format!("identity-default-{idx}"))
+            .role("button")
+            .label(if is_default {
+                "Default Identity"
+            } else {
+                "Make Default Identity"
+            })
+            .focusable(true)
+            .cursor(if is_default {
+                Cursor::Default
+            } else {
+                Cursor::Pointer
+            })
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(if is_default {
+                palette.sel
+            } else {
+                palette.well
+            })
+            .border(
+                1.0,
+                if is_default {
+                    palette.accent
+                } else {
+                    palette.line
+                },
+            )
+            .on_press(move |app: &mut NormieApp| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.make_default(idx);
+                }
+            })
+            .child(
+                text(if is_default { "Default" } else { "Set default" })
+                    .font(note_style)
+                    .color(if is_default {
+                        palette.accent
+                    } else {
+                        palette.fg2
+                    }),
+            );
+
+        let name_input = text_input(&row_edit.name, body_style)
+            .key(format!("identity-name-{idx}"))
+            .label("Identity display name")
+            .w(180.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(palette.well)
+            .border(1.0, palette.line2)
+            .color(palette.fg)
+            .placeholder("Name", palette.fg3)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit(move |app: &mut NormieApp| {
+                &mut app
+                    .identity_editor
+                    .as_mut()
+                    .expect("identity_editor active")
+                    .rows[idx]
+                    .name
+            });
+
+        let address_input = text_input(&row_edit.address, body_style)
+            .key(format!("identity-address-{idx}"))
+            .label("Identity email address")
+            .grow(1.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(palette.well)
+            .border(1.0, palette.line2)
+            .color(palette.fg)
+            .placeholder("address@example.com", palette.fg3)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit(move |app: &mut NormieApp| {
+                &mut app
+                    .identity_editor
+                    .as_mut()
+                    .expect("identity_editor active")
+                    .rows[idx]
+                    .address
+            });
+
+        let remove_btn = action_pill(
+            format!("identity-remove-{idx}"),
+            "×",
+            format!("Remove Identity {}", idx + 1),
+            can_remove,
+            palette,
+            label_style,
+            move |app| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.remove_row(idx);
+                }
+            },
+        );
+
+        editor = editor.child(
+            row()
+                .key(format!("identity-row-{idx}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(default_btn)
+                .child(name_input)
+                .child(address_input)
+                .child(remove_btn),
+        );
+    }
+
+    editor = editor.child(
+        row().w_full().child(action_pill(
+            "identity-add-btn".to_string(),
+            "+ Add Identity",
+            "Add Identity".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                if let Some(ed) = app.identity_editor.as_mut() {
+                    ed.add_row();
+                }
+            },
+        )),
+    );
+
+    if let Some(ref err) = ed.error {
+        editor = editor.child(
+            text(err)
+                .key("identity-editor-error")
+                .font(note_style)
+                .color(palette.ansi[1]),
+        );
+    }
+
+    editor.child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(action_pill(
+                "identity-cancel-btn".to_string(),
+                "Cancel",
+                "Cancel editing Identities".to_string(),
+                true,
+                palette,
+                label_style,
+                |app| {
+                    app.identity_editor = None;
+                },
+            ))
+            .child(
+                el().key("identity-save-btn")
+                    .role("button")
+                    .label("Save Identities")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(14.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(palette.accent)
+                    .on_press(|app: &mut NormieApp| {
+                        let _ = app.save_identity_editor();
+                    })
+                    .child(text("Save").font(label_style).color(palette.accent_fg)),
+            ),
+    )
 }
 
 fn general_tab(

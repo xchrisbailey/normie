@@ -271,6 +271,18 @@ pub fn save_settings_atomic(path: &Path, settings: &Settings) -> Result<(), Conf
     );
 
     let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
+    write_file_atomic(path, serialized.as_bytes())?;
+    Ok(())
+}
+
+/// Writes `bytes` + trailing newline to `path` atomically (`write` + `sync_all` + `rename`).
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -279,12 +291,12 @@ pub fn save_settings_atomic(path: &Path, settings: &Settings) -> Result<(), Conf
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("settings.json");
+        .unwrap_or("config.json");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(serialized.as_bytes())?;
+        file.write_all(bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         std::fs::rename(&tmp_path, path)?;
@@ -293,7 +305,7 @@ pub fn save_settings_atomic(path: &Path, settings: &Settings) -> Result<(), Conf
 
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io(err));
+        return Err(err);
     }
 
     Ok(())

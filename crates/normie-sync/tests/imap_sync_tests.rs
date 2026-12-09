@@ -556,6 +556,8 @@ async fn icloud_folder_only_sync_threading_sent_archive_trash_and_copy_expunge_m
             "Sent Messages".to_string(),
             "Archive".to_string(),
             "Deleted Messages".to_string(),
+            "Personal".to_string(),
+            "Work".to_string(),
         ]
     );
     assert_eq!(

@@ -2,6 +2,7 @@ pub mod add_account;
 pub mod composer;
 pub mod inbox;
 pub mod key_help;
+pub mod label_picker;
 pub mod palette;
 pub mod reader;
 pub mod search;

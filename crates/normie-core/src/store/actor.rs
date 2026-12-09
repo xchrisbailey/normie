@@ -9,8 +9,9 @@ use crate::domain::{
 };
 use crate::mime::{
     AttachmentContent, ParsedBody, extract_attachment_content, extract_attachments,
-    parse_message_body, resolve_cid_images,
+    parse_message_body, parse_original_from_raw, resolve_cid_images,
 };
+use crate::reply::Original;
 use crate::search::{ParsedSearchQuery, parse_search_query};
 use crate::store::migrations::{SchemaError, apply_migrations};
 use rusqlite::types::Value as SqlValue;
@@ -836,6 +837,77 @@ impl Store {
         })
     }
 
+    /// Searches SQLite `contacts` matching the prefix of `address` or any word of `name`,
+    /// ranking people the user has written to (`sent_count > 0`) first, then by frequency and recency.
+    pub fn search_contacts(
+        &self,
+        query: &str,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Vec<Address>, StoreError> {
+        let q: String = query
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '%' | '_' | '\\'))
+            .collect();
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT address, name FROM contacts
+                 WHERE address LIKE ?1 || '%'
+                    OR lower(name) LIKE ?1 || '%'
+                    OR lower(name) LIKE '% ' || ?1 || '%'
+                 ORDER BY (sent_count > 0) DESC,
+                   (sent_count * 4 + seen_count) * (1.0 / (1.0 + max(0.0, (?2 - last_at) / 2592000000.0))) DESC,
+                   last_at DESC,
+                   address ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![q, now_ms as f64, limit as i64], |r| {
+                let address: String = r.get(0)?;
+                let name: Option<String> = r.get(1)?;
+                Ok(Address {
+                    name: name.filter(|n| !n.is_empty()),
+                    address,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Records sent recipients in `contacts` (incrementing `sent_count` and updating `last_at`),
+    /// skipping invalid addresses and the user's own `Account`/`Identity` addresses.
+    pub fn record_sent_contacts(
+        &self,
+        recipients: &[Address],
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let recipients = recipients.to_vec();
+        self.with_writer(move |conn| {
+            let mine = my_addresses(conn)?;
+            let tx = conn.transaction()?;
+            note_sent_recipients(&tx, &mine, &recipients, now_ms)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Rebuilds `contacts` from every stored message in SQLite.
+    pub fn rebuild_contacts(&self) -> Result<(), StoreError> {
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            rebuild_contacts_tx(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Loads every message in a `Thread` (`account_id`, `thread_key`), oldest first,
     /// including `image_senders` allowlist status.
     pub fn thread_messages(
@@ -922,6 +994,112 @@ impl Store {
             return Ok(None);
         };
         Ok(extract_attachment_content(&raw, index))
+    }
+
+    /// Loads [`Original`] reply/forward context for a single `message_id`, merging SQLite metadata
+    /// with full RFC 5322 headers (`Reply-To`, `Cc`, `References`, `Delivered-To`, attachments).
+    pub fn message_original(
+        &self,
+        message_id: i64,
+        with_attachments: bool,
+    ) -> Result<Option<Original>, StoreError> {
+        let row = self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT m.message_id, m.from_json, m.to_json, m.subject, m.date, b.text, b.raw
+                 FROM messages m
+                 LEFT JOIN bodies b ON b.message_id = m.id
+                 WHERE m.id = ?1",
+                params![message_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        let Some((msg_id, from_json, to_json, subject, date_ms, text, raw)) = row else {
+            return Ok(None);
+        };
+        let from: Option<Address> = from_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let to: Vec<Address> = serde_json::from_str(&to_json).unwrap_or_default();
+        let known = Original {
+            message_id: msg_id.filter(|s| !s.trim().is_empty()),
+            references: Vec::new(),
+            from,
+            reply_to: Vec::new(),
+            to,
+            cc: Vec::new(),
+            delivered_to: Vec::new(),
+            subject,
+            date_ms,
+            text: text.unwrap_or_default(),
+            attachments: Vec::new(),
+        };
+        let Some(raw_bytes) = raw.filter(|b| !b.is_empty()) else {
+            return Ok(Some(known));
+        };
+        let Some(read) = parse_original_from_raw(&raw_bytes, with_attachments) else {
+            return Ok(Some(known));
+        };
+        Ok(Some(Original {
+            message_id: read.message_id.or(known.message_id),
+            references: read.references,
+            from: read.from.or(known.from),
+            reply_to: read.reply_to,
+            to: if read.to.is_empty() { known.to } else { read.to },
+            cc: read.cc,
+            delivered_to: read.delivered_to,
+            subject: if read.subject.is_empty() {
+                known.subject
+            } else {
+                read.subject
+            },
+            date_ms: if read.date_ms == 0 {
+                known.date_ms
+            } else {
+                read.date_ms
+            },
+            text: if read.text.is_empty() {
+                known.text
+            } else {
+                read.text
+            },
+            attachments: read.attachments,
+        }))
+    }
+
+    /// Loads [`Original`] reply/forward context for the latest message in `(account_id, thread_key)`.
+    pub fn latest_thread_original(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+        with_attachments: bool,
+    ) -> Result<Option<Original>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        let latest_id = self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT id FROM messages
+                 WHERE account_id = ?1 AND thread_key = ?2
+                 ORDER BY date DESC, id DESC LIMIT 1",
+                params![account_id, thread_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        })?;
+        match latest_id {
+            Some(id) => self.message_original(id, with_attachments),
+            None => Ok(None),
+        }
     }
 
     /// Persists fetched RFC 5322 raw bytes for `message_id`, extracting `text`, `html` (with
@@ -1826,6 +2004,64 @@ fn my_addresses(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
     rows.collect()
 }
 
+fn note_sent_recipients(
+    conn: &Connection,
+    mine: &HashSet<String>,
+    recipients: &[Address],
+    date: i64,
+) -> rusqlite::Result<()> {
+    let mut up = conn.prepare_cached(
+        "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+         VALUES (?1, ?2, 1, 0, ?3)
+         ON CONFLICT(address) DO UPDATE SET
+           name = COALESCE(excluded.name, name),
+           sent_count = sent_count + 1,
+           last_at = max(last_at, excluded.last_at)",
+    )?;
+    for addr in recipients {
+        let lower = addr.address.trim().to_ascii_lowercase();
+        if !lower.contains('@') || mine.contains(&lower) {
+            continue;
+        }
+        let name = addr
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        up.execute(params![lower, name, date])?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `contacts` from every stored message inside an open transaction.
+pub(crate) fn rebuild_contacts_tx(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM contacts;
+         INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+         SELECT address, max(name), sum(sent), sum(1 - sent), max(date) FROM (
+           SELECT lower(json_extract(m.from_json, '$.address')) AS address,
+                  nullif(json_extract(m.from_json, '$.name'), '') AS name,
+                  0 AS sent,
+                  m.date AS date
+             FROM messages m WHERE m.from_json IS NOT NULL
+           UNION ALL
+           SELECT lower(json_extract(t.value, '$.address')) AS address,
+                  nullif(json_extract(t.value, '$.name'), '') AS name,
+                  (lower(json_extract(m.from_json, '$.address')) IN (
+                     SELECT lower(email) FROM accounts UNION SELECT lower(address) FROM identities
+                   )) AS sent,
+                  m.date AS date
+             FROM messages m, json_each(m.to_json) t
+         )
+         WHERE address IS NOT NULL
+           AND address LIKE '%@%'
+           AND address NOT IN (
+             SELECT lower(email) FROM accounts UNION SELECT lower(address) FROM identities
+           )
+         GROUP BY address;",
+    )
+}
+
 fn note_contacts(
     conn: &Connection,
     mine: &HashSet<String>,
@@ -2112,9 +2348,11 @@ fn refresh_thread(
     let labels: Vec<String> = if is_gmail {
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT j.value FROM messages m, json_each(m.labels_json) j
-             WHERE m.account_id = ?1 AND m.thread_key = ?2 AND substr(j.value, 1, 1) != '\\'",
+             WHERE m.account_id = ?1 AND m.thread_key = ?2 AND substr(j.value, 1, 1) != '\\' AND j.value != ?3",
         )?;
-        let rows = stmt.query_map(params![account_id, thread_key], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![account_id, thread_key, SNOOZED_LABEL], |r| {
+            r.get::<_, String>(0)
+        })?;
         rows.collect::<rusqlite::Result<Vec<String>>>()?
     } else {
         folder_thread_label(conn, account_id, thread_key)?
@@ -3009,7 +3247,6 @@ fn edit_messages_tx(
     let is_inbox_mailbox = box_role.as_deref() == Some("inbox");
 
     let labels_touched = edit.add_labels.is_some() || edit.remove_labels.is_some();
-
     let mut get_stmt = conn.prepare_cached(
         "SELECT flags_json, labels_json, thread_key FROM messages
          WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
@@ -3095,6 +3332,17 @@ fn record_action_tx(
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+
+    if let ThreadAction::Label { label, on: true } = action
+        && !label.trim().is_empty()
+        && !label.trim().starts_with('\\')
+        && is_user_label_folder(label.trim(), None)
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO mailboxes(account_id, path, role) VALUES (?1, ?2, NULL)",
+            params![account_id, label],
+        )?;
+    }
 
     if let ThreadAction::Mute { on } = action {
         if *on {
@@ -3371,7 +3619,32 @@ fn undo_changes_tx(tx: &Connection, ids: &[i64]) -> rusqlite::Result<UndoResult>
                 "UPDATE pending_changes SET state = 'undone' WHERE id = ?1",
                 params![c.id],
             )?;
-            if let Some(inv) = inverse_change(&c, c.result_json.as_deref()) {
+            if let Some(mut inv) = inverse_change(&c, c.result_json.as_deref()) {
+                if inv.edit.move_to.is_some() {
+                    let has_exact: bool = inv.uids.iter().any(|&uid| {
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3)",
+                            params![c.account_id, inv.mailbox, uid as i64],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                            != 0
+                    });
+                    if !has_exact {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
+                        )?;
+                        let actual: Vec<u32> = stmt
+                            .query_map(
+                                params![c.account_id, c.thread_key, inv.mailbox],
+                                |r| Ok(r.get::<_, i64>(0)? as u32),
+                            )?
+                            .collect::<rusqlite::Result<_>>()?;
+                        if !actual.is_empty() {
+                            inv.uids = actual;
+                        }
+                    }
+                }
                 queue_change_tx(
                     tx,
                     &c.account_id,
@@ -3469,6 +3742,21 @@ fn revert_locally_tx(
             let moved: Vec<u32> = moved.into_iter().filter(|&u| u > 0).collect();
             if !moved.is_empty() {
                 for k in edit_messages_tx(conn, &c.account_id, dest, &moved, &back)? {
+                    keys.insert(k);
+                }
+            }
+        }
+        if keys.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT uid FROM messages WHERE account_id = ?1 AND thread_key = ?2 AND mailbox = ?3",
+            )?;
+            let actual: Vec<u32> = stmt
+                .query_map(params![c.account_id, c.thread_key, dest], |r| {
+                    Ok(r.get::<_, i64>(0)? as u32)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !actual.is_empty() {
+                for k in edit_messages_tx(conn, &c.account_id, dest, &actual, &back)? {
                     keys.insert(k);
                 }
             }

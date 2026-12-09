@@ -16,9 +16,11 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
+use normie_core::snippets::load_snippets_file;
 use normie_core::splits::load_splits_file;
 use normie_core::store::{MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
+use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use normie_sync::accounts::AccountManager;
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
@@ -306,7 +308,20 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Add a second Account so per-Account Splits, Account filter bar, and unread counts are exercised.
     const WORK_ACCOUNT_ID: &str = "fake:work@acme.com";
     let work_account_id = WORK_ACCOUNT_ID;
-    store
+    let w1_raw = concat!(
+        "From: CEO <ceo@acme.com>\r\n",
+        "Reply-To: CEO Office <ceo-replies@acme.com>\r\n",
+        "To: Alias <alias@acme.com>, Partner <partner@acme.com>\r\n",
+        "Cc: Work <work@acme.com>, Legal <legal@acme.com>\r\n",
+        "Subject: Board update\r\n",
+        "Message-ID: <board-1@acme.com>\r\n",
+        "References: <board-0@acme.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Please review the Q4 board deck.\r\n"
+    );
+    let w1_msg_id = store
         .with_writer(|conn| {
             let tx = conn.transaction()?;
             tx.execute(
@@ -323,14 +338,23 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 [WORK_ACCOUNT_ID],
             )?;
             tx.execute(
+                "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, message_id, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread, snippet, has_body, starred, is_list)
+                 VALUES (?1, 'INBOX', 1, 'w-m1', 'w-1', '<board-1@acme.com>', 'Board update', '{\"name\":\"CEO\",\"address\":\"ceo@acme.com\"}', '[{\"name\":\"Alias\",\"address\":\"alias@acme.com\"},{\"name\":\"Partner\",\"address\":\"partner@acme.com\"}]', 1699990000000, '[]', '[\"\\\\Inbox\"]', 1, 1, 'Please review', 1, 0, 0)",
+                [WORK_ACCOUNT_ID],
+            )?;
+            let w1_msg_id = tx.last_insert_rowid();
+            tx.execute(
                 "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, starred, is_list, sender, labels_json)
                  VALUES (?1, 'w-2', 'Cloud invoice', 'Billing', 1699989000000, 'Receipt attached', 0, 1, 1, 0, 0, 'billing@cloud.test', '[\"Receipts\"]')",
                 [WORK_ACCOUNT_ID],
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(w1_msg_id)
         })
         .map_err(|e| format!("seed second smoke account: {e}"))?;
+    store
+        .store_message_body_raw(w1_msg_id, w1_raw.as_bytes())
+        .map_err(|e| format!("store smoke w1 body: {e}"))?;
 
     let expected_rows = store
         .unified_inbox(100)
@@ -344,11 +368,15 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let second_thread_key = expected_rows[1].thread_key.clone();
     let second_account_id = expected_rows[1].account_id.clone();
     let settings_path = tmp.dir.join("settings.json");
+    let accounts_path = tmp.dir.join("accounts.json");
     let splits_path = tmp.dir.join("splits.json");
+    let snippets_path = tmp.dir.join("snippets.json");
     let themes_dir = tmp.dir.join("themes");
     std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create smoke themes dir: {e}"))?;
     let init_settings_path = settings_path.clone();
+    let init_accounts_path = accounts_path.clone();
     let init_splits_path = splits_path.clone();
+    let init_snippets_path = snippets_path.clone();
     let init_themes_dir = themes_dir.clone();
 
     let fake_account_id = "fake:me@example.com";
@@ -433,7 +461,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
                     identities: Vec::new(),
                 },
             ])
+            .with_accounts_path(init_accounts_path)
             .with_splits_path(init_splits_path)
+            .with_snippets_path(init_snippets_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
             .with_attachment_service(smoke_att_service)
@@ -697,6 +727,19 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Escape must close Key Help and restore Reader NativeView".to_string());
     }
 
+    // `l` Label picker above Reader also unmounts NativeView and restores it on Escape.
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open
+        || rt.find("label-picker-modal").is_none()
+        || !rt.native_views().is_empty()
+    {
+        return Err("'l' above Reader must open Label picker and unmount NativeView".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+    if rt.state.label_picker.open || rt.native_views().len() != 1 {
+        return Err("Escape must close Label picker and restore Reader NativeView".to_string());
+    }
+
     // Escape closes Reader back to Unified Inbox.
     send_key(&mut rt, Key::Escape);
     if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
@@ -815,6 +858,65 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_text(&mut rt, "z");
     if rt.state.rows.len() != rows_before_mute {
         return Err("pressing 'z' must undo held Delete and restore Thread".to_string());
+    }
+
+    // Verify Label picker (`l`), fuzzy filtering, creating/applying Labels, badges, and Undo (`z`).
+    let labels_before = rt.state.rows[rt.state.selected].tags.labels.clone();
+    send_text(&mut rt, "l");
+    if !rt.state.label_picker.open || rt.find("label-picker-modal").is_none() {
+        return Err("pressing 'l' must open Label picker modal".to_string());
+    }
+    for ch in "rece".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-item-Receipts").is_none()
+        || rt.find("label-picker-item-Travel").is_some()
+    {
+        return Err("typing in Label picker must fuzzy-filter Labels".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if rt.state.label_picker.open
+        || !rt.state.rows[rt.state.selected]
+            .tags
+            .labels
+            .contains(&"Receipts".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-Receipts",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err("applying Label from picker must update Thread and render chip".to_string());
+    }
+
+    send_text(&mut rt, "l");
+    for ch in "SmokeUrgent".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("label-picker-create").is_none() {
+        return Err("typing an unknown Label must offer a Create option".to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    if !rt.state.rows[rt.state.selected]
+        .tags
+        .labels
+        .contains(&"SmokeUrgent".to_string())
+        || rt
+            .find(&format!(
+                "label-{}-{}-SmokeUrgent",
+                triage_row.account_id, triage_row.thread_key
+            ))
+            .is_none()
+    {
+        return Err(
+            "creating and applying a new Label must update Thread and render chip".to_string(),
+        );
+    }
+    send_text(&mut rt, "z");
+    send_text(&mut rt, "z");
+    if rt.state.rows[rt.state.selected].tags.labels != labels_before {
+        return Err("pressing 'z' must undo newly created/applied Labels".to_string());
     }
 
     // Exercise permanent server rejection rollback + visible toast notification.
@@ -1341,8 +1443,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .composer
         .as_ref()
         .ok_or_else(|| "clicking Undo must reopen the draft in Composer".to_string())?;
-    if restored.to.text != "alice@example.com"
-        || restored.bcc.text != "secret@example.com"
+    if restored.to.formatted() != "alice@example.com"
+        || restored.bcc.formatted() != "secret@example.com"
         || restored.subject.text != "Smoke Subject"
         || restored.body.text != "Hello **smoke**"
     {
@@ -1484,10 +1586,257 @@ pub fn run_smoke_suite() -> Result<(), String> {
         return Err("Unsnoozed Thread must return to top of Inbox".to_string());
     }
 
+    // Contacts autocomplete on To chips: "gra" -> Tab inserts Grace Hopper chip; Backspace removes it.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to for autocomplete: {e}"))?;
+    for ch in "gra".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.find("composer-suggestions").is_none() || rt.find("composer-suggestion-0").is_none() {
+        return Err("typing 'gra' in To must show SQLite contact suggestions".to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .and_then(|c| c.to.chips.first())
+        .map(|a| a.address.as_str())
+        != Some("grace@example.com")
+        || rt.find("composer-to-chip-0").is_none()
+    {
+        return Err("Tab on contact suggestion must insert Grace Hopper address chip".to_string());
+    }
+    send_key(&mut rt, Key::Backspace);
+    if !rt
+        .state
+        .composer
+        .as_ref()
+        .is_some_and(|c| c.to.chips.is_empty())
+    {
+        return Err("Backspace on empty address input must remove the last chip".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Snippets live-reload from snippets.json via ConfigWatcher + Settings Mail tab + Composer expansion.
+    let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let watch_cb = Arc::clone(&watch_events);
+    let _smoke_watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+        if let Ok(mut g) = watch_cb.lock() {
+            g.extend(batch);
+        }
+    })
+    .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
+    std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+        .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+    let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < watch_deadline {
+        let batch: Vec<WatchEvent> = watch_events
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            rt.state.apply_watch_events(&batch, None);
+            rt.frame(1.0 / 60.0);
+        }
+        if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+        return Err("ConfigWatcher did not live-reload snippets.json into NormieApp".to_string());
+    }
+
+    // Create a second snippet in Settings -> Mail -> Snippets.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Snippets: {e}"))?;
+    rt.try_click("settings-tab-mail")
+        .map_err(|e| format!("open Mail settings tab: {e}"))?;
+    if rt.find("snippet-row-thanks").is_none() {
+        return Err("live-reloaded snippet missing from Settings Mail tab".to_string());
+    }
+    rt.try_click("snippet-form-trigger")
+        .map_err(|e| format!("focus snippet-form-trigger: {e}"))?;
+    for ch in "sig".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-name")
+        .map_err(|e| format!("focus snippet-form-name: {e}"))?;
+    for ch in "Signature".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-text")
+        .map_err(|e| format!("focus snippet-form-text: {e}"))?;
+    for ch in " — Normie".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("snippet-form-save")
+        .map_err(|e| format!("save snippet in Settings: {e}"))?;
+    if rt.find("snippet-row-sig").is_none() {
+        return Err("created 'sig' snippet missing from Settings list".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Expand ';thanks' via Tab and insert 'sig' via Composer Snippet picker.
+    send_text(&mut rt, "c");
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body for snippets: {e}"))?;
+    for ch in "Great work. ;thanks".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Tab);
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much!")
+    {
+        return Err("';thanks' + Tab did not expand snippet in Composer body".to_string());
+    }
+    rt.try_click("composer-snippets-btn")
+        .map_err(|e| format!("open composer snippet picker: {e}"))?;
+    rt.try_click("composer-snippet-item-sig")
+        .map_err(|e| format!("pick 'sig' snippet in Composer: {e}"))?;
+    if rt.state.composer.as_ref().map(|c| c.body.text.as_str())
+        != Some("Great work. Thanks so much! — Normie")
+    {
+        return Err("Composer snippet picker did not insert snippet at cursor".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Exercise Settings -> Accounts multi-Identity management and Reply (r), Reply All (a), Forward (f)
+    // with automatic secondary Identity selection and Composer Identity switcher.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open settings for Identities: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts settings tab: {e}"))?;
+    rt.try_click("account-identities-btn-fake:work@acme.com")
+        .map_err(|e| format!("open Identities editor for work account: {e}"))?;
+    rt.try_click("identity-add-btn")
+        .map_err(|e| format!("add second identity row: {e}"))?;
+    if let Some(ed) = rt.state.identity_editor.as_mut() {
+        ed.rows[1].name = rune::TextEdit::new("Work Alias");
+        ed.rows[1].address = rune::TextEdit::new("alias@acme.com");
+    }
+    rt.frame(1.0 / 60.0);
+    rt.try_click("identity-save-btn")
+        .map_err(|e| format!("save Identities: {e}"))?;
+    if rt.find("identity-editor").is_some() {
+        return Err("saving valid Identities must close identity-editor".to_string());
+    }
+    let saved_accounts =
+        read_accounts_file(&accounts_path).map_err(|e| format!("read accounts.json: {e}"))?;
+    if saved_accounts.len() != 1
+        || saved_accounts[0]
+            .identities
+            .as_ref()
+            .is_none_or(|ids| ids.len() != 2 || ids[1].address != "alias@acme.com")
+    {
+        return Err("accounts.json did not persist secondary Identity".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Filter to Account 2 (work@acme.com), where row 0 is 'w-1' addressed To: alias@acme.com.
+    send_text(&mut rt, "2");
+    if rt.state.rows.first().map(|r| r.thread_key.as_str()) != Some("w-1") {
+        return Err("expected w-1 as first row for Account 2 in smoke".to_string());
+    }
+    // Reply ('r') -> auto-selects secondary Identity alias@acme.com, populates Reply-To & threading headers.
+    send_text(&mut rt, "r");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'r' must open Reply Composer".to_string())?;
+        if c.title != "Reply"
+            || c.from.address != "alias@acme.com"
+            || c.to.formatted() != "CEO Office <ceo-replies@acme.com>"
+            || c.subject.text != "Re: Board update"
+            || c.in_reply_to.as_deref() != Some("<board-1@acme.com>")
+            || c.references.as_deref()
+                != Some(
+                    [
+                        "<board-0@acme.com>".to_string(),
+                        "<board-1@acme.com>".to_string(),
+                    ]
+                    .as_slice(),
+                )
+        {
+            return Err(format!("Reply context mismatch in smoke: {c:?}"));
+        }
+    }
+    // Composer Identity switcher switches From manually.
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Composer Identity switcher: {e}"))?;
+    rt.try_click("composer-identity-option-1")
+        .map_err(|e| format!("pick primary work Identity: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "work@acme.com")
+    {
+        return Err("Composer Identity switcher did not switch From address".to_string());
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Reply All ('a') -> includes Partner and Legal while excluding both owned Identities (work@ & alias@).
+    send_text(&mut rt, "a");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'a' must open Reply All Composer".to_string())?;
+        if c.title != "Reply All"
+            || c.from.address != "alias@acme.com"
+            || c.to.formatted() != "CEO Office <ceo-replies@acme.com>, Partner <partner@acme.com>"
+            || c.cc.formatted() != "Legal <legal@acme.com>"
+        {
+            return Err(format!("Reply All context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+
+    // Forward ('f') from Reader -> blank recipients, Fwd: subject, forwarded block, no threading headers.
+    send_key(&mut rt, Key::Enter);
+    if rt.state.reader.is_none() {
+        return Err("Enter must open w-1 in Reader".to_string());
+    }
+    send_text(&mut rt, "f");
+    {
+        let c = rt
+            .state
+            .composer
+            .as_ref()
+            .ok_or_else(|| "pressing 'f' inside Reader must open Forward Composer".to_string())?;
+        if c.title != "Forward"
+            || !c.to.formatted().is_empty()
+            || !c.cc.formatted().is_empty()
+            || c.subject.text != "Fwd: Board update"
+            || c.in_reply_to.is_some()
+            || c.references.is_some()
+            || !c.body.text.contains("---------- Forwarded message ---------")
+            || !c.body.text.contains("Please review the Q4 board deck.")
+        {
+            return Err(format!("Forward context mismatch in smoke: {c:?}"));
+        }
+    }
+    send_key(&mut rt, Key::Escape);
+    send_key(&mut rt, Key::Escape); // close Reader
+    send_text(&mut rt, "0"); // restore All Accounts filter
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
+    drop(_smoke_watcher);
     drop(rt);
+
+    let persisted_snippets = load_snippets_file(&snippets_path);
+    if persisted_snippets.snippets.len() != 2 {
+        return Err(
+            "snippets.json did not persist both live-reloaded and UI-created snippets".to_string(),
+        );
+    }
 
     let persisted_splits = load_splits_file(&splits_path, &persisted_split_accounts);
     if !persisted_splits.splits.iter().any(|s| s.id == "receipts") {

@@ -1,24 +1,22 @@
-//! Pure Rune `TextEdit` Composer overlay (Compose / Reply / Forward) and `Outbox` undo-send toast.
+//! Pure Rune `TextEdit` Composer overlay (Compose / Reply / Forward), address chips with
+//! SQLite-backed Contacts autocomplete, `;trigger` / picker Snippets, and `Outbox` undo-send toast.
 
 use crate::app::NormieApp;
+use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::{
-    Account, AccountId, Address, OutboxItem, OutboxState, OutgoingMessage, format_addresses,
-    parse_addresses,
+    Account, AccountId, Address, AttachmentPayload, OutboxItem, OutboxState, OutgoingMessage,
+    current_address_entry, format_addresses, parse_addresses,
 };
+use normie_core::reply::{ReplyKind, ReplyPlan};
+use normie_core::snippets::{Snippet, filter_snippets, match_expand_at};
+use normie_core::store::Store;
 use normie_core::when::describe_when_ms;
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
     text, text_input,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
-}
 
 /// Which Composer field should receive initial focus on open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +26,256 @@ pub enum ComposerFocus {
     Body,
 }
 
+/// Identifies one of the three recipient address fields in the Composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFieldKind {
+    To,
+    Cc,
+    Bcc,
+}
+
+impl AddressFieldKind {
+    const fn input_key(self) -> &'static str {
+        match self {
+            Self::To => "composer-to",
+            Self::Cc => "composer-cc",
+            Self::Bcc => "composer-bcc",
+        }
+    }
+
+    const fn chip_prefix(self) -> &'static str {
+        match self {
+            Self::To => "to",
+            Self::Cc => "cc",
+            Self::Bcc => "bcc",
+        }
+    }
+
+    const fn next_focus_key(self) -> &'static str {
+        match self {
+            Self::To => "composer-subject",
+            Self::Cc => "composer-bcc",
+            Self::Bcc => "composer-subject",
+        }
+    }
+}
+
+/// Interactive address-chip + autocomplete state for To, Cc, or Bcc.
+#[derive(Debug, Clone, Default)]
+pub struct AddressFieldState {
+    pub chips: Vec<Address>,
+    pub input: TextEdit,
+    pub suggestions: Vec<Address>,
+    pub selected_suggestion: usize,
+}
+
+impl AddressFieldState {
+    /// Creates an empty address field.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initializes an address field with pre-populated address chips.
+    pub fn from_addresses(addrs: &[Address]) -> Self {
+        let mut chips = Vec::new();
+        for addr in addrs {
+            if !addr.address.trim().is_empty()
+                && !chips
+                    .iter()
+                    .any(|c: &Address| c.address.eq_ignore_ascii_case(&addr.address))
+            {
+                chips.push(addr.clone());
+            }
+        }
+        Self {
+            chips,
+            input: TextEdit::new(""),
+            suggestions: Vec::new(),
+            selected_suggestion: 0,
+        }
+    }
+
+    /// Inserts `addr` as a chip (deduplicating case-insensitively), clearing pending input & suggestions.
+    pub fn add_chip(&mut self, addr: Address) -> bool {
+        let trimmed = addr.address.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let already = self
+            .chips
+            .iter()
+            .any(|c| c.address.eq_ignore_ascii_case(trimmed));
+        self.input.clear();
+        self.suggestions.clear();
+        self.selected_suggestion = 0;
+        if already {
+            return false;
+        }
+        self.chips.push(Address {
+            name: addr.name.filter(|n| !n.trim().is_empty()),
+            address: trimmed.to_string(),
+        });
+        true
+    }
+
+    /// Removes the chip at `index`, returning it if present.
+    pub fn remove_chip_at(&mut self, index: usize) -> Option<Address> {
+        if index < self.chips.len() {
+            Some(self.chips.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Removes the last chip (used on `Backspace` when `input` is empty).
+    pub fn remove_last_chip(&mut self) -> Option<Address> {
+        self.chips.pop()
+    }
+
+    /// Commits any completed `,` or `;`-separated addresses in `input` into chips,
+    /// leaving any trailing partial entry in `input`.
+    pub fn commit_separators(&mut self) -> bool {
+        let cur = current_address_entry(&self.input.text);
+        if cur.head.is_empty() {
+            return false;
+        }
+        let parsed = parse_addresses(&cur.head);
+        if !parsed.invalid.is_empty() || parsed.addresses.is_empty() {
+            return false;
+        }
+        for addr in parsed.addresses {
+            let already = self
+                .chips
+                .iter()
+                .any(|c| c.address.eq_ignore_ascii_case(&addr.address));
+            if !already {
+                self.chips.push(addr);
+            }
+        }
+        self.input.replace_text(cur.entry);
+        self.suggestions.clear();
+        self.selected_suggestion = 0;
+        true
+    }
+
+    /// Commits `input` into chip(s) when all typed entries parse cleanly as valid addresses.
+    pub fn commit_input_if_valid(&mut self) -> bool {
+        if self.input.text.trim().is_empty() {
+            return false;
+        }
+        let parsed = parse_addresses(&self.input.text);
+        if parsed.addresses.is_empty() || !parsed.invalid.is_empty() {
+            return false;
+        }
+        for addr in parsed.addresses {
+            self.add_chip(addr);
+        }
+        self.input.clear();
+        self.suggestions.clear();
+        self.selected_suggestion = 0;
+        true
+    }
+
+    /// Moves the autocomplete dropdown selection by `delta`.
+    pub fn move_suggestion(&mut self, delta: isize) {
+        if self.suggestions.is_empty() {
+            self.selected_suggestion = 0;
+            return;
+        }
+        let max = (self.suggestions.len() - 1) as isize;
+        let next = (self.selected_suggestion as isize + delta).clamp(0, max) as usize;
+        self.selected_suggestion = next;
+    }
+
+    /// Picks the highlighted autocomplete suggestion and inserts it as a chip.
+    pub fn pick_selected_suggestion(&mut self) -> bool {
+        let idx = self
+            .selected_suggestion
+            .min(self.suggestions.len().saturating_sub(1));
+        let Some(chosen) = self.suggestions.get(idx).cloned() else {
+            return false;
+        };
+        self.add_chip(chosen);
+        true
+    }
+
+    /// Dismisses any open autocomplete suggestions.
+    pub fn dismiss_suggestions(&mut self) -> bool {
+        if self.suggestions.is_empty() {
+            return false;
+        }
+        self.suggestions.clear();
+        self.selected_suggestion = 0;
+        true
+    }
+
+    /// Refreshes SQLite contact suggestions for the active trailing entry in `input`.
+    pub fn update_suggestions(&mut self, store: &Store, now_ms: i64) {
+        let query = current_address_entry(&self.input.text).entry;
+        if query.is_empty() || query.contains('<') {
+            self.suggestions.clear();
+            self.selected_suggestion = 0;
+            return;
+        }
+        let matches = store
+            .search_contacts(&query, 12, now_ms)
+            .unwrap_or_default();
+        let mut filtered: Vec<Address> = matches
+            .into_iter()
+            .filter(|cand| {
+                !self
+                    .chips
+                    .iter()
+                    .any(|c| c.address.eq_ignore_ascii_case(&cand.address))
+            })
+            .take(6)
+            .collect();
+        if filtered.len() == 1 && filtered[0].address.eq_ignore_ascii_case(&query) {
+            filtered.clear();
+        }
+        self.suggestions = filtered;
+        self.selected_suggestion = 0;
+    }
+
+    /// Collects committed chips plus any valid addresses typed in `input`.
+    pub fn all_addresses(&self) -> Result<Vec<Address>, String> {
+        let mut out = self.chips.clone();
+        if !self.input.text.trim().is_empty() {
+            let parsed = parse_addresses(&self.input.text);
+            if !parsed.invalid.is_empty() {
+                return Err(parsed.invalid.join(", "));
+            }
+            for addr in parsed.addresses {
+                if !out
+                    .iter()
+                    .any(|c| c.address.eq_ignore_ascii_case(&addr.address))
+                {
+                    out.push(addr);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Formats chips and any valid/pending input text as a comma-separated string.
+    pub fn formatted(&self) -> String {
+        match self.all_addresses() {
+            Ok(list) => format_addresses(&list),
+            Err(_) => {
+                let head = format_addresses(&self.chips);
+                let tail = self.input.text.trim();
+                if head.is_empty() {
+                    tail.to_string()
+                } else if tail.is_empty() {
+                    head
+                } else {
+                    format!("{head}, {tail}")
+                }
+            }
+        }
+    }
+}
+
 /// Interactive pure-Rune `TextEdit` Composer state.
 #[derive(Debug, Clone)]
 pub struct ComposerState {
@@ -35,14 +283,20 @@ pub struct ComposerState {
     pub account_id: AccountId,
     pub from: Address,
     pub identity_index: usize,
-    pub to: TextEdit,
-    pub cc: TextEdit,
-    pub bcc: TextEdit,
+    pub identity_picker_open: bool,
+    pub to: AddressFieldState,
+    pub cc: AddressFieldState,
+    pub bcc: AddressFieldState,
+    pub active_address_field: Option<AddressFieldKind>,
     pub show_copies: bool,
     pub subject: TextEdit,
     pub body: TextEdit,
+    pub snippet_picker_open: bool,
+    pub snippet_query: TextEdit,
+    pub snippet_selected: usize,
     pub in_reply_to: Option<String>,
     pub references: Option<Vec<String>>,
+    pub attachments: Vec<AttachmentPayload>,
     pub remind_at: Option<i64>,
     pub remind_shown_at: i64,
     pub error: Option<String>,
@@ -53,24 +307,8 @@ pub struct ComposerState {
 pub fn available_identities(accounts: &[Account]) -> Vec<(AccountId, Address)> {
     let mut out = Vec::new();
     for acct in accounts {
-        if acct.identities.is_empty() {
-            out.push((
-                acct.id.clone(),
-                Address {
-                    name: None,
-                    address: acct.email.clone(),
-                },
-            ));
-        } else {
-            for ident in &acct.identities {
-                out.push((
-                    acct.id.clone(),
-                    Address {
-                        name: ident.name.clone(),
-                        address: ident.address.clone(),
-                    },
-                ));
-            }
+        for ident in acct.effective_identities() {
+            out.push((acct.id.clone(), ident.to_address()));
         }
     }
     out
@@ -94,18 +332,100 @@ impl ComposerState {
             account_id,
             from,
             identity_index: 0,
-            to: TextEdit::new(""),
-            cc: TextEdit::new(""),
-            bcc: TextEdit::new(""),
+            identity_picker_open: false,
+            to: AddressFieldState::new(),
+            cc: AddressFieldState::new(),
+            bcc: AddressFieldState::new(),
+            active_address_field: Some(AddressFieldKind::To),
             show_copies: false,
             subject: TextEdit::new(""),
             body: TextEdit::new(""),
+            snippet_picker_open: false,
+            snippet_query: TextEdit::new(""),
+            snippet_selected: 0,
             in_reply_to: None,
             references: None,
+            attachments: Vec::new(),
             remind_at: None,
-            remind_shown_at: current_epoch_ms(),
+            remind_shown_at: now_epoch_ms(),
             error: None,
             initial_focus: ComposerFocus::To,
+        }
+    }
+
+    /// Populates Composer state from a planned Reply, Reply All, or Forward.
+    pub fn from_reply_plan(
+        kind: ReplyKind,
+        account: Option<&Account>,
+        plan: ReplyPlan,
+        accounts: &[Account],
+    ) -> Self {
+        let identities = available_identities(accounts);
+        let default_pair = account
+            .map(|acct| (acct.id.clone(), acct.default_identity_address()))
+            .or_else(|| identities.first().cloned())
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    Address {
+                        name: None,
+                        address: String::new(),
+                    },
+                )
+            });
+        let account_id = default_pair.0;
+        let from = plan.from.unwrap_or(default_pair.1);
+        let identity_index = identities
+            .iter()
+            .position(|(aid, addr)| {
+                aid == &account_id && addr.address.eq_ignore_ascii_case(&from.address)
+            })
+            .or_else(|| identities.iter().position(|(aid, _)| aid == &account_id))
+            .unwrap_or(0);
+
+        let title = match kind {
+            ReplyKind::Reply => "Reply",
+            ReplyKind::ReplyAll => "Reply All",
+            ReplyKind::Forward => "Forward",
+        }
+        .to_string();
+
+        let show_copies = !plan.cc.is_empty() || !plan.bcc.is_empty();
+        let mut body = TextEdit::new(plan.body);
+        body.anchor = 0;
+        body.focus = 0;
+
+        Self {
+            title,
+            account_id,
+            from,
+            identity_index,
+            identity_picker_open: false,
+            to: AddressFieldState::from_addresses(&plan.to),
+            cc: AddressFieldState::from_addresses(&plan.cc),
+            bcc: AddressFieldState::from_addresses(&plan.bcc),
+            active_address_field: if kind == ReplyKind::Forward {
+                Some(AddressFieldKind::To)
+            } else {
+                None
+            },
+            show_copies,
+            subject: TextEdit::new(plan.subject),
+            body,
+            snippet_picker_open: false,
+            snippet_query: TextEdit::new(""),
+            snippet_selected: 0,
+            in_reply_to: plan.in_reply_to,
+            references: plan.references,
+            attachments: plan.attachments,
+            remind_at: None,
+            remind_shown_at: now_epoch_ms(),
+            error: None,
+            initial_focus: if kind == ReplyKind::Forward {
+                ComposerFocus::To
+            } else {
+                ComposerFocus::Body
+            },
         }
     }
 
@@ -124,19 +444,62 @@ impl ComposerState {
             account_id: msg.account_id.clone(),
             from: msg.from.clone(),
             identity_index,
-            to: TextEdit::new(format_addresses(&msg.to)),
-            cc: TextEdit::new(format_addresses(&msg.cc)),
-            bcc: TextEdit::new(format_addresses(&msg.bcc)),
+            identity_picker_open: false,
+            to: AddressFieldState::from_addresses(&msg.to),
+            cc: AddressFieldState::from_addresses(&msg.cc),
+            bcc: AddressFieldState::from_addresses(&msg.bcc),
+            active_address_field: None,
             show_copies,
             subject: TextEdit::new(&msg.subject),
             body: TextEdit::new(&msg.body),
+            snippet_picker_open: false,
+            snippet_query: TextEdit::new(""),
+            snippet_selected: 0,
             in_reply_to: msg.in_reply_to.clone(),
             references: msg.references.clone(),
+            attachments: msg.attachments.clone(),
             remind_at: msg.remind_at,
-            remind_shown_at: current_epoch_ms(),
+            remind_shown_at: now_epoch_ms(),
             error: None,
             initial_focus: ComposerFocus::Body,
         }
+    }
+
+    /// Returns an immutable reference to the requested [`AddressFieldState`].
+    pub fn address_field(&self, kind: AddressFieldKind) -> &AddressFieldState {
+        match kind {
+            AddressFieldKind::To => &self.to,
+            AddressFieldKind::Cc => &self.cc,
+            AddressFieldKind::Bcc => &self.bcc,
+        }
+    }
+
+    /// Returns a mutable reference to the requested [`AddressFieldState`].
+    pub fn address_field_mut(&mut self, kind: AddressFieldKind) -> &mut AddressFieldState {
+        match kind {
+            AddressFieldKind::To => &mut self.to,
+            AddressFieldKind::Cc => &mut self.cc,
+            AddressFieldKind::Bcc => &mut self.bcc,
+        }
+    }
+
+    /// Dismisses open contact suggestions on the active address field (if any).
+    pub fn dismiss_active_suggestions(&mut self) -> bool {
+        let Some(kind) = self.active_address_field else {
+            return false;
+        };
+        self.address_field_mut(kind).dismiss_suggestions()
+    }
+
+    /// Selects a specific sending [`Identity`] index from [`available_identities`].
+    pub fn select_identity(&mut self, index: usize, accounts: &[Account]) {
+        let identities = available_identities(accounts);
+        if let Some((aid, addr)) = identities.get(index) {
+            self.identity_index = index;
+            self.account_id = aid.clone();
+            self.from = addr.clone();
+        }
+        self.identity_picker_open = false;
     }
 
     /// Cycles to the next configured sending [`Identity`] when multiple exist.
@@ -146,10 +509,7 @@ impl ComposerState {
             return;
         }
         let next = (self.identity_index + 1) % identities.len();
-        self.identity_index = next;
-        let (aid, addr) = identities[next].clone();
-        self.account_id = aid;
-        self.from = addr;
+        self.select_identity(next, accounts);
     }
 
     /// Validates all fields and builds an [`OutgoingMessage`] ready for the `Outbox`.
@@ -157,36 +517,55 @@ impl ComposerState {
         if self.account_id.trim().is_empty() || self.from.address.trim().is_empty() {
             return Err("Add an Account before sending.".to_string());
         }
-        let to_parsed = parse_addresses(&self.to.text);
-        let cc_parsed = parse_addresses(&self.cc.text);
-        let bcc_parsed = parse_addresses(&self.bcc.text);
         let mut invalid = Vec::new();
-        invalid.extend(to_parsed.invalid);
-        invalid.extend(cc_parsed.invalid);
-        invalid.extend(bcc_parsed.invalid);
+        let to = match self.to.all_addresses() {
+            Ok(list) => list,
+            Err(bad) => {
+                invalid.push(bad);
+                Vec::new()
+            }
+        };
+        let cc = match self.cc.all_addresses() {
+            Ok(list) => list,
+            Err(bad) => {
+                invalid.push(bad);
+                Vec::new()
+            }
+        };
+        let bcc = match self.bcc.all_addresses() {
+            Ok(list) => list,
+            Err(bad) => {
+                invalid.push(bad);
+                Vec::new()
+            }
+        };
         if !invalid.is_empty() {
             return Err(format!("Not an address: {}", invalid.join(", ")));
         }
-        if to_parsed.addresses.is_empty()
-            && cc_parsed.addresses.is_empty()
-            && bcc_parsed.addresses.is_empty()
-        {
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err("Add at least one recipient.".to_string());
         }
         Ok(OutgoingMessage {
             account_id: self.account_id.clone(),
             from: self.from.clone(),
-            to: to_parsed.addresses,
-            cc: cc_parsed.addresses,
-            bcc: bcc_parsed.addresses,
+            to,
+            cc,
+            bcc,
             subject: self.subject.text.clone(),
             body: self.body.text.clone(),
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
-            attachments: Vec::new(),
+            attachments: self.attachments.clone(),
             remind_at: self.remind_at,
         })
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(1_700_000_000_000)
 }
 
 fn format_identity(from: &Address) -> String {
@@ -224,11 +603,437 @@ pub fn is_cmd_shift_h(ev: &KeyEvent) -> bool {
     has_cmd && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && key_is_h
 }
 
+fn handle_address_input_key(
+    app: &mut NormieApp,
+    kind: AddressFieldKind,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let Some(c) = app.composer.as_mut() else {
+        return false;
+    };
+    let field = c.address_field_mut(kind);
+    if !field.suggestions.is_empty() {
+        match &ev.key {
+            Key::Down => {
+                field.move_suggestion(1);
+                app.version = app.version.wrapping_add(1);
+                return true;
+            }
+            Key::Up => {
+                field.move_suggestion(-1);
+                app.version = app.version.wrapping_add(1);
+                return true;
+            }
+            Key::Enter | Key::Tab
+                if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift =>
+            {
+                if field.pick_selected_suggestion() {
+                    app.version = app.version.wrapping_add(1);
+                    tx.focus(kind.input_key(), false);
+                    return true;
+                }
+            }
+            Key::Escape if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+                field.dismiss_suggestions();
+                app.version = app.version.wrapping_add(1);
+                return true;
+            }
+            _ => {}
+        }
+        return false;
+    }
+
+    match &ev.key {
+        Key::Backspace
+            if !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && field.input.text.is_empty() =>
+        {
+            if field.remove_last_chip().is_some() {
+                app.version = app.version.wrapping_add(1);
+                return true;
+            }
+            false
+        }
+        Key::Enter | Key::Tab
+            if !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && !field.input.text.trim().is_empty() =>
+        {
+            if field.commit_input_if_valid() {
+                app.version = app.version.wrapping_add(1);
+                tx.focus(kind.input_key(), false);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn address_field_control(
+    state: &NormieApp,
+    composer: &ComposerState,
+    kind: AddressFieldKind,
+    label: &'static str,
+    placeholder: &'static str,
+    autofocus: bool,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    label_style: TextStyle,
+) -> El {
+    let field = composer.address_field(kind);
+    let prefix = kind.chip_prefix();
+
+    let mut chips_and_input = row().grow(1.0).min_w(0.0).flex_wrap().gap(6.0).center_y();
+    for (idx, chip) in field.chips.iter().enumerate() {
+        let chip_label = chip.label().to_string();
+        chips_and_input = chips_and_input.child(
+            row()
+                .key(format!("composer-{prefix}-chip-{idx}"))
+                .px(8.0)
+                .py(2.0)
+                .gap(5.0)
+                .radius(5.0)
+                .center_y()
+                .fill(palette.well)
+                .border(1.0, palette.line2)
+                .child(text(chip_label).font(label_style).color(palette.fg))
+                .child(
+                    el().key(format!("composer-{prefix}-chip-remove-{idx}"))
+                        .role("button")
+                        .label(format!("Remove {}", chip.address))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(2.0)
+                        .on_press_tx(move |app: &mut NormieApp, tx| {
+                            if let Some(c) = app.composer.as_mut() {
+                                c.address_field_mut(kind).remove_chip_at(idx);
+                                app.version = app.version.wrapping_add(1);
+                                tx.focus(kind.input_key(), false);
+                            }
+                        })
+                        .child(text("×").font(label_style).color(palette.fg3)),
+                ),
+        );
+    }
+
+    let mut input_el = text_input(&field.input, body_style)
+        .key(kind.input_key())
+        .label(label)
+        .min_w(140.0)
+        .grow(1.0)
+        .py(4.0)
+        .color(palette.fg)
+        .placeholder(
+            if field.chips.is_empty() {
+                placeholder
+            } else {
+                ""
+            },
+            palette.fg3,
+        )
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit(move |app: &mut NormieApp| &mut app.composer_mut().address_field_mut(kind).input)
+        .on_focus_change(move |app: &mut NormieApp, focused, _tx| {
+            let now_ms = now_epoch_ms();
+            let store = app.store.clone();
+            if let Some(c) = app.composer.as_mut()
+                && focused
+            {
+                c.active_address_field = Some(kind);
+                c.address_field_mut(kind).update_suggestions(&store, now_ms);
+            }
+        })
+        .on_input_change(move |app: &mut NormieApp, _tx| {
+            let now_ms = now_epoch_ms();
+            let store = app.store.clone();
+            if let Some(c) = app.composer.as_mut() {
+                c.active_address_field = Some(kind);
+                let f = c.address_field_mut(kind);
+                f.commit_separators();
+                f.update_suggestions(&store, now_ms);
+            }
+        })
+        .on_input_key(move |app: &mut NormieApp, ev, tx| {
+            handle_address_input_key(app, kind, ev, tx)
+        })
+        .on_submit(move |app: &mut NormieApp, tx| {
+            if let Some(c) = app.composer.as_mut()
+                && !c.address_field_mut(kind).suggestions.is_empty()
+                && c.address_field_mut(kind).pick_selected_suggestion()
+            {
+                app.version = app.version.wrapping_add(1);
+                tx.focus(kind.input_key(), false);
+                return;
+            }
+            if kind == AddressFieldKind::To
+                && let Some(c) = app.composer.as_ref()
+                && c.show_copies
+            {
+                tx.focus("composer-cc", false);
+                return;
+            }
+            tx.focus(kind.next_focus_key(), false);
+        });
+
+    if autofocus {
+        input_el = input_el.autofocus();
+    }
+    let _ = state;
+    chips_and_input.child(input_el)
+}
+
+fn suggestions_dropdown(
+    composer: &ComposerState,
+    kind: AddressFieldKind,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    note_style: TextStyle,
+) -> Option<El> {
+    if composer.active_address_field != Some(kind) {
+        return None;
+    }
+    let field = composer.address_field(kind);
+    if field.suggestions.is_empty() {
+        return None;
+    }
+    let selected = field
+        .selected_suggestion
+        .min(field.suggestions.len().saturating_sub(1));
+    let mut list = col()
+        .key("composer-suggestions")
+        .role("listbox")
+        .label("Contact suggestions")
+        .w_full()
+        .px(16.0)
+        .py(4.0)
+        .gap(2.0)
+        .fill(palette.well)
+        .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
+
+    for (idx, addr) in field.suggestions.iter().enumerate() {
+        let is_sel = idx == selected;
+        let chosen = addr.clone();
+        let mut item = row()
+            .key(format!("composer-suggestion-{idx}"))
+            .role("option")
+            .label(format_addresses(std::slice::from_ref(addr)))
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .radius(5.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if is_sel {
+                palette.sel
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press_tx(move |app: &mut NormieApp, tx| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.address_field_mut(kind).add_chip(chosen.clone());
+                    app.version = app.version.wrapping_add(1);
+                    tx.focus(kind.input_key(), false);
+                }
+            });
+        if let Some(name) = addr.name.as_deref().filter(|n| !n.trim().is_empty()) {
+            item = item
+                .child(text(name).font(body_style).color(palette.fg))
+                .child(text(&addr.address).font(note_style).color(palette.fg3));
+        } else {
+            item = item.child(text(&addr.address).font(body_style).color(palette.fg));
+        }
+        list = list.child(item);
+    }
+
+    Some(list)
+}
+
+fn filtered_composer_snippets<'a>(
+    snippets: &'a [Snippet],
+    composer: &ComposerState,
+) -> Vec<&'a Snippet> {
+    filter_snippets(snippets, &composer.snippet_query.text)
+}
+
+fn snippet_picker_view(
+    state: &NormieApp,
+    composer: &ComposerState,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    label_style: TextStyle,
+    mono_style: TextStyle,
+) -> El {
+    let matches = filtered_composer_snippets(&state.snippets, composer);
+    let selected = if matches.is_empty() {
+        0
+    } else {
+        composer.snippet_selected.min(matches.len() - 1)
+    };
+
+    let search = text_input(&composer.snippet_query, body_style)
+        .key("composer-snippet-search")
+        .label("Filter snippets")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(palette.well)
+        .border(1.0, palette.line2)
+        .color(palette.fg)
+        .placeholder("Search snippets by name or ;trigger", palette.fg3)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .autofocus()
+        .on_edit(|app: &mut NormieApp| &mut app.composer_mut().snippet_query)
+        .on_input_change(|app: &mut NormieApp, _tx| {
+            if let Some(c) = app.composer.as_mut() {
+                c.snippet_selected = 0;
+            }
+        })
+        .on_input_key(|app: &mut NormieApp, ev, tx| {
+            let count = app
+                .composer
+                .as_ref()
+                .map(|c| filtered_composer_snippets(&app.snippets, c).len())
+                .unwrap_or(0);
+            match &ev.key {
+                Key::Down => {
+                    if let Some(c) = app.composer.as_mut()
+                        && count > 0
+                    {
+                        c.snippet_selected = (c.snippet_selected + 1).min(count - 1);
+                    }
+                    true
+                }
+                Key::Up => {
+                    if let Some(c) = app.composer.as_mut() {
+                        c.snippet_selected = c.snippet_selected.saturating_sub(1);
+                    }
+                    true
+                }
+                Key::Escape => {
+                    if let Some(c) = app.composer.as_mut() {
+                        c.snippet_picker_open = false;
+                    }
+                    tx.focus("composer-body", false);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .on_submit(|app: &mut NormieApp, tx| {
+            let trigger = app.composer.as_ref().and_then(|c| {
+                let items = filtered_composer_snippets(&app.snippets, c);
+                items
+                    .get(c.snippet_selected.min(items.len().saturating_sub(1)))
+                    .map(|s| s.trigger.clone())
+            });
+            if let Some(trig) = trigger {
+                app.insert_snippet_by_trigger(&trig, Some(tx));
+            }
+        });
+
+    let mut list = col()
+        .w_full()
+        .max_h(160.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+    if matches.is_empty() {
+        list = list.child(
+            el().key("composer-snippet-empty")
+                .w_full()
+                .py(10.0)
+                .center()
+                .child(
+                    text("No snippets configured (add in Settings → Mail or snippets.json)")
+                        .font(label_style)
+                        .color(palette.fg3),
+                ),
+        );
+    } else {
+        for (idx, s) in matches.iter().enumerate() {
+            let is_sel = idx == selected;
+            let trig = s.trigger.clone();
+            list = list.child(
+                row()
+                    .key(format!("composer-snippet-item-{trig}"))
+                    .role("option")
+                    .label(format!("{} ;{}", s.name, s.trigger))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .justify_between()
+                    .center_y()
+                    .fill(if is_sel {
+                        palette.sel
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press_tx(move |app: &mut NormieApp, tx| {
+                        app.insert_snippet_by_trigger(&trig, Some(tx));
+                    })
+                    .child(text(&s.name).font(label_style).color(palette.fg))
+                    .child(
+                        text(format!(";{}", s.trigger))
+                            .font(mono_style)
+                            .color(palette.fg3),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .key("composer-snippet-picker")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(palette.well)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+        .child(search)
+        .child(list)
+}
+
 fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if app.when_picker.open {
         return false;
     }
+    if app.palette.open {
+        return false;
+    }
+    if is_palette_toggle_key(app, ev) {
+        app.toggle_palette(Some(tx));
+        return true;
+    }
     if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && ev.key == Key::Escape {
+        if let Some(c) = app.composer.as_mut() {
+            if c.snippet_picker_open {
+                c.snippet_picker_open = false;
+                tx.focus("composer-body", false);
+                return true;
+            }
+            if c.identity_picker_open {
+                c.identity_picker_open = false;
+                return true;
+            }
+            if c.dismiss_active_suggestions() {
+                app.version = app.version.wrapping_add(1);
+                return true;
+            }
+        }
         app.close_composer(Some(tx));
         return true;
     }
@@ -252,9 +1057,11 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Sans);
+    let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
 
-    let identities_count = available_identities(&state.accounts).len();
+    let identities = available_identities(&state.accounts);
+    let identities_count = identities.len();
     let from_text = format_identity(&composer.from);
 
     let header = row()
@@ -286,7 +1093,15 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .key("composer-from-btn")
         .grow(1.0)
         .py(4.0)
-        .child(text(from_text).font(body_style).color(palette.fg));
+        .child(
+            text(if identities_count > 1 {
+                format!("{from_text} ▾")
+            } else {
+                from_text
+            })
+            .font(body_style)
+            .color(palette.fg),
+        );
     if identities_count > 1 {
         from_control = from_control
             .role("button")
@@ -294,31 +1109,30 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .on_press(|app: &mut NormieApp| {
-                let accounts = app.accounts.clone();
                 if let Some(c) = app.composer.as_mut() {
-                    c.cycle_identity(&accounts);
+                    c.identity_picker_open = !c.identity_picker_open;
                 }
             });
     }
 
-    let mut to_input = text_input(&composer.to, body_style)
-        .key("composer-to")
-        .label("To")
-        .grow(1.0)
-        .py(4.0)
-        .color(palette.fg)
-        .placeholder("Recipients", palette.fg3)
-        .caret(palette.accent, palette.sel)
-        .single_line()
-        .on_edit(|app: &mut NormieApp| &mut app.composer_mut().to)
-        .on_submit(|_app: &mut NormieApp, tx| {
-            tx.focus("composer-subject", false);
-        });
-    if composer.initial_focus == ComposerFocus::To {
-        to_input = to_input.autofocus();
-    }
+    let to_input = address_field_control(
+        state,
+        composer,
+        AddressFieldKind::To,
+        "To",
+        "Recipients",
+        composer.initial_focus == ComposerFocus::To,
+        palette,
+        body_style,
+        label_style,
+    );
 
-    let mut to_row_inner = row().grow(1.0).gap(8.0).center_y().child(to_input);
+    let mut to_row_inner = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(to_input);
     if !composer.show_copies {
         to_row_inner = to_row_inner.child(
             el().key("composer-copies-btn")
@@ -341,39 +1155,106 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
 
     let mut fields = col()
         .w_full()
-        .child(header_field_row("From", palette, label_style, from_control))
-        .child(header_field_row("To", palette, label_style, to_row_inner));
+        .child(header_field_row("From", palette, label_style, from_control));
+
+    if composer.identity_picker_open && identities_count > 1 {
+        let mut picker = col()
+            .key("composer-identity-picker")
+            .w_full()
+            .px(16.0)
+            .py(6.0)
+            .gap(4.0)
+            .fill(palette.well)
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
+        for (idx, (_, addr)) in identities.iter().enumerate() {
+            let active = idx == composer.identity_index;
+            let label = format_identity(addr);
+            picker = picker.child(
+                el().key(format!("composer-identity-option-{idx}"))
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(if active { palette.sel } else { Color::TRANSPARENT })
+                    .on_press(move |app: &mut NormieApp| {
+                        let accounts = app.accounts.clone();
+                        if let Some(c) = app.composer.as_mut() {
+                            c.select_identity(idx, &accounts);
+                        }
+                    })
+                    .child(
+                        text(if active {
+                            format!("✓ {label}")
+                        } else {
+                            label
+                        })
+                        .font(label_style)
+                        .color(if active { palette.fg } else { palette.fg2 }),
+                    ),
+            );
+        }
+        fields = fields.child(picker);
+    }
+
+    fields = fields.child(header_field_row("To", palette, label_style, to_row_inner));
+    if let Some(drop) = suggestions_dropdown(
+        composer,
+        AddressFieldKind::To,
+        palette,
+        body_style,
+        note_style,
+    ) {
+        fields = fields.child(drop);
+    }
 
     if composer.show_copies {
-        let cc_input = text_input(&composer.cc, body_style)
-            .key("composer-cc")
-            .label("Cc")
-            .grow(1.0)
-            .py(4.0)
-            .color(palette.fg)
-            .placeholder("Cc recipients", palette.fg3)
-            .caret(palette.accent, palette.sel)
-            .single_line()
-            .on_edit(|app: &mut NormieApp| &mut app.composer_mut().cc)
-            .on_submit(|_app: &mut NormieApp, tx| {
-                tx.focus("composer-bcc", false);
-            });
-        let bcc_input = text_input(&composer.bcc, body_style)
-            .key("composer-bcc")
-            .label("Bcc")
-            .grow(1.0)
-            .py(4.0)
-            .color(palette.fg)
-            .placeholder("Bcc recipients", palette.fg3)
-            .caret(palette.accent, palette.sel)
-            .single_line()
-            .on_edit(|app: &mut NormieApp| &mut app.composer_mut().bcc)
-            .on_submit(|_app: &mut NormieApp, tx| {
-                tx.focus("composer-subject", false);
-            });
-        fields = fields
-            .child(header_field_row("Cc", palette, label_style, cc_input))
-            .child(header_field_row("Bcc", palette, label_style, bcc_input));
+        let cc_input = address_field_control(
+            state,
+            composer,
+            AddressFieldKind::Cc,
+            "Cc",
+            "Cc recipients",
+            false,
+            palette,
+            body_style,
+            label_style,
+        );
+        fields = fields.child(header_field_row("Cc", palette, label_style, cc_input));
+        if let Some(drop) = suggestions_dropdown(
+            composer,
+            AddressFieldKind::Cc,
+            palette,
+            body_style,
+            note_style,
+        ) {
+            fields = fields.child(drop);
+        }
+
+        let bcc_input = address_field_control(
+            state,
+            composer,
+            AddressFieldKind::Bcc,
+            "Bcc",
+            "Bcc recipients",
+            false,
+            palette,
+            body_style,
+            label_style,
+        );
+        fields = fields.child(header_field_row("Bcc", palette, label_style, bcc_input));
+        if let Some(drop) = suggestions_dropdown(
+            composer,
+            AddressFieldKind::Bcc,
+            palette,
+            body_style,
+            note_style,
+        ) {
+            fields = fields.child(drop);
+        }
     }
 
     let subject_input = text_input(&composer.subject, body_style)
@@ -386,6 +1267,11 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .caret(palette.accent, palette.sel)
         .single_line()
         .on_edit(|app: &mut NormieApp| &mut app.composer_mut().subject)
+        .on_focus_change(|app: &mut NormieApp, focused, _tx| {
+            if focused && let Some(c) = app.composer.as_mut() {
+                c.active_address_field = None;
+            }
+        })
         .on_submit(|_app: &mut NormieApp, tx| {
             tx.focus("composer-body", false);
         });
@@ -396,16 +1282,60 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         subject_input,
     ));
 
+    if !composer.attachments.is_empty() {
+        let names = composer
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields = fields.child(header_field_row(
+            "Files",
+            palette,
+            label_style,
+            text(names)
+                .key("composer-attachments")
+                .font(mono_style)
+                .color(palette.fg2)
+                .grow(1.0),
+        ));
+    }
+
     let mut body_input = text_input(&composer.body, body_style)
         .key("composer-body")
         .label("Message body")
         .w_full()
         .min_h(220.0)
         .color(palette.fg)
-        .placeholder("Write in Markdown", palette.fg3)
+        .placeholder("Write in Markdown (;trigger ⇥ for snippets)", palette.fg3)
         .caret(palette.accent, palette.sel)
         .return_inserts_newline(true)
         .on_edit(|app: &mut NormieApp| &mut app.composer_mut().body)
+        .on_focus_change(|app: &mut NormieApp, focused, _tx| {
+            if focused && let Some(c) = app.composer.as_mut() {
+                c.active_address_field = None;
+            }
+        })
+        .on_input_key(|app: &mut NormieApp, ev, _tx| {
+            if ev.key != Key::Tab || ev.mods.shift || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+                return false;
+            }
+            let Some(c) = app.composer.as_mut() else {
+                return false;
+            };
+            let (anchor, focus) = c.body.range();
+            if anchor != focus {
+                return false;
+            }
+            let Some(m) = match_expand_at(&c.body.text, focus, &app.snippets) else {
+                return false;
+            };
+            let replacement = m.snippet.text.clone();
+            c.body.set_selection(m.start, m.end);
+            c.body.insert(&replacement);
+            app.version = app.version.wrapping_add(1);
+            true
+        })
         .on_submit(|app: &mut NormieApp, tx| {
             app.send_composer(Some(tx));
         });
@@ -434,7 +1364,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             })
             .grow(1.0)
     } else {
-        text("Markdown · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · Esc Close")
+        text("Markdown · ;name ⇥ snippet · ⌘↩ Send · ⌘⇧↩ Send later · ⌘⇧H Remind · Esc Close")
             .font(mono_style)
             .color(palette.fg3)
             .grow(1.0)
@@ -454,6 +1384,42 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             row()
                 .gap(8.0)
                 .center_y()
+                .child(
+                    el().key("composer-snippets-btn")
+                        .role("button")
+                        .label("Snippets")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(if composer.snippet_picker_open {
+                            palette.sel
+                        } else {
+                            palette.well
+                        })
+                        .border(
+                            1.0,
+                            if composer.snippet_picker_open {
+                                palette.accent
+                            } else {
+                                palette.line
+                            },
+                        )
+                        .on_press_tx(|app: &mut NormieApp, tx| {
+                            if let Some(c) = app.composer.as_mut() {
+                                c.snippet_picker_open = !c.snippet_picker_open;
+                                c.snippet_query.clear();
+                                c.snippet_selected = 0;
+                                if c.snippet_picker_open {
+                                    tx.focus("composer-snippet-search", false);
+                                } else {
+                                    tx.focus("composer-body", false);
+                                }
+                            }
+                        })
+                        .child(text("Snippets").font(label_style).color(palette.fg2)),
+                )
                 .child(
                     el().key("composer-discard-btn")
                         .role("button")
@@ -534,7 +1500,6 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .child(header)
         .child(fields)
         .child(body_wrap);
-
     if let Some(remind_at) = composer.remind_at {
         let when_label = describe_when_ms(remind_at, composer.remind_shown_at, true);
         let reminder_line = row()
@@ -574,6 +1539,16 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         dialog = dialog.child(reminder_line);
     }
 
+    if composer.snippet_picker_open {
+        dialog = dialog.child(snippet_picker_view(
+            state,
+            composer,
+            palette,
+            body_style,
+            label_style,
+            mono_style,
+        ));
+    }
     dialog = dialog.child(footer);
 
     el().key("composer-backdrop")
