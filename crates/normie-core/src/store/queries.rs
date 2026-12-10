@@ -181,6 +181,23 @@ impl Store {
         self.with_reader(move |conn| query_thread_messages(conn, &account_id, &thread_key))
     }
 
+    /// Adds `address` (case-insensitive) to the VIP list, or takes it off.
+    pub fn set_vip(&self, address: &str, on: bool) -> Result<(), StoreError> {
+        let normalized = address.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        self.with_writer(move |conn| {
+            let sql = if on {
+                "INSERT INTO vip(address) VALUES (?1) ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM vip WHERE address = ?1"
+            };
+            conn.execute(sql, params![normalized])?;
+            Ok(())
+        })
+    }
+
     /// Permanently allows remote images for `address` (case-insensitive) in `image_senders`.
     pub fn allow_images_from(&self, address: &str) -> Result<(), StoreError> {
         let normalized = address.trim().to_ascii_lowercase();

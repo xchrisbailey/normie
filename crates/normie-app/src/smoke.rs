@@ -5,7 +5,7 @@ use crate::app::{NormieApp, app_spec};
 use crate::attachments::{
     AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
 };
-use crate::commands::configure_app_menus;
+use crate::commands::{configure_app_menus, dispatch_command};
 use crate::credentials::RuneCredentialStore;
 use crate::shell::{
     MemoryLoginItemBackend, RecordingNotificationSink, RecordingTraySink, build_tray_icon,
@@ -560,6 +560,31 @@ pub fn run_smoke_suite() -> Result<(), String> {
     }
     rt.state
         .set_sync_status(fake_account_id, AccountSyncStatus::Idle);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // "Check for New Mail" reports progress and its outcome through the same badge.
+    let checked_id = fake_account_id.to_string();
+    rt.state.sync_requester = Some(std::sync::Arc::new(move || vec![checked_id.clone()]));
+    dispatch_command(&mut rt.state, "mail.check", None);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Checking for new mail")
+    {
+        return Err("sync-badge did not show a mail check in progress".to_string());
+    }
+    rt.state
+        .set_sync_status(fake_account_id, AccountSyncStatus::Idle);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt.accessibility_json().to_string().contains("No new mail") {
+        return Err("sync-badge did not show the mail check outcome".to_string());
+    }
+    rt.state.sync_requester = None;
+    rt.state.mail_check = crate::app::MailCheck::Idle;
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     let first_row_key = format!(

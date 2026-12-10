@@ -330,6 +330,16 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.select_index(0, tx);
             true
         }
+        "mail.check" => {
+            app.check_for_new_mail();
+            if let Some(tx) = tx {
+                tx.request_poll();
+            }
+            true
+        }
+        "vip.add" => app.set_selected_sender_vip(true),
+        "vip.remove" => app.set_selected_sender_vip(false),
+        "app.loginItem" => app.toggle_launch_at_login_announced(),
         "split.next" => app.step_split(1, tx),
         "split.prev" => app.step_split(-1, tx),
         "filter.all" => app.set_account_filter(None, tx),
@@ -363,7 +373,8 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.close_overlays(tx.as_deref_mut());
             app.install_or_download_update(tx)
         }
-        _ => true,
+        // A registered action with no arm here: report it unhandled rather than swallow it.
+        _ => false,
     };
 
     if handled {

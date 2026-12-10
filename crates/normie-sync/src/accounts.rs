@@ -874,6 +874,21 @@ impl AccountManager {
         }
     }
 
+    /// Triggers an immediate incremental sync pass on every running `Account`, returning the
+    /// ids of the `Account`s that were asked.
+    pub fn trigger_sync_all(&self) -> Vec<AccountId> {
+        let Ok(guard) = self.inner.sync_handles.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .map(|(account_id, handle)| {
+                handle.trigger_sync();
+                account_id.clone()
+            })
+            .collect()
+    }
+
     /// Triggers debounced server Drafts sync (`APPEND` + `UID EXPUNGE`) on `account_id`'s live engine.
     pub fn trigger_drafts(&self, account_id: &str) {
         if let Ok(guard) = self.inner.sync_handles.lock()

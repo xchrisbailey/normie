@@ -122,20 +122,54 @@ impl NormieApp {
 
     /// Sets launch-at-login registration to `enabled` (off the UI thread when `app_handle` is live).
     pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
+        self.request_launch_at_login(enabled, false)
+    }
+
+    /// Toggles launch-at-login from a command, where no Settings row shows the outcome, so a
+    /// toast announces it.
+    pub fn toggle_launch_at_login_announced(&mut self) -> bool {
+        let target = !self.login_item_status.is_enabled();
+        self.request_launch_at_login(target, true)
+    }
+
+    fn request_launch_at_login(&mut self, enabled: bool, announce: bool) -> bool {
         self.login_item_note = None;
         if let Some(handle) = self.app_handle.clone() {
             let backend = Arc::clone(&self.login_item_backend);
             std::thread::spawn(move || {
                 let res = backend.set_enabled(enabled);
                 handle.update(move |app, _| {
-                    app.apply_login_item_result(enabled, res);
+                    app.finish_launch_at_login(enabled, res, announce);
                 });
             });
             true
         } else {
             let res = self.login_item_backend.set_enabled(enabled);
-            self.apply_login_item_result(enabled, res)
+            self.finish_launch_at_login(enabled, res, announce)
         }
+    }
+
+    fn finish_launch_at_login(
+        &mut self,
+        requested: bool,
+        res: Result<LoginItemStatus, rune::login_item::LoginItemError>,
+        announce: bool,
+    ) -> bool {
+        let ok = self.apply_login_item_result(requested, res);
+        if announce {
+            let status = self.login_item_status;
+            if ok && status.is_enabled() == requested {
+                let state = if requested { "on" } else { "off" };
+                self.push_toast(ToastKind::Note, format!("Start at login is {state}"));
+            } else {
+                let why = crate::shell::login_item_note(status, self.login_item_note.as_deref());
+                self.push_toast(
+                    ToastKind::Error,
+                    format!("Start at login didn't change. {why}"),
+                );
+            }
+        }
+        ok
     }
 
     pub(super) fn apply_login_item_result(
@@ -197,6 +231,7 @@ impl NormieApp {
     pub fn on_arrived_threads_at(&mut self, arrived_keys: &[String], now_ms: i64) -> usize {
         let mut seen = HashSet::new();
         let mut emitted = 0usize;
+        self.note_mail_check_arrivals(arrived_keys.iter().collect::<HashSet<_>>().len());
         for key in arrived_keys {
             if !seen.insert(key.as_str()) {
                 continue;
