@@ -17,7 +17,36 @@ pub struct UndoEntry {
 /// Callback invoked when local triage or undo operations require background server replay.
 pub type ReplayRequester = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Callback invoked when the user asks to check every `Account` for new mail right now.
+/// Returns the ids of the `Account`s whose sync was asked to run.
+pub type SyncRequester = Arc<dyn Fn() -> Vec<AccountId> + Send + Sync>;
+
 impl NormieApp {
+    /// Adds the selected `Thread`'s sender to the VIP list, or takes them off, and says so.
+    pub fn set_selected_sender_vip(&mut self, on: bool) -> bool {
+        let Some(sender) = self.selected_row().and_then(|r| r.tags.sender.clone()) else {
+            return false;
+        };
+        if let Err(err) = self.store.set_vip(&sender, on) {
+            self.push_toast(
+                ToastKind::Error,
+                format!("Couldn't update the VIP list: {err}"),
+            );
+            return false;
+        }
+        // VIP changes which Splits a sender's Threads fall into.
+        let _ = self.refresh_inbox();
+        self.push_toast(
+            ToastKind::Note,
+            if on {
+                format!("{sender} is a VIP")
+            } else {
+                format!("{sender} is no longer a VIP")
+            },
+        );
+        true
+    }
+
     pub(super) fn triage_selected(
         &mut self,
         action: ThreadAction,

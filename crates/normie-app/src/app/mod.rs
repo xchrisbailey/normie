@@ -11,11 +11,11 @@ mod reader;
 mod shell;
 mod triage;
 
-pub use accounts::{AccountTaskEvent, ServerSearchCallback};
+pub use accounts::{AccountTaskEvent, MailCheck, MailCheckOutcome, ServerSearchCallback};
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
-pub use triage::{ReplayRequester, UndoEntry};
+pub use triage::{ReplayRequester, SyncRequester, UndoEntry};
 
 use crate::attachments::{
     AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
@@ -147,6 +147,8 @@ pub struct NormieApp {
     pub next_toast_id: u64,
     pub undo_stack: Vec<UndoEntry>,
     pub replay_requester: Option<ReplayRequester>,
+    pub sync_requester: Option<SyncRequester>,
+    pub mail_check: MailCheck,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub add_account: AddAccountState,
     pub removing_account_id: Option<AccountId>,
@@ -231,7 +233,8 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
     let outbox_changed = state.poll_outbox_clock(tx);
     let draft_changed = state.poll_draft_autosave(tx);
-    outbox_changed || draft_changed
+    let mail_check_changed = state.poll_mail_check(tx);
+    outbox_changed || draft_changed || mail_check_changed
 }
 
 /// Top-level view builder passed to [`AppSpec`].
@@ -368,6 +371,8 @@ impl NormieApp {
             next_toast_id: 1,
             undo_stack: Vec::new(),
             replay_requester: None,
+            sync_requester: None,
+            mail_check: MailCheck::Idle,
             credential_store: None,
             add_account: AddAccountState::default(),
             removing_account_id: None,
@@ -528,6 +533,12 @@ impl NormieApp {
     /// Attaches a callback invoked whenever new `pending_changes` or `Undo` edits need server replay.
     pub fn with_replay_requester(mut self, requester: ReplayRequester) -> Self {
         self.replay_requester = Some(requester);
+        self
+    }
+
+    /// Attaches a callback invoked when the user runs "Check for New Mail".
+    pub fn with_sync_requester(mut self, requester: SyncRequester) -> Self {
+        self.sync_requester = Some(requester);
         self
     }
 

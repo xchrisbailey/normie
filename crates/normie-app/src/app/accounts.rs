@@ -19,6 +19,40 @@ pub enum AccountTaskEvent {
 /// Async server-search hook invoked when the user triggers "Search older mail on server".
 pub type ServerSearchCallback = Arc<dyn Fn(ServerQuery, Option<AccountId>, u64) + Send + Sync>;
 
+/// How long the sync badge keeps showing the outcome of "Check for New Mail".
+const MAIL_CHECK_RESULT_MS: i64 = 4_000;
+/// How long "Check for New Mail" waits on an `Account` that never reports back.
+const MAIL_CHECK_GIVE_UP_MS: i64 = 30_000;
+/// Coalesced Rune [`WakeKey`] that advances [`MailCheck`] when its deadline passes.
+const MAIL_CHECK_WAKE: WakeKey = WakeKey::new(170);
+
+/// Progress of a user-requested "Check for New Mail", shown in the sync badge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MailCheck {
+    #[default]
+    Idle,
+    Checking {
+        waiting: HashSet<AccountId>,
+        arrived: usize,
+        failed: bool,
+        give_up_at_ms: i64,
+    },
+    Done {
+        outcome: MailCheckOutcome,
+        until_ms: i64,
+    },
+}
+
+/// What a finished "Check for New Mail" found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailCheckOutcome {
+    UpToDate,
+    NewMail(usize),
+    Failed,
+    /// No `Account` has a running sync (none added, or all need sign-in).
+    NoAccounts,
+}
+
 fn field_of_setup_err(err: &AccountSetupError) -> Option<String> {
     match err {
         AccountSetupError::Field { field, .. } => Some(field.clone()),
@@ -54,8 +88,113 @@ impl NormieApp {
             self.sign_in_errors
                 .insert(account_id.to_string(), msg.clone());
         }
+        self.note_mail_check_status(account_id, &status, normie_core::current_epoch_ms());
         self.sync_states.insert(account_id.to_string(), status);
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// Runs "Check for New Mail": asks every running `Account` to sync now and shows progress
+    /// in the sync badge.
+    pub fn check_for_new_mail(&mut self) {
+        self.check_for_new_mail_at(normie_core::current_epoch_ms());
+    }
+
+    /// Clock-injected variant of [`NormieApp::check_for_new_mail`] for deterministic tests.
+    pub fn check_for_new_mail_at(&mut self, now_ms: i64) {
+        let waiting: HashSet<AccountId> = self
+            .sync_requester
+            .as_ref()
+            .map(|req| req().into_iter().collect())
+            .unwrap_or_default();
+        self.mail_check = if waiting.is_empty() {
+            MailCheck::Done {
+                outcome: MailCheckOutcome::NoAccounts,
+                until_ms: now_ms + MAIL_CHECK_RESULT_MS,
+            }
+        } else {
+            MailCheck::Checking {
+                waiting,
+                arrived: 0,
+                failed: false,
+                give_up_at_ms: now_ms + MAIL_CHECK_GIVE_UP_MS,
+            }
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Counts `Thread`s that arrived while a "Check for New Mail" is in flight.
+    pub(super) fn note_mail_check_arrivals(&mut self, count: usize) {
+        if let MailCheck::Checking { arrived, .. } = &mut self.mail_check {
+            *arrived += count;
+        }
+    }
+
+    fn note_mail_check_status(
+        &mut self,
+        account_id: &str,
+        status: &AccountSyncStatus,
+        now_ms: i64,
+    ) {
+        let MailCheck::Checking {
+            waiting,
+            arrived,
+            failed,
+            ..
+        } = &mut self.mail_check
+        else {
+            return;
+        };
+        match status {
+            AccountSyncStatus::Syncing => return,
+            AccountSyncStatus::Idle => {
+                waiting.remove(account_id);
+            }
+            AccountSyncStatus::Error(_) => {
+                *failed |= waiting.remove(account_id);
+            }
+        }
+        if waiting.is_empty() {
+            let outcome = match (*arrived, *failed) {
+                (0, true) => MailCheckOutcome::Failed,
+                (0, false) => MailCheckOutcome::UpToDate,
+                (n, _) => MailCheckOutcome::NewMail(n),
+            };
+            self.mail_check = MailCheck::Done {
+                outcome,
+                until_ms: now_ms + MAIL_CHECK_RESULT_MS,
+            };
+        }
+    }
+
+    /// Advances [`MailCheck`] past its deadline and keeps a wake armed while one is pending.
+    pub fn poll_mail_check(&mut self, tx: &mut Tx) -> bool {
+        let now_ms = normie_core::current_epoch_ms();
+        let changed = self.advance_mail_check_at(now_ms);
+        let deadline_ms = match &self.mail_check {
+            MailCheck::Idle => return changed,
+            MailCheck::Checking { give_up_at_ms, .. } => *give_up_at_ms,
+            MailCheck::Done { until_ms, .. } => *until_ms,
+        };
+        let wait_ms = u64::try_from(deadline_ms - now_ms).unwrap_or(0);
+        tx.wake_after_key(MAIL_CHECK_WAKE, Duration::from_millis(wait_ms));
+        changed
+    }
+
+    /// Clock-injected step of [`NormieApp::poll_mail_check`] for deterministic tests.
+    pub fn advance_mail_check_at(&mut self, now_ms: i64) -> bool {
+        let next = match &self.mail_check {
+            MailCheck::Checking { give_up_at_ms, .. } if now_ms >= *give_up_at_ms => {
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::Failed,
+                    until_ms: now_ms + MAIL_CHECK_RESULT_MS,
+                }
+            }
+            MailCheck::Done { until_ms, .. } if now_ms >= *until_ms => MailCheck::Idle,
+            _ => return false,
+        };
+        self.mail_check = next;
+        self.version = self.version.wrapping_add(1);
+        true
     }
 
     /// Returns the aggregate sync status across configured [`Account`]s.

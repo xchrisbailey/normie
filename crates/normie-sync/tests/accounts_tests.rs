@@ -506,3 +506,77 @@ async fn search_server_includes_post_startup_registered_accounts() {
 
     mgr.stop_all_syncs().await;
 }
+
+#[tokio::test]
+async fn trigger_sync_all_pulls_mail_that_idle_and_polling_have_not_delivered() {
+    use normie_sync::imap_provider::{ImapAuth, ImapConfig, ImapProvider, ImapSecurity};
+    use normie_sync::sync_engine::SyncEngine;
+
+    let imap = MockImapServer::start_icloud().await.unwrap();
+    let env = TempEnv::new("trigger_sync_all");
+    let store = Store::open(&env.db).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let mgr = AccountManager::new(&env.dir, cred_store, store.clone()).unwrap();
+
+    let acct_id = "imap:me@icloud.com";
+    let engine = Arc::new(SyncEngine::new(
+        SyncEngineConfig {
+            poll_interval: Duration::from_secs(3600),
+            ..SyncEngineConfig::new(acct_id, AccountKind::Imap, "me@icloud.com")
+        },
+        Box::new(ImapProvider::new(ImapConfig {
+            host: "127.0.0.1".to_string(),
+            port: imap.port(),
+            security: ImapSecurity::Plaintext,
+            user: "me@icloud.com".to_string(),
+            auth: ImapAuth::Password("pw".to_string()),
+            saves_sent: false,
+            tls_config: None,
+            idle_timeout: Duration::from_secs(60),
+        })),
+        store.clone(),
+        SyncObserver::default(),
+    ));
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+    mgr.register_sync_handle(acct_id, Arc::clone(&engine).spawn_live())
+        .await;
+    // Let the live loop reach its select before delivering, so nothing but the trigger can sync.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Archive is synced but not the IDLE-watched mailbox, so no push announces this message.
+    imap.deliver_message(
+        "Archive",
+        b"From: Ada <ada@example.com>\r\nTo: me@icloud.com\r\nSubject: forcedsynctoken\r\nDate: Tue, 08 Dec 2026 12:00:00 +0000\r\nMessage-ID: <forced-1@example.com>\r\n\r\nHi\r\n".to_vec(),
+        vec![],
+        vec![],
+        None,
+        now_ms(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        store
+            .search("forcedsynctoken", None, 20)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(mgr.trigger_sync_all(), vec![acct_id.to_string()]);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while store
+        .search("forcedsynctoken", None, 20)
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "forced sync did not pull the new message"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    mgr.stop_all_syncs().await;
+    store.close().unwrap();
+}

@@ -373,12 +373,6 @@ pub const DEFAULT_ACTIONS: &[ActionDef] = &[
         default_keys: &[],
         contexts: LIST_READER,
     },
-    ActionDef {
-        id: "dev.overlay",
-        name: "Toggle Performance Overlay",
-        default_keys: &["Cmd-Shift-D"],
-        contexts: ALL_CONTEXTS,
-    },
 ];
 
 /// Returns `true` if `id` is a known command id in [`DEFAULT_ACTIONS`].

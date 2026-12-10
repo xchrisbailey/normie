@@ -1,6 +1,6 @@
 //! Quiet sync-status badge rendered in the `Unified Inbox` header bar.
 
-use crate::app::NormieApp;
+use crate::app::{MailCheck, MailCheckOutcome, NormieApp};
 use crate::ui::theme::ThemePalette;
 use normie_sync::sync_engine::AccountSyncStatus;
 use rune::{Color, El, TextStyle, el, row, text};
@@ -10,6 +10,55 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -
     let status = state.sync_status();
     let pending = state.pending_status();
     let (label, text_color, dot_color, bg_color, border_color, a11y_label) = match &status {
+        // A requested "Check for New Mail" speaks over the ambient status until it expires.
+        _ if state.mail_check != MailCheck::Idle => {
+            let (label, a11y_label, alert) = match &state.mail_check {
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::NewMail(1),
+                    ..
+                } => ("1 new message".to_string(), None, true),
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::NewMail(n),
+                    ..
+                } => (format!("{n} new messages"), None, true),
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::UpToDate,
+                    ..
+                } => ("Up to date".to_string(), Some("No new mail"), false),
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::Failed,
+                    ..
+                } => (
+                    "Couldn't check".to_string(),
+                    Some("Couldn't check for new mail"),
+                    true,
+                ),
+                MailCheck::Done {
+                    outcome: MailCheckOutcome::NoAccounts,
+                    ..
+                } => (
+                    "No accounts to check".to_string(),
+                    Some("No signed-in accounts to check for new mail"),
+                    false,
+                ),
+                MailCheck::Checking { .. } | MailCheck::Idle => {
+                    ("Checking…".to_string(), Some("Checking for new mail"), true)
+                }
+            };
+            let a11y_label = a11y_label.map_or_else(|| label.clone(), str::to_string);
+            (
+                label,
+                palette.fg2,
+                if alert {
+                    palette.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+                palette.paper,
+                palette.line,
+                a11y_label,
+            )
+        }
         AccountSyncStatus::Syncing => (
             "Syncing…".to_string(),
             palette.fg2,

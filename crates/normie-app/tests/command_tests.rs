@@ -227,3 +227,137 @@ fn native_menu_items_dispatch_through_the_same_command_path_and_update_on_reload
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_for_new_mail_requests_a_sync_and_reports_the_outcome() {
+    use normie_app::app::{MailCheck, MailCheckOutcome};
+    use normie_sync::sync_engine::AccountSyncStatus;
+
+    let mut tmp = seeded_app();
+    let app = &mut tmp.app;
+    let outcome = |app: &NormieApp| match &app.mail_check {
+        MailCheck::Done { outcome, .. } => Some(*outcome),
+        _ => None,
+    };
+    let cmd_shift_n = KeyEvent {
+        key: Key::Command('n'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    };
+
+    // Nothing is syncing (no accounts, or all need sign-in): say so rather than "Up to date".
+    assert!(app.handle_key(&cmd_shift_n, None));
+    assert_eq!(app.last_command.as_deref(), Some("mail.check"));
+    assert_eq!(outcome(app), Some(MailCheckOutcome::NoAccounts));
+
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&requests);
+    app.sync_requester = Some(std::sync::Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        vec!["a".to_string(), "b".to_string()]
+    }));
+
+    // New mail on one account while the other fails still reports the mail.
+    assert!(app.handle_key(&cmd_shift_n, None));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    app.set_sync_status("a", AccountSyncStatus::Syncing);
+    app.on_arrived_threads(&["a:1".to_string(), "a:2".to_string()]);
+    app.set_sync_status("a", AccountSyncStatus::Idle);
+    assert!(matches!(app.mail_check, MailCheck::Checking { .. }));
+    app.set_sync_status("b", AccountSyncStatus::Error("timeout".to_string()));
+    assert_eq!(outcome(app), Some(MailCheckOutcome::NewMail(2)));
+
+    // The outcome clears itself once its display window passes.
+    assert!(!app.advance_mail_check_at(normie_core::current_epoch_ms()));
+    assert!(app.advance_mail_check_at(normie_core::current_epoch_ms() + 60_000));
+    assert_eq!(app.mail_check, MailCheck::Idle);
+
+    assert!(dispatch_command(app, "mail.check", None));
+    app.set_sync_status("a", AccountSyncStatus::Idle);
+    app.set_sync_status("b", AccountSyncStatus::Idle);
+    assert_eq!(outcome(app), Some(MailCheckOutcome::UpToDate));
+
+    assert!(dispatch_command(app, "mail.check", None));
+    app.set_sync_status("a", AccountSyncStatus::Error("timeout".to_string()));
+    app.set_sync_status("b", AccountSyncStatus::Idle);
+    assert_eq!(outcome(app), Some(MailCheckOutcome::Failed));
+
+    // An account that never reports back does not leave the badge checking forever.
+    assert!(dispatch_command(app, "mail.check", None));
+    assert!(app.advance_mail_check_at(normie_core::current_epoch_ms() + 60_000));
+    assert_eq!(outcome(app), Some(MailCheckOutcome::Failed));
+}
+
+#[test]
+fn every_registered_action_has_a_dispatch_handler() {
+    // Dispatching each action for real would hit the updater and login item, so check the
+    // dispatch table itself: an action listed in menus and the palette must not be a no-op.
+    let source = include_str!("../src/commands.rs");
+    let missing: Vec<&str> = normie_core::keymap::DEFAULT_ACTIONS
+        .iter()
+        .map(|a| a.id)
+        .filter(|id| !source.contains(&format!("\"{id}\" =>")))
+        .collect();
+    assert!(missing.is_empty(), "actions with no handler: {missing:?}");
+}
+
+#[test]
+fn vip_and_login_item_commands_change_state_and_say_so() {
+    use normie_app::shell::MemoryLoginItemBackend;
+    use rune::login_item::LoginItemStatus;
+
+    let mut tmp = seeded_app();
+    let backend = std::sync::Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    tmp.app.login_item_backend = backend.clone();
+    tmp.app.login_item_status = LoginItemStatus::Disabled;
+    let app = &mut tmp.app;
+    let last_toast = |app: &NormieApp| app.toasts.last().map(|t| t.text.clone());
+
+    let key = app.rows[app.selected].key.clone();
+    let sender = app.rows[app.selected]
+        .tags
+        .sender
+        .clone()
+        .expect("seeded thread has a sender");
+    let is_vip = |app: &NormieApp| {
+        app.all_rows
+            .iter()
+            .find(|r| r.key == key)
+            .is_some_and(|r| r.tags.vip)
+    };
+    // Start from a known state: the fake seed may already list this sender.
+    app.store.set_vip(&sender, false).unwrap();
+    app.refresh_inbox().unwrap();
+    assert!(!is_vip(app));
+
+    assert!(dispatch_command(app, "vip.add", None));
+    assert!(is_vip(app));
+    assert_eq!(last_toast(app), Some(format!("{sender} is a VIP")));
+
+    assert!(dispatch_command(app, "vip.remove", None));
+    assert!(!is_vip(app));
+    assert_eq!(
+        last_toast(app),
+        Some(format!("{sender} is no longer a VIP"))
+    );
+
+    assert!(dispatch_command(app, "app.loginItem", None));
+    assert_eq!(backend.current_status(), LoginItemStatus::Enabled);
+    assert_eq!(last_toast(app).as_deref(), Some("Start at login is on"));
+
+    assert!(dispatch_command(app, "app.loginItem", None));
+    assert_eq!(backend.current_status(), LoginItemStatus::Disabled);
+    assert_eq!(last_toast(app).as_deref(), Some("Start at login is off"));
+
+    // macOS can accept the request but hold it for approval: that is not "on".
+    backend.set_next_enable_result(Ok(LoginItemStatus::RequiresApproval));
+    dispatch_command(app, "app.loginItem", None);
+    assert!(
+        last_toast(app).is_some_and(|t| t.contains("System Settings")),
+        "expected the approval hint, got {:?}",
+        last_toast(app)
+    );
+}
