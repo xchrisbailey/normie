@@ -14,5 +14,8 @@ pub mod snippets;
 pub mod splits;
 pub mod store;
 pub mod themes;
+pub mod time;
 pub mod watcher;
 pub mod when;
+
+pub use time::current_epoch_ms;

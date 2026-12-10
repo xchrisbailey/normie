@@ -1,7 +1,13 @@
 //! SQLite store with verbatim `v0.1.3` migrations, WAL single-writer actor, and read-only worker.
 
 pub mod actor;
+mod messages;
 pub mod migrations;
+mod outbox;
+mod queries;
+mod schedule;
+mod sync;
+mod triage;
 
 pub use actor::{
     ApplyChangesBatch, ApplyChangesResult, BodyInput, DELETE_HOLD_MS, DueSnooze, FiredReminder,

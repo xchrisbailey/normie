@@ -80,7 +80,9 @@ fn parse_opts(args: &[String]) -> Result<CliOpts, BundleError> {
         match args[i].as_str() {
             "--version" => opts.version = Some(next_val(args, &mut i, "--version")?),
             "--binary" => opts.binary = Some(PathBuf::from(next_val(args, &mut i, "--binary")?)),
-            "--icon" | "--svg" => opts.icon = Some(PathBuf::from(next_val(args, &mut i, "--icon")?)),
+            "--icon" | "--svg" => {
+                opts.icon = Some(PathBuf::from(next_val(args, &mut i, "--icon")?))
+            }
             "--entitlements" => {
                 opts.entitlements = Some(PathBuf::from(next_val(args, &mut i, "--entitlements")?));
             }

@@ -481,10 +481,7 @@ fn tray_events_reopen_window_refresh_menu_and_background_scheduler_runs_while_wi
         .with_tray_sink(tray_sink.clone());
 
     // Snooze the Thread so it leaves the active Unified Inbox (tray unread count drops to 0).
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now_ms = normie_core::current_epoch_ms();
     assert!(app.snooze_thread(&snooze_key, now_ms + 150, None));
     assert_eq!(app.tray_unread_count(), 0);
     assert_eq!(tray_sink.latest_title(), "");

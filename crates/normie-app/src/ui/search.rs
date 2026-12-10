@@ -1,6 +1,7 @@
 //! `/` structured Search modal overlay with live SQLite FTS5 results and on-demand server search.
 
 use crate::app::NormieApp;
+use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::ThreadRow;
 use normie_core::search::server_query;
@@ -60,15 +61,10 @@ impl SearchState {
     }
 }
 
-/// Moves the selected search result by `delta` within the current result list.
-pub fn move_selection(app: &mut NormieApp, delta: isize) {
+/// Moves the selected search result one row in `direction` within the current result list.
+pub fn move_selection(app: &mut NormieApp, direction: ListNavDirection) {
     let count = app.search.results.len();
-    if count == 0 {
-        app.search.selected = 0;
-        return;
-    }
-    let current = app.search.selected.min(count - 1) as isize;
-    app.search.selected = (current + delta).clamp(0, (count - 1) as isize) as usize;
+    step_selection_clamped(&mut app.search.selected, count, direction);
 }
 
 fn handle_search_nav_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx, allow_jk: bool) -> bool {
@@ -79,42 +75,14 @@ fn handle_search_nav_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx, allow_
     if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
         return app.trigger_server_search(Some(tx));
     }
-    match &ev.key {
-        Key::Down => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Up => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Command(ch) if *ch == 'n' || *ch == 'j' => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Command(ch) if *ch == 'p' || *ch == 'k' => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "n" || t == "j") => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "p" || t == "k") => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "j" => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if allow_jk && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && t == "k" => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Enter if allow_jk => app.open_selected_search_result(Some(tx)),
-        _ => false,
+    if let Some(direction) = list_nav_direction(ev, allow_jk) {
+        move_selection(app, direction);
+        return true;
     }
+    if allow_jk && ev.key == Key::Enter {
+        return app.open_selected_search_result(Some(tx));
+    }
+    false
 }
 
 /// Renders the `/` Search modal overlay.

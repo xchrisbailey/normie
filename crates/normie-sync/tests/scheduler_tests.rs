@@ -1,3 +1,4 @@
+use normie_core::current_epoch_ms as now_ms;
 use normie_core::domain::{
     AccountKind, Address, OutboxState, OutgoingMessage, SNOOZED_LABEL, ThreadAction, thread_row_key,
 };
@@ -15,7 +16,7 @@ use normie_sync::sync_engine::{SyncEngine, SyncEngineConfig, SyncObserver};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -39,13 +40,6 @@ impl Drop for TempDb {
         let _ = std::fs::remove_file(format!("{s}-wal"));
         let _ = std::fs::remove_file(format!("{s}-shm"));
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
 }
 
 fn test_message(subject: &str) -> OutgoingMessage {

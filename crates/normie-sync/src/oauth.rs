@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use normie_core::credentials::{CredentialStore, account_service_name};
+use normie_core::current_epoch_ms;
 use normie_core::safe_storage::{AccountSecretPayload, parse_account_secret};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use std::fmt;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener as TokioTcpListener;
@@ -581,13 +582,6 @@ where
     .await?;
     let email = fetch_gmail_address(&http, client, &tokens.access_token).await?;
     Ok((email, tokens))
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
 }
 
 /// Callback invoked when a stored Google refresh token is revoked (`invalid_grant`).

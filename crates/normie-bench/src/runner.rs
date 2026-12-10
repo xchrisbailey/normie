@@ -9,7 +9,7 @@ use crate::memory::sample_process_memory;
 use crate::synthetic::generate_synthetic_store;
 use normie_app::app::{NormieApp, app_spec};
 use normie_core::config::{Appearance, ColorMode};
-use normie_core::domain::{Account, AccountKind, AccountStatus};
+use normie_core::domain::{Account, AccountKind, AccountStatus, ThreadRow};
 use normie_core::store::{Store, StoreConfig};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,10 @@ static BENCH_TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 pub const DEFAULT_FIXTURE_DB: &str = "bench/.fixtures/store-100k.sqlite";
 /// Default message count when running `--smoke` or `--generate-synthetic` without `--messages`.
 pub const DEFAULT_SYNTHETIC_MESSAGES: usize = 1_500;
+/// Result limit passed to [`Store::search`] during the FTS5 search benchmark.
+pub const BENCH_SEARCH_LIMIT: usize = 100;
+/// Maximum number of store-derived text queries mixed into the search benchmark.
+const MAX_DERIVED_SEARCH_QUERIES: usize = 4;
 
 /// Database source for a `normie-bench` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +50,7 @@ pub struct BenchConfig {
     pub palette_iters: usize,
     pub thread_open_steps: usize,
     pub triage_done_steps: usize,
+    pub search_iters: usize,
     pub idle_shrink_after: Duration,
     pub settle_wait: Duration,
     pub json: bool,
@@ -60,10 +65,11 @@ impl BenchConfig {
             cold_start_iters: 5,
             key_move_steps: 200,
             split_switch_steps: 40,
-            account_filter_steps: 20,
+            account_filter_steps: 22,
             palette_iters: 20,
             thread_open_steps: 30,
             triage_done_steps: 30,
+            search_iters: 30,
             idle_shrink_after: Duration::from_millis(500),
             settle_wait: Duration::from_millis(650),
             json: false,
@@ -79,11 +85,14 @@ impl BenchConfig {
             budgets: PerfBudgets::default(),
             cold_start_iters: 3,
             key_move_steps: 40,
-            split_switch_steps: 12,
-            account_filter_steps: 8,
+            // >= 21 samples per path so p95 drops single-frame CI runner scheduling spikes
+            // instead of evaluating to max (`floor(0.95 * 21) = 19 < 20`).
+            split_switch_steps: 22,
+            account_filter_steps: 22,
             palette_iters: 6,
-            thread_open_steps: 10,
-            triage_done_steps: 10,
+            thread_open_steps: 21,
+            triage_done_steps: 21,
+            search_iters: 21,
             idle_shrink_after: Duration::from_millis(150),
             settle_wait: Duration::from_millis(250),
             json: false,
@@ -253,6 +262,71 @@ fn wait_for_prefetch(rt: &Runtime<NormieApp>, key: &str, timeout: Duration) -> b
     true
 }
 
+/// Splits `text` into ASCII-alphanumeric FTS5 tokens of 4+ characters that contain a letter.
+fn search_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 4 && token.chars().any(|c| c.is_ascii_alphabetic()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn push_unique(list: &mut Vec<String>, token: String) {
+    if !list.contains(&token) {
+        list.push(token);
+    }
+}
+
+/// Builds the search benchmark query pool mirroring Electron's `searchMs` mix.
+///
+/// Covers common/rare words, multi-word AND queries, quoted `subject:"..."` phrases, `from:` /
+/// `is:unread` operators, and a deliberate no-match term (`zzzz`). Text terms are derived from
+/// loaded `ThreadRow`s so the mix exercises the FTS5 index on both synthetic and real fixtures.
+fn build_search_queries(rows: &[ThreadRow]) -> Vec<String> {
+    let mut subject_tokens: Vec<String> = Vec::new();
+    let mut sender_tokens: Vec<String> = Vec::new();
+    let mut subject_phrase: Option<String> = None;
+    for row in rows.iter().take(64) {
+        let tokens = search_tokens(&row.subject);
+        if subject_phrase.is_none()
+            && let [first, second, ..] = tokens.as_slice()
+        {
+            subject_phrase = Some(format!("{first} {second}"));
+        }
+        for token in tokens {
+            push_unique(&mut subject_tokens, token);
+        }
+        for token in search_tokens(&row.from) {
+            push_unique(&mut sender_tokens, token);
+        }
+    }
+    if subject_tokens.is_empty() {
+        // FTS5 indexes the message body, and `snippet` copies it, so it is a safe last resort.
+        for row in rows.iter().take(64) {
+            for token in search_tokens(&row.snippet) {
+                push_unique(&mut subject_tokens, token);
+            }
+        }
+    }
+
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(phrase) = &subject_phrase {
+        queries.push(phrase.clone());
+        queries.push(format!("subject:\"{phrase}\""));
+    } else if let [first, second, ..] = subject_tokens.as_slice() {
+        queries.push(format!("{first} {second}"));
+    }
+    for token in subject_tokens.iter().take(MAX_DERIVED_SEARCH_QUERIES) {
+        queries.push(token.clone());
+    }
+    if let Some(token) = sender_tokens.first() {
+        queries.push(format!("from:{token}"));
+    }
+    queries.push("is:unread".to_string());
+    // Deliberate no-match term from the Electron `searchMs` mix so misses are measured too.
+    queries.push("zzzz".to_string());
+    queries
+}
+
 /// Runs the full benchmark suite according to `config` and returns a structured [`BenchReport`].
 pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     let workspace = TempBenchWorkspace::new()?;
@@ -302,6 +376,14 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     // Warm up layout measurement reads before sampling interactive frames.
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+
+    // Derived from the full inbox before triage so the query pool stays varied.
+    let search_queries = build_search_queries(&rt.state.all_rows);
+    if search_queries.is_empty() {
+        return Err(BenchError::Precondition(
+            "no FTS5 search queries could be derived from the benchmark store".to_string(),
+        ));
+    }
 
     // 1. j / k virtualized scroll
     let max_move = rt.state.rows.len().saturating_sub(1);
@@ -416,7 +498,29 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, BenchError> {
         )));
     }
 
-    // 7. Peak & settled RSS memory after idle + PRAGMA shrink_memory
+    // 7. Local FTS5 search latency (`Store::search`), Electron `searchMs` parity
+    // Warm every query once so cold page-cache / connection setup does not skew the samples,
+    // matching the frame warm-up above.
+    for query in &search_queries {
+        let _ = store.search(query, None, BENCH_SEARCH_LIMIT)?;
+    }
+    let search_iters = config.search_iters.max(1);
+    let mut search_ms = Vec::with_capacity(search_iters);
+    let mut search_matches = 0usize;
+    for i in 0..search_iters {
+        let query = &search_queries[i % search_queries.len()];
+        let t0 = Instant::now();
+        let hits = store.search(query, None, BENCH_SEARCH_LIMIT)?;
+        search_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        search_matches += hits.len();
+    }
+    if search_matches == 0 {
+        return Err(BenchError::Precondition(
+            "FTS5 search benchmark returned zero matches across all queries".to_string(),
+        ));
+    }
+
+    // 8. Peak & settled RSS memory after idle + PRAGMA shrink_memory
     let peak_mem = sample_process_memory()?;
     let wait_dur = config
         .settle_wait
@@ -455,6 +559,8 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, BenchError> {
             thread_open: LatencyStats::from_samples(&thread_open_ms),
             thread_open_cache_hits,
             triage_done: LatencyStats::from_samples(&triage_done_ms),
+            search: LatencyStats::from_samples(&search_ms),
+            search_matches,
         },
         memory: MemoryMetrics {
             peak_rss_mb: peak_mem.rss_mb.max(settled_mem.rss_mb),

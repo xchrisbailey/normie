@@ -126,8 +126,7 @@ fn renders_app_icon_icns_from_svg_fixture_without_electron() {
     render_icns_from_icon(&svg_path, &icns_path).expect("render AppIcon.icns via icon helper");
 
     let icns_direct_path = dir.join("AppIconDirect.icns");
-    render_icns_from_svg(&svg_path, &icns_direct_path)
-        .expect("render AppIcon.icns via svg helper");
+    render_icns_from_svg(&svg_path, &icns_direct_path).expect("render AppIcon.icns via svg helper");
 
     for path in [&icns_path, &icns_direct_path] {
         let bytes = std::fs::read(path).expect("read AppIcon.icns");

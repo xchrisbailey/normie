@@ -115,8 +115,9 @@ pub fn render_icns_from_png(png_path: &Path, out_icns_path: &Path) -> Result<(),
         path: png_path.to_path_buf(),
         source,
     })?;
-    Pixmap::decode_png(&png_bytes)
-        .map_err(|err| BundleError::PngEncode(format!("invalid PNG {}: {err}", png_path.display())))?;
+    Pixmap::decode_png(&png_bytes).map_err(|err| {
+        BundleError::PngEncode(format!("invalid PNG {}: {err}", png_path.display()))
+    })?;
 
     build_icns_from_slots(out_icns_path, |slot_path, size| {
         let size_str = size.to_string();

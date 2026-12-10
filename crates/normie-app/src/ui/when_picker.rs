@@ -1,20 +1,13 @@
 //! Shared natural-language `WhenPicker` modal overlay for `Snooze`, `Reminder`, and `Send Later`.
 
 use crate::app::NormieApp;
+use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::when::{describe_when_ms, parse_when_ms, suggestions_ms};
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
     text, text_input,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_700_000_000_000)
-}
 
 /// Target workflow for [`WhenPickerState`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,15 +101,10 @@ impl WhenPickerState {
     }
 }
 
-/// Moves the `WhenPicker` highlight by `delta` within the current choices.
-pub fn move_selection(app: &mut NormieApp, delta: isize) {
+/// Moves the `WhenPicker` highlight one row in `direction` within the current choices.
+pub fn move_selection(app: &mut NormieApp, direction: ListNavDirection) {
     let count = app.when_picker.choices(true).len();
-    if count == 0 {
-        app.when_picker.selected = 0;
-        return;
-    }
-    let current = app.when_picker.selected.min(count - 1) as isize;
-    app.when_picker.selected = (current + delta).clamp(0, (count - 1) as isize) as usize;
+    step_selection_clamped(&mut app.when_picker.selected, count, direction);
 }
 
 fn handle_when_picker_key(
@@ -129,34 +117,14 @@ fn handle_when_picker_key(
         app.close_when_picker(Some(tx));
         return true;
     }
-    match &ev.key {
-        Key::Down => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Up => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Command(ch) if *ch == 'n' || *ch == 'j' => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Command(ch) if *ch == 'p' || *ch == 'k' => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "n" || t == "j") => {
-            move_selection(app, 1);
-            true
-        }
-        Key::Text(t) if ev.mods.ctrl && (t == "p" || t == "k") => {
-            move_selection(app, -1);
-            true
-        }
-        Key::Enter if allow_enter => app.confirm_when_picker(Some(tx)),
-        _ => false,
+    if let Some(direction) = list_nav_direction(ev, false) {
+        move_selection(app, direction);
+        return true;
     }
+    if allow_enter && ev.key == Key::Enter {
+        return app.confirm_when_picker(Some(tx));
+    }
+    false
 }
 
 /// Renders the shared `WhenPicker` modal overlay.
@@ -221,7 +189,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .on_edit(|app: &mut NormieApp| &mut app.when_picker.query)
         .on_input_change(|app: &mut NormieApp, _tx| {
             app.when_picker.selected = 0;
-            app.when_picker.now_ms = current_epoch_ms();
+            app.when_picker.now_ms = normie_core::current_epoch_ms();
         })
         .on_submit(|app: &mut NormieApp, tx| {
             app.confirm_when_picker(Some(tx));

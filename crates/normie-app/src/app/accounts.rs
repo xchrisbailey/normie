@@ -1,0 +1,761 @@
+//! `Account` onboarding, OAuth/IMAP flows, `Identity` management, and sync callbacks.
+
+use super::*;
+
+/// Completion event posted by background OAuth / Account onboarding / removal tasks.
+#[derive(Debug, Clone)]
+pub enum AccountTaskEvent {
+    UpsertFinished {
+        result: Result<AccountRecord, String>,
+        error_field: Option<String>,
+        reauth_account_id: Option<AccountId>,
+    },
+    RemoveFinished {
+        account_id: AccountId,
+        result: Result<(), String>,
+    },
+}
+
+/// Async server-search hook invoked when the user triggers "Search older mail on server".
+pub type ServerSearchCallback = Arc<dyn Fn(ServerQuery, Option<AccountId>, u64) + Send + Sync>;
+
+fn field_of_setup_err(err: &AccountSetupError) -> Option<String> {
+    match err {
+        AccountSetupError::Field { field, .. } => Some(field.clone()),
+        AccountSetupError::Verify(_) | AccountSetupError::Storage(_) => None,
+    }
+}
+
+impl NormieApp {
+    /// Handles a permanent server rejection rollback: refreshes `Unified Inbox` from SQLite and
+    /// surfaces a visible error toast.
+    pub fn on_change_failed(&mut self, notice: &ChangeRollbackNotice) {
+        let _ = self.refresh_inbox();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        let msg = if notice.subject.is_empty() {
+            "Couldn't apply a change on the server, so it's back as it was".to_string()
+        } else {
+            format!(
+                "Couldn't change \"{}\" on the server, so it's back as it was",
+                notice.subject
+            )
+        };
+        self.push_toast(ToastKind::Error, msg);
+    }
+
+    /// Updates sync status for `account_id` and bumps `version` to refresh UI badges.
+    pub fn set_sync_status(&mut self, account_id: &str, status: AccountSyncStatus) {
+        if let AccountSyncStatus::Error(ref msg) = status
+            && msg.contains("Sign-in required:")
+        {
+            if let Some(acct) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                acct.status = AccountStatus::NeedsSignIn;
+            }
+            self.sign_in_errors
+                .insert(account_id.to_string(), msg.clone());
+        }
+        self.sync_states.insert(account_id.to_string(), status);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Returns the aggregate sync status across configured [`Account`]s.
+    ///
+    /// Priority: `Syncing` if any account is actively syncing, else the first `Error`, else `Idle`.
+    pub fn sync_status(&self) -> AccountSyncStatus {
+        if self
+            .sync_states
+            .values()
+            .any(|s| matches!(s, AccountSyncStatus::Syncing))
+        {
+            return AccountSyncStatus::Syncing;
+        }
+        if let Some(err) = self
+            .sync_states
+            .values()
+            .find(|s| matches!(s, AccountSyncStatus::Error(_)))
+        {
+            return err.clone();
+        }
+        AccountSyncStatus::Idle
+    }
+
+    /// Iterates over [`Account`]s whose status is [`AccountStatus::NeedsSignIn`].
+    pub fn accounts_needing_sign_in(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|a| a.status == AccountStatus::NeedsSignIn)
+    }
+
+    /// Retries sign-in for `account_id`.
+    ///
+    /// Fake [`Account`]s re-authenticate immediately (persisting a fake credential if a
+    /// [`CredentialStore`] is attached) and transition back to [`AccountStatus::Connected`].
+    /// Gmail triggers Google OAuth2 PKCE loopback sign-in; iCloud/IMAP opens the password
+    /// re-authentication modal prefilled with the `Account`'s settings.
+    pub fn retry_sign_in(&mut self, account_id: &str, tx: Option<&mut Tx>) -> bool {
+        let Some(acct) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
+            return false;
+        };
+        match acct.kind {
+            AccountKind::Fake => {
+                if let Some(store) = &self.credential_store {
+                    let _ = store.write(
+                        &account_service_name(&acct.id),
+                        &acct.id,
+                        br#"{"password":"fake"}"#,
+                    );
+                }
+                if let Some(a) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+                    a.status = AccountStatus::Connected;
+                }
+                self.sign_in_errors.remove(account_id);
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            AccountKind::Gmail => self.start_gmail_oauth(Some(acct.email), Some(acct.id), tx),
+            AccountKind::Imap => {
+                self.open_reauth_password(account_id);
+                true
+            }
+        }
+    }
+
+    pub(super) fn ensure_sync_runtime(&mut self) -> Arc<tokio::runtime::Runtime> {
+        if let Some(ref rt) = self.sync_runtime {
+            return Arc::clone(rt);
+        }
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .thread_name("normie-sync")
+                .build()
+                .expect("failed to build Tokio sync runtime"),
+        );
+        self.sync_runtime = Some(Arc::clone(&rt));
+        rt
+    }
+
+    pub(super) fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
+        let status_handle = handle.clone();
+        let inbox_handle = handle.clone();
+        let arrived_handle = handle.clone();
+        let pending_handle = handle.clone();
+        let failed_handle = handle;
+        SyncObserver {
+            on_status: Arc::new(move |account_id, status| {
+                let id = account_id.to_string();
+                status_handle.update(move |app, _| {
+                    app.set_sync_status(&id, status);
+                });
+            }),
+            on_inbox_changed: Arc::new(move |_| {
+                inbox_handle.update(|app, _| {
+                    let _ = app.refresh_inbox();
+                });
+            }),
+            on_arrived_threads: Arc::new(move |keys| {
+                arrived_handle.update(move |app, _| {
+                    let _ = app.refresh_inbox();
+                    app.on_arrived_threads(&keys);
+                });
+            }),
+            on_pending_changed: Arc::new(move |pending| {
+                pending_handle.update(move |app, _| {
+                    app.on_pending_status(pending);
+                });
+            }),
+            on_change_failed: Arc::new(move |notice| {
+                failed_handle.update(move |app, _| {
+                    app.on_change_failed(&notice);
+                });
+            }),
+        }
+    }
+
+    pub(super) fn google_client_config(&self) -> Result<GoogleClientConfig, String> {
+        if let Some(ref cfg) = self.google_client_override {
+            return Ok(cfg.clone());
+        }
+        GoogleClientConfig::load_default().map_err(|e| e.to_string())
+    }
+
+    /// Opens the Add `Account` modal in Settings for `mode`.
+    pub fn open_add_account(&mut self, mode: AddAccountMode) {
+        self.removing_account_id = None;
+        self.add_account.open_new(mode);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Opens Settings -> `Accounts` and shows the prefilled password re-auth modal for `account_id`.
+    pub fn open_reauth_password(&mut self, account_id: &str) {
+        self.reader_host.resign_focus();
+        self.settings_tab = SettingsTab::Accounts;
+        self.settings_open = true;
+        self.removing_account_id = None;
+        if let Some(rec) = self
+            .account_records
+            .iter()
+            .find(|r| r.id == account_id)
+            .cloned()
+            .or_else(|| {
+                self.account_manager
+                    .as_ref()
+                    .and_then(|m| m.record(account_id))
+            })
+        {
+            self.add_account.open_reauth(&rec);
+        } else if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id).cloned() {
+            let rec = AccountRecord {
+                id: acct.id,
+                kind: acct.kind,
+                email: acct.email,
+                status: ElectronAccountStatus::NeedsSignIn,
+                identities: None,
+                settings: None,
+            };
+            self.add_account.open_reauth(&rec);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Applies a newly added or re-authenticated [`AccountRecord`] to UI state.
+    pub fn apply_account_upsert(&mut self, record: AccountRecord) {
+        if let Some(pos) = self.account_records.iter().position(|r| r.id == record.id) {
+            self.account_records[pos] = record.clone();
+        } else {
+            self.account_records.push(record.clone());
+        }
+        let domain_acct = record.to_account();
+        if let Some(pos) = self.accounts.iter().position(|a| a.id == domain_acct.id) {
+            self.accounts[pos] = domain_acct;
+        } else {
+            self.accounts.push(domain_acct);
+        }
+        self.sign_in_errors.remove(&record.id);
+        self.add_account.close();
+        self.refresh_splits_after_accounts_change();
+        let _ = self.refresh_inbox();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Updates UI state after an `Account` has been removed from storage.
+    pub fn apply_account_removal_local(&mut self, account_id: &str) {
+        self.accounts.retain(|a| a.id != account_id);
+        self.account_records.retain(|r| r.id != account_id);
+        self.sign_in_errors.remove(account_id);
+        self.sync_states.remove(account_id);
+        if self.removing_account_id.as_deref() == Some(account_id) {
+            self.removing_account_id = None;
+        }
+        if self
+            .identity_editor
+            .as_ref()
+            .is_some_and(|ed| ed.account_id == account_id)
+        {
+            self.identity_editor = None;
+        }
+        if self.account_filter.as_deref() == Some(account_id) {
+            self.account_filter = None;
+        }
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.account_id == account_id)
+        {
+            self.close_reader(None);
+        }
+        let _ = self.refresh_inbox();
+        self.refresh_splits_after_accounts_change();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Handles a completed background [`AccountTaskEvent`].
+    pub fn on_account_task_event(&mut self, event: AccountTaskEvent) {
+        match event {
+            AccountTaskEvent::UpsertFinished {
+                result,
+                error_field,
+                reauth_account_id,
+            } => {
+                self.add_account.busy = false;
+                match result {
+                    Ok(record) => {
+                        self.apply_account_upsert(record);
+                    }
+                    Err(msg) => {
+                        self.add_account.error = Some(msg.clone());
+                        self.add_account.error_field = error_field;
+                        if let Some(id) = reauth_account_id {
+                            self.sign_in_errors.insert(id, msg);
+                        }
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+            }
+            AccountTaskEvent::RemoveFinished { account_id, result } => match result {
+                Ok(()) => self.apply_account_removal_local(&account_id),
+                Err(msg) => {
+                    self.sign_in_errors.insert(account_id, msg);
+                    self.removing_account_id = None;
+                    self.version = self.version.wrapping_add(1);
+                }
+            },
+        }
+    }
+
+    /// Drains any pending headless/background `Account` tasks (for deterministic tests).
+    pub fn poll_pending_account_tasks(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let events: Vec<AccountTaskEvent> = {
+                let mut guard = self
+                    .pending_account_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.drain(..).collect()
+            };
+            for ev in events {
+                self.on_account_task_event(ev);
+            }
+            if self
+                .in_flight_account_tasks
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                let remaining: Vec<AccountTaskEvent> = {
+                    let mut guard = self
+                        .pending_account_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.drain(..).collect()
+                };
+                for ev in remaining {
+                    self.on_account_task_event(ev);
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Validates, verifies, and persists the iCloud or IMAP `Account` in `self.add_account`.
+    pub fn submit_add_password_account(&mut self) {
+        let input = match self.add_account.to_password_input() {
+            Ok(i) => i,
+            Err(err) => {
+                if let AccountSetupError::Field { ref field, .. } = err {
+                    self.add_account.error_field = Some(field.clone());
+                } else {
+                    self.add_account.error_field = None;
+                }
+                self.add_account.error = Some(err.to_string());
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        };
+
+        let settings = match validate_password_account(&input) {
+            Ok(s) => s,
+            Err(err) => {
+                if let AccountSetupError::Field { ref field, .. } = err {
+                    self.add_account.error_field = Some(field.clone());
+                } else {
+                    self.add_account.error_field = None;
+                }
+                self.add_account.error = Some(err.to_string());
+                self.version = self.version.wrapping_add(1);
+                return;
+            }
+        };
+
+        let rt = self.ensure_sync_runtime();
+        let verifier = Arc::clone(&self.account_verifier);
+        let mgr_opt = self.account_manager.clone();
+        let cred_store_opt = self.credential_store.clone();
+        let store = self.store.clone();
+        let reauth_id = self.add_account.reauth_account_id.clone();
+
+        if let Some(handle) = self.app_handle.clone() {
+            self.add_account.busy = true;
+            self.add_account.error = None;
+            self.add_account.error_field = None;
+            self.version = self.version.wrapping_add(1);
+
+            let google_client = self.google_client_config().ok();
+            rt.spawn(async move {
+                let res = if let Some(mgr) = mgr_opt {
+                    match mgr.add_or_reauth_password(input, verifier.as_ref()).await {
+                        Ok(rec) => {
+                            let acct = rec.to_account();
+                            let eng_cfg = SyncEngineConfig::new(
+                                acct.id.clone(),
+                                acct.kind,
+                                acct.email.clone(),
+                            );
+                            let observer = Self::sync_observer_for_app(handle.clone());
+                            let _ = mgr
+                                .start_sync_for_record(&rec, eng_cfg, observer, google_client)
+                                .await;
+                            Ok(rec)
+                        }
+                        Err(err) => Err((err.to_string(), field_of_setup_err(&err))),
+                    }
+                } else {
+                    Self::verify_and_store_without_manager(
+                        input,
+                        settings,
+                        verifier.as_ref(),
+                        cred_store_opt.as_deref(),
+                        &store,
+                    )
+                    .await
+                };
+
+                let event = match res {
+                    Ok(rec) => AccountTaskEvent::UpsertFinished {
+                        result: Ok(rec),
+                        error_field: None,
+                        reauth_account_id: reauth_id,
+                    },
+                    Err((msg, field)) => AccountTaskEvent::UpsertFinished {
+                        result: Err(msg),
+                        error_field: field,
+                        reauth_account_id: reauth_id,
+                    },
+                };
+                handle.update(move |app, _| {
+                    app.on_account_task_event(event);
+                });
+            });
+        } else {
+            // Headless / synchronous test path
+            let res = rt.block_on(async {
+                if let Some(mgr) = mgr_opt {
+                    mgr.add_or_reauth_password(input, verifier.as_ref())
+                        .await
+                        .map_err(|err| (err.to_string(), field_of_setup_err(&err)))
+                } else {
+                    Self::verify_and_store_without_manager(
+                        input,
+                        settings,
+                        verifier.as_ref(),
+                        cred_store_opt.as_deref(),
+                        &store,
+                    )
+                    .await
+                }
+            });
+            match res {
+                Ok(rec) => self.apply_account_upsert(rec),
+                Err((msg, field)) => {
+                    self.add_account.error = Some(msg);
+                    self.add_account.error_field = field;
+                    self.version = self.version.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn verify_and_store_without_manager(
+        input: normie_sync::accounts::PasswordAccountInput,
+        settings: normie_sync::accounts::PasswordAccountSettings,
+        verifier: &dyn AccountVerifier,
+        cred_store: Option<&dyn CredentialStore>,
+        store: &Store,
+    ) -> Result<AccountRecord, (String, Option<String>)> {
+        verifier
+            .verify_password(&settings, &input.password)
+            .await
+            .map_err(|e| (e.to_string(), field_of_setup_err(&e)))?;
+        let id = account_id_for_password(&settings);
+        if let Some(cs) = cred_store {
+            let payload = serde_json::to_vec(&AccountSecretPayload::Password {
+                password: input.password,
+            })
+            .map_err(|e| (e.to_string(), None))?;
+            cs.write(&account_service_name(&id), &id, &payload)
+                .map_err(|e| (e.to_string(), None))?;
+        }
+        store
+            .upsert_account(&id, AccountKind::Imap, &settings.email)
+            .map_err(|e| (e.to_string(), None))?;
+        let settings_val = serde_json::to_value(&settings).map_err(|e| (e.to_string(), None))?;
+        Ok(AccountRecord {
+            id,
+            kind: AccountKind::Imap,
+            email: settings.email,
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: Some(settings_val),
+        })
+    }
+
+    /// Starts Google Desktop OAuth2 PKCE loopback sign-in (new `Account` or re-auth).
+    pub fn start_gmail_oauth(
+        &mut self,
+        login_hint: Option<String>,
+        reauth_account_id: Option<AccountId>,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        let client = match self.google_client_config() {
+            Ok(c) => c,
+            Err(err) => {
+                self.add_account.error = Some(err.clone());
+                if let Some(id) = reauth_account_id {
+                    self.sign_in_errors.insert(id, err);
+                }
+                self.version = self.version.wrapping_add(1);
+                return false;
+            }
+        };
+
+        let session = match LoopbackAuthSession::bind() {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                self.add_account.error = Some(msg.clone());
+                if let Some(id) = reauth_account_id {
+                    self.sign_in_errors.insert(id, msg);
+                }
+                self.version = self.version.wrapping_add(1);
+                return false;
+            }
+        };
+
+        let pkce = generate_pkce();
+        let state = generate_state();
+        let redirect_uri = session.redirect_uri();
+        let auth_url = match session.authorization_url(
+            &client,
+            &pkce.challenge,
+            &state,
+            login_hint.as_deref(),
+        ) {
+            Ok(u) => u,
+            Err(err) => {
+                let msg = err.to_string();
+                self.add_account.error = Some(msg.clone());
+                if let Some(id) = reauth_account_id {
+                    self.sign_in_errors.insert(id, msg);
+                }
+                self.version = self.version.wrapping_add(1);
+                return false;
+            }
+        };
+
+        self.last_opened_url = Some(auth_url.clone());
+        if let Some(tx) = tx {
+            let _ = tx.open_url(&auth_url);
+        } else if self.app_handle.is_some() {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg(&auth_url)
+                .spawn();
+        }
+
+        self.add_account.busy = true;
+        self.add_account.error = None;
+        self.add_account.error_field = None;
+        self.version = self.version.wrapping_add(1);
+
+        let rt = self.ensure_sync_runtime();
+        let mgr_opt = self.account_manager.clone();
+        let cred_store_opt = self.credential_store.clone();
+        let store = self.store.clone();
+        let handle_opt = self.app_handle.clone();
+        let pending_events = Arc::clone(&self.pending_account_events);
+        let in_flight = Arc::clone(&self.in_flight_account_tasks);
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        rt.spawn(async move {
+            let res: Result<AccountRecord, String> = async {
+                let code = session
+                    .wait_for_code(&state, Duration::from_secs(300))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let http = reqwest::Client::new();
+                let now_ms = normie_core::current_epoch_ms();
+                let tokens =
+                    exchange_code(&http, &client, &code, &redirect_uri, &pkce.verifier, now_ms)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let email = fetch_gmail_address(&http, &client, &tokens.access_token)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                if let Some(mgr) = mgr_opt {
+                    let record = mgr
+                        .upsert_gmail_tokens(&email, tokens)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(ref handle) = handle_opt {
+                        let acct = record.to_account();
+                        let eng_cfg =
+                            SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
+                        let observer = Self::sync_observer_for_app(handle.clone());
+                        let _ = mgr
+                            .start_sync_for_record(&record, eng_cfg, observer, Some(client))
+                            .await;
+                    }
+                    Ok(record)
+                } else {
+                    let id = account_id_for_gmail(&email);
+                    if let Some(cs) = cred_store_opt {
+                        let payload = serde_json::to_vec(&tokens.to_secret_payload())
+                            .map_err(|e| e.to_string())?;
+                        cs.write(&account_service_name(&id), &id, &payload)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    store
+                        .upsert_account(&id, AccountKind::Gmail, &email)
+                        .map_err(|e| e.to_string())?;
+                    Ok(AccountRecord {
+                        id,
+                        kind: AccountKind::Gmail,
+                        email,
+                        status: ElectronAccountStatus::Ok,
+                        identities: None,
+                        settings: None,
+                    })
+                }
+            }
+            .await;
+
+            let ev = AccountTaskEvent::UpsertFinished {
+                result: res,
+                error_field: None,
+                reauth_account_id,
+            };
+            if let Some(handle) = handle_opt {
+                handle.update(move |app, _| {
+                    app.on_account_task_event(ev);
+                });
+                handle.open();
+            } else {
+                pending_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(ev);
+            }
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        true
+    }
+
+    /// Removes `account_id`: stops its sync task, deletes credentials, clears SQLite & `accounts.json`,
+    /// and refreshes `Unified Inbox` + `Splits`.
+    pub fn remove_account(&mut self, account_id: &str) {
+        let id = account_id.to_string();
+        if let Some(mgr) = self.account_manager.clone() {
+            let rt = self.ensure_sync_runtime();
+            if let Some(handle) = self.app_handle.clone() {
+                rt.spawn(async move {
+                    let res = mgr.remove_account(&id).await.map_err(|e| e.to_string());
+                    handle.update(move |app, _| {
+                        app.on_account_task_event(AccountTaskEvent::RemoveFinished {
+                            account_id: id,
+                            result: res,
+                        });
+                    });
+                });
+            } else {
+                match rt.block_on(mgr.remove_account(&id)) {
+                    Ok(()) => self.apply_account_removal_local(&id),
+                    Err(err) => {
+                        self.sign_in_errors.insert(id, err.to_string());
+                        self.removing_account_id = None;
+                        self.version = self.version.wrapping_add(1);
+                    }
+                }
+            }
+        } else {
+            if let Some(ref cs) = self.credential_store {
+                let _ = cs.delete(&account_service_name(&id));
+            }
+            let _ = self.store.remove_account(&id);
+            self.apply_account_removal_local(&id);
+        }
+    }
+
+    /// Opens the `Identities` editor for `account_id` inside Settings -> Accounts.
+    pub fn open_identity_editor(&mut self, account_id: &str) {
+        if let Some(acct) = self.accounts.iter().find(|a| a.id == account_id) {
+            self.identity_editor = Some(IdentityEditorState::for_account(acct));
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the [`Identity`] list for `account_id` in memory, SQLite, and `accounts.json`.
+    pub fn set_account_identities(
+        &mut self,
+        account_id: &str,
+        identities: Vec<Identity>,
+    ) -> Result<(), String> {
+        let Some(pos) = self.accounts.iter().position(|a| a.id == account_id) else {
+            return Err(format!("Account \"{account_id}\" not found."));
+        };
+        let mut updated = self.accounts[pos].clone();
+        updated.identities = identities;
+
+        let mut store_addrs: Vec<String> = updated
+            .effective_identities()
+            .into_iter()
+            .map(|i| i.address)
+            .collect();
+        if !store_addrs
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&updated.email))
+        {
+            store_addrs.push(updated.email.clone());
+        }
+        self.store
+            .set_identities(account_id, &store_addrs)
+            .map_err(|e| format!("Failed to update SQLite identities: {e}"))?;
+
+        if let Some(ref path) = self.accounts_path {
+            save_account_identities(path, &updated)
+                .map_err(|e| format!("Failed to save accounts.json: {e}"))?;
+        }
+        if let Some(rec) = self.account_records.iter_mut().find(|r| r.id == account_id) {
+            rec.identities = Some(
+                updated
+                    .identities
+                    .iter()
+                    .map(|ident| AccountIdentityRecord {
+                        name: ident.name.clone().filter(|n| !n.trim().is_empty()),
+                        address: ident.address.clone(),
+                    })
+                    .collect(),
+            );
+        }
+
+        self.accounts[pos] = updated;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Validates and saves the active [`IdentityEditorState`], closing it on success.
+    pub fn save_identity_editor(&mut self) -> Result<(), String> {
+        let Some(ed) = self.identity_editor.clone() else {
+            return Ok(());
+        };
+        match ed
+            .to_identities()
+            .and_then(|idents| self.set_account_identities(&ed.account_id, idents))
+        {
+            Ok(()) => {
+                self.identity_editor = None;
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(active) = self.identity_editor.as_mut() {
+                    active.error = Some(err.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+}

@@ -2,6 +2,7 @@
 # Nothing reaches GitHub without the checks passing.
 set -e
 
+cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p normie-app -- --smoke
