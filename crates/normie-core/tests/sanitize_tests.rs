@@ -215,3 +215,22 @@ fn handles_data_uri_srcset_image_set_and_important_fixed_position() {
     assert!(!out.html.to_ascii_lowercase().contains("fixed"));
     assert!(out.html.contains("#111"));
 }
+
+#[test]
+fn rejects_bare_quoted_strings_and_at_keywords_in_css_selectors() {
+    let (clean, _) = sanitize_css(
+        r#"" @import url(https://evil.example/a.css); " p { position: fixed; top: 0; color: red; }"#,
+        false,
+    );
+    assert!(
+        clean.is_empty(),
+        "invalid quoted selector should be dropped: {clean}"
+    );
+
+    let (clean_at, _) = sanitize_css(
+        r#"p @import { color: red; } a[href^="https://"] { color: blue; }"#,
+        false,
+    );
+    assert!(!clean_at.contains("@import"));
+    assert!(clean_at.contains("color: blue"));
+}
