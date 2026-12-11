@@ -14,4 +14,4 @@ pub use actor::{
     MAX_REJECTIONS, MessageLocator, PutBodiesResult, RecordActionResult, ReminderItem,
     RollbackResult, Store, StoreConfig, StoreError, StoreStats, UndoResult,
 };
-pub use migrations::{MIGRATIONS, SchemaError, apply_migrations};
+pub use migrations::{MIGRATIONS, SCHEMA_VERSION, SchemaError, apply_migrations};

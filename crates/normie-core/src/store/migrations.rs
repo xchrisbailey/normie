@@ -4,7 +4,9 @@
 //! against `bench/.fixtures/store-100k.sqlite` (`user_version = 20`). Additive Rust migrations
 //! start at version 21+.
 
-use rusqlite::Connection;
+use crate::domain::{INBOX_LABEL, SNOOZED_LABEL, decode_gmail_label};
+use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 /// All 20 `v0.1.3` SQLite migrations, copied verbatim from `src/core/store.ts`.
@@ -263,6 +265,10 @@ pub const MIGRATIONS: &[&str] = &[
   "#,
 ];
 
+/// Current SQLite schema version (`MIGRATIONS.len()` verbatim `v0.1.3` migrations plus Rust
+/// additive migration 21).
+pub const SCHEMA_VERSION: usize = MIGRATIONS.len() + 1;
+
 /// Errors returned while inspecting or applying SQLite migrations.
 #[derive(Debug, Error)]
 pub enum SchemaError {
@@ -276,19 +282,19 @@ pub enum SchemaError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// Checks `PRAGMA user_version` and applies any pending migrations up to `MIGRATIONS.len()`.
+/// Checks `PRAGMA user_version` and applies any pending migrations up to [`SCHEMA_VERSION`].
 ///
-/// Refuses cleanly without mutating the database if `user_version > MIGRATIONS.len()`.
+/// Refuses cleanly without mutating the database if `user_version > SCHEMA_VERSION`.
 pub fn apply_migrations(conn: &mut Connection) -> Result<i64, SchemaError> {
     let stored: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if stored < 0 {
         return Err(SchemaError::NegativeSchemaVersion { stored });
     }
     let stored_usize = stored as usize;
-    if stored_usize > MIGRATIONS.len() {
+    if stored_usize > SCHEMA_VERSION {
         return Err(SchemaError::FutureSchemaVersion {
             stored,
-            supported: MIGRATIONS.len(),
+            supported: SCHEMA_VERSION,
         });
     }
     for (idx, sql) in MIGRATIONS.iter().enumerate().skip(stored_usize) {
@@ -297,5 +303,73 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, SchemaError> {
         tx.pragma_update(None, "user_version", (idx + 1) as i64)?;
         tx.commit()?;
     }
-    Ok(MIGRATIONS.len() as i64)
+    if stored_usize < SCHEMA_VERSION {
+        let tx = conn.transaction()?;
+        repair_gmail_labels_v21(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
+        tx.commit()?;
+    }
+    Ok(SCHEMA_VERSION as i64)
+}
+
+/// Migration 21: unescapes double-escaped IMAP quoted system labels (`\\Inbox` -> `\Inbox`) and
+/// decodes modified UTF-7 user labels (`Ads &- newsletters` -> `Ads & newsletters`) on Gmail rows,
+/// restoring `messages.in_inbox`, `threads.in_inbox`, and `threads.labels_json`.
+fn repair_gmail_labels_v21(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            r#"SELECT m.id, m.account_id, m.thread_key, m.labels_json
+               FROM messages m
+               WHERE (EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.account_id = m.account_id AND mb.role = 'all')
+                      OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = m.account_id AND a.kind = 'gmail'))
+                 AND (instr(m.labels_json, '\') > 0 OR instr(m.labels_json, '&') > 0)"#,
+        )?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
+    {
+        let mut update_msg =
+            tx.prepare("UPDATE messages SET labels_json = ?1, in_inbox = ?2 WHERE id = ?3")?;
+        for (id, account_id, thread_key, labels_json) in rows {
+            let Ok(labels) = serde_json::from_str::<Vec<String>>(&labels_json) else {
+                continue;
+            };
+            let mut repaired = Vec::with_capacity(labels.len());
+            for label in &labels {
+                let decoded = decode_gmail_label(label);
+                if !repaired.contains(&decoded) {
+                    repaired.push(decoded);
+                }
+            }
+            if repaired != labels {
+                let new_labels_json =
+                    serde_json::to_string(&repaired).unwrap_or_else(|_| "[]".to_string());
+                let in_inbox = i64::from(repaired.iter().any(|l| l == INBOX_LABEL));
+                update_msg.execute(params![new_labels_json, in_inbox, id])?;
+                touched.insert((account_id, thread_key));
+            }
+        }
+    }
+
+    if !touched.is_empty() {
+        let mut update_thread = tx.prepare(
+            r#"UPDATE threads SET
+                 in_inbox = COALESCE((SELECT max(m.in_inbox) FROM messages m WHERE m.account_id = ?1 AND m.thread_key = ?2), 0),
+                 labels_json = COALESCE((
+                   SELECT json_group_array(DISTINCT j.value)
+                   FROM messages m, json_each(m.labels_json) j
+                   WHERE m.account_id = ?1 AND m.thread_key = ?2
+                     AND substr(j.value, 1, 1) != '\'
+                     AND j.value != ?3
+                 ), '[]')
+               WHERE account_id = ?1 AND thread_key = ?2"#,
+        )?;
+        for (account_id, thread_key) in touched {
+            update_thread.execute(params![account_id, thread_key, SNOOZED_LABEL])?;
+        }
+    }
+
+    Ok(())
 }

@@ -150,3 +150,49 @@ async fn vendored_session_enable_qresync() {
     assert!(enabled.has_str("QRESYNC"));
     assert!(enabled.has_str("qresync"));
 }
+
+#[tokio::test]
+async fn vendored_fetch_gmail_quoted_labels_and_decode_gmail_label() {
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        server_io.write_all(b"* OK Ready\r\n").await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = server_io.read(&mut buf).await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
+        let _ = server_io.read(&mut buf).await.unwrap();
+        server_io
+            .write_all(
+                b"* 1 FETCH (UID 42 FLAGS (\\Seen) X-GM-THRID 1278455344230334865 X-GM-MSGID 999 X-GM-LABELS (\"\\\\Inbox\" \"\\\\Important\" \"Ads &- newsletters\"))\r\nA0002 OK Success\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut client = Client::new(client_io);
+    let _ = client.read_response().await.unwrap();
+    let mut session = client.login("u", "p").await.unwrap();
+    let stream = session
+        .uid_fetch("42", "(UID FLAGS X-GM-THRID X-GM-MSGID X-GM-LABELS)")
+        .await
+        .unwrap();
+    let fetches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(fetches.len(), 1);
+    let raw_labels: Vec<String> = fetches[0]
+        .gmail_labels()
+        .unwrap()
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(
+        raw_labels,
+        vec![r"\\Inbox", r"\\Important", "Ads &- newsletters"]
+    );
+    let decoded: Vec<String> = raw_labels
+        .iter()
+        .map(|l| normie_core::domain::decode_gmail_label(l))
+        .collect();
+    assert_eq!(decoded, vec![r"\Inbox", r"\Important", "Ads & newsletters"]);
+}

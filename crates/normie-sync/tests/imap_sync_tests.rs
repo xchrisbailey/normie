@@ -1181,3 +1181,109 @@ async fn sync_observer_emits_arrived_threads_only_after_initial_sync() {
         vec![vec![normie_core::domain::thread_row_key(&acct_id, "9102")]]
     );
 }
+
+#[tokio::test]
+async fn gmail_quoted_labels_and_utf7_round_trip_initial_condstore_and_uid_store() {
+    let server = MockImapServer::start_gmail().await.unwrap();
+    let base_ms = now_ms() - 30_000;
+
+    let raw = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@gmail.com",
+        "Quoted and UTF-7 labels",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<utf7-1@example.com>",
+        "Label body",
+    );
+    let uid = server
+        .deliver_message(
+            "[Gmail]/All Mail",
+            raw,
+            vec![],
+            vec![
+                "\\Inbox".to_string(),
+                "\\Important".to_string(),
+                "Ads & newsletters".to_string(),
+                "Café".to_string(),
+                "Foo \"Bar\"".to_string(),
+            ],
+            Some(9201),
+            base_ms,
+        )
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "gmail:me@gmail.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@gmail.com".to_string(),
+        auth: ImapAuth::XOAuth2(Arc::new(StaticTokenProvider("tok".to_string()))),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Gmail, "me@gmail.com"),
+        Box::new(ImapProvider::new(cfg.clone())),
+        store.clone(),
+        SyncObserver::default(),
+    );
+
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    // Initial sync must decode \\Inbox, \\Important, and modified UTF-7 user labels.
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].thread_key, "9201");
+    assert_eq!(
+        inbox[0].tags.labels,
+        vec![
+            "Ads & newsletters".to_string(),
+            "Café".to_string(),
+            "Foo \"Bar\"".to_string(),
+        ]
+    );
+
+    // Server-side CONDSTORE label update (remove \Inbox, add another UTF-7 label).
+    server
+        .update_flags(
+            "[Gmail]/All Mail",
+            uid,
+            vec![],
+            Some(vec!["R&D / Café".to_string()]),
+        )
+        .await;
+    engine.sync_once().await.unwrap();
+    assert!(store.unified_inbox(10).unwrap().is_empty());
+
+    // Client-side UID STORE (+X-GM-LABELS.SILENT / -X-GM-LABELS.SILENT) round-trip.
+    let mut direct = ImapProvider::new(cfg);
+    direct.connect().await.unwrap();
+    direct
+        .edit(
+            "[Gmail]/All Mail",
+            &[uid],
+            &normie_core::domain::MessageEdit {
+                add_flags: None,
+                remove_flags: None,
+                add_labels: Some(vec!["\\Inbox".to_string(), "Ads & newsletters".to_string()]),
+                remove_labels: Some(vec!["R&D / Café".to_string()]),
+                move_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    direct.close().await.unwrap();
+
+    engine.sync_once().await.unwrap();
+    let restored = store.unified_inbox(10).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[0].tags.labels,
+        vec!["Ads & newsletters".to_string()]
+    );
+}

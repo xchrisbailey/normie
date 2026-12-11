@@ -1344,7 +1344,14 @@ async fn handle_uid_store(
         .trim()
         .trim_start_matches('(')
         .trim_end_matches(')');
-    let items = tokenize_imap(inner);
+    let mut items = tokenize_imap(inner);
+    if is_labels {
+        for item in &mut items {
+            if !item.starts_with('\\') {
+                *item = normie_core::domain::decode_gmail_label(item);
+            }
+        }
+    }
 
     let mut st = state.lock().await;
     let Some(mb) = st.mailboxes.get_mut(mbox_name) else {
@@ -1633,11 +1640,20 @@ fn escape_quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn is_imap_atom_char(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && !matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+}
+
 fn format_label(label: &str) -> String {
-    if label.starts_with('\\') || !label.contains(' ') {
-        label.to_string()
-    } else {
+    if label.starts_with('\\') {
         format!("\"{}\"", escape_quoted(label))
+    } else {
+        let encoded = utf7_imap::encode_utf7_imap(label.to_string());
+        if !encoded.is_empty() && encoded.bytes().all(is_imap_atom_char) {
+            encoded
+        } else {
+            format!("\"{}\"", escape_quoted(&encoded))
+        }
     }
 }
 
