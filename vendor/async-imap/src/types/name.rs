@@ -59,4 +59,9 @@ impl Name {
     pub fn name(&self) -> &str {
         self.borrow_dependent().name
     }
+
+    /// Returns `true` if `name()` was parsed from an RFC 3501 quoted string.
+    pub fn is_quoted_name(&self) -> bool {
+        self.borrow_owner().is_quoted_slice(self.name().as_bytes())
+    }
 }

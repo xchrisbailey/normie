@@ -58,7 +58,7 @@ fn refuses_future_schema_version_cleanly() {
     let db = TempDb::new("future");
     {
         let conn = Connection::open(db.path()).unwrap();
-        conn.pragma_update(None, "user_version", 22).unwrap();
+        conn.pragma_update(None, "user_version", 23).unwrap();
     }
 
     let err = Store::open(db.path()).expect_err("must refuse future schema version");
@@ -66,7 +66,7 @@ fn refuses_future_schema_version_cleanly() {
         matches!(
             err,
             StoreError::Schema(SchemaError::FutureSchemaVersion {
-                stored: 22,
+                stored: 23,
                 supported: SCHEMA_VERSION,
             })
         ),
@@ -77,7 +77,7 @@ fn refuses_future_schema_version_cleanly() {
     let stored: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(stored, 22);
+    assert_eq!(stored, 23);
 }
 
 #[test]
@@ -1016,7 +1016,7 @@ fn migration_21_repairs_double_escaped_and_utf7_gmail_labels_and_restores_inbox(
     }
 
     let store = Store::open(db.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 21);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION as i64);
 
     let inbox = store.unified_inbox(20).unwrap();
     let keys: Vec<&str> = inbox.iter().map(|t| t.thread_key.as_str()).collect();
@@ -1051,6 +1051,71 @@ fn migration_21_repairs_double_escaped_and_utf7_gmail_labels_and_restores_inbox(
                 |r| r.get(0),
             )?;
             assert_eq!(ic_labels, r#"["Ads &- newsletters"]"#);
+            Ok(())
+        })
+        .unwrap();
+
+    store.close().unwrap();
+}
+
+#[test]
+fn migration_22_unescapes_quoted_envelope_subjects_and_updates_fts5() {
+    let db = TempDb::new("migration_22");
+    {
+        let mut conn = Connection::open(db.path()).unwrap();
+        for (idx, sql) in MIGRATIONS.iter().enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.pragma_update(None, "user_version", 21).unwrap();
+        conn.execute(
+            "INSERT INTO accounts(id, kind, email) VALUES ('gmail:me@example.com', 'gmail', 'me@example.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread)
+             VALUES
+             ('gmail:me@example.com', '[Gmail]/All Mail', 1, 'gm-1', 't-1', 'Re: \\\"Quarterly\\\" Review', '{\"name\":\"Ada\",\"address\":\"ada@example.com\"}', '[]', 2000, '[]', '[\"\\\\Inbox\"]', 1, 1),
+             ('gmail:me@example.com', '[Gmail]/All Mail', 2, 'gm-2', 't-2', 'Path C:\\temp\\notes', '{\"name\":\"Bob\",\"address\":\"bob@example.com\"}', '[]', 1000, '[]', '[\"\\\\Inbox\"]', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox)
+             VALUES
+             ('gmail:me@example.com', 't-1', 'Re: \\\"Quarterly\\\" Review', 'Ada', 2000, '', 1, 1, 1),
+             ('gmail:me@example.com', 't-2', 'Path C:\\temp\\notes', 'Bob', 1000, '', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(db.path()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 22);
+
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox[0].subject, r#"Re: "Quarterly" Review"#);
+    assert_eq!(inbox[1].subject, r"Path C:\temp\notes");
+
+    store
+        .with_reader(|conn| {
+            let msg_subj: String = conn.query_row(
+                "SELECT subject FROM messages WHERE account_id = 'gmail:me@example.com' AND uid = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(msg_subj, r#"Re: "Quarterly" Review"#);
+
+            let fts_subj: String = conn.query_row(
+                "SELECT subject FROM search WHERE search MATCH 'Quarterly'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(fts_subj, r#"Re: "Quarterly" Review"#);
             Ok(())
         })
         .unwrap();

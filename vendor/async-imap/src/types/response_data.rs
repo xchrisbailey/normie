@@ -44,4 +44,23 @@ impl ResponseData {
     pub fn parsed(&self) -> &Response<'_> {
         self.borrow_dependent()
     }
+
+    /// Returns the raw underlying IMAP response bytes.
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.borrow_owner()
+    }
+
+    /// Returns `true` if `slice` points inside `raw_bytes()` immediately delimited by `"` quotes
+    /// (i.e. parsed from an RFC 3501 quoted string rather than an IMAP literal or atom).
+    pub fn is_quoted_slice(&self, slice: &[u8]) -> bool {
+        let raw = self.raw_bytes();
+        let raw_start = raw.as_ptr() as usize;
+        let raw_end = raw_start + raw.len();
+        let s_start = slice.as_ptr() as usize;
+        let s_end = s_start + slice.len();
+        if s_start > s_end || s_start <= raw_start || s_end >= raw_end {
+            return false;
+        }
+        raw[s_start - raw_start - 1] == b'"' && raw[s_end - raw_start] == b'"'
+    }
 }

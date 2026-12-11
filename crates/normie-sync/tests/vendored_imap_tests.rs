@@ -196,3 +196,69 @@ async fn vendored_fetch_gmail_quoted_labels_and_decode_gmail_label() {
         .collect();
     assert_eq!(decoded, vec![r"\Inbox", r"\Important", "Ads & newsletters"]);
 }
+
+#[tokio::test]
+async fn vendored_is_quoted_slice_distinguishes_quoted_strings_from_literals() {
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        server_io.write_all(b"* OK Ready\r\n").await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = server_io.read(&mut buf).await.unwrap();
+        server_io
+            .write_all(b"A0001 OK Logged in\r\n")
+            .await
+            .unwrap();
+        let _ = server_io.read(&mut buf).await.unwrap();
+        server_io
+            .write_all(
+                b"* LIST (\\HasNoChildren) \"/\" \"Quoted \\\"Box\\\"\"\r\n\
+                  * LIST (\\HasNoChildren) \"/\" INBOX\r\n\
+                  A0002 OK LIST completed\r\n",
+            )
+            .await
+            .unwrap();
+        let _ = server_io.read(&mut buf).await.unwrap();
+        server_io
+            .write_all(
+                b"* 1 FETCH (UID 10 ENVELOPE (\"Tue, 08 Dec 2026 12:00:00 +0000\" \"Re: \\\"Hello\\\"\" ((\"Ada \\\"Lady\\\"\" NIL \"ada\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<m1@example.com>\"))\r\n\
+                  * 2 FETCH (UID 11 ENVELOPE (\"Tue, 08 Dec 2026 12:00:00 +0000\" {13}\r\nRe: \\\"Hello\\\" NIL NIL NIL NIL NIL NIL NIL \"<m2@example.com>\"))\r\n\
+                  A0003 OK FETCH completed\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut client = Client::new(client_io);
+    let _ = client.read_response().await.unwrap();
+    let mut session = client.login("u", "p").await.unwrap();
+
+    let names: Vec<_> = session
+        .list(Some(""), Some("*"))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 2);
+    assert!(names[0].is_quoted_name());
+    assert!(!names[1].is_quoted_name());
+
+    let fetches: Vec<_> = session
+        .uid_fetch("10:11", "(UID ENVELOPE)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(fetches.len(), 2);
+
+    let env0 = fetches[0].envelope().unwrap();
+    let subj0 = env0.subject.as_deref().unwrap();
+    assert!(fetches[0].is_quoted_slice(subj0));
+    let from0_name = env0.from.as_ref().unwrap()[0].name.as_deref().unwrap();
+    assert!(fetches[0].is_quoted_slice(from0_name));
+
+    let env1 = fetches[1].envelope().unwrap();
+    let subj1 = env1.subject.as_deref().unwrap();
+    assert!(!fetches[1].is_quoted_slice(subj1));
+}

@@ -282,4 +282,10 @@ impl Fetch {
             unreachable!()
         }
     }
+
+    /// Returns `true` if `slice` from this `FETCH` response came from an RFC 3501 quoted string
+    /// (as opposed to an IMAP literal or atom).
+    pub fn is_quoted_slice(&self, slice: &[u8]) -> bool {
+        self.response.is_quoted_slice(slice)
+    }
 }
