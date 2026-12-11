@@ -69,6 +69,7 @@ enum IdlePush {
     Expunge {
         mailbox: String,
         seq: u32,
+        uid: u32,
     },
 }
 
@@ -473,6 +474,7 @@ impl MockImapServer {
                 let _ = self.notify_tx.send(IdlePush::Expunge {
                     mailbox: mailbox.to_string(),
                     seq,
+                    uid,
                 });
             }
         }
@@ -814,6 +816,10 @@ async fn handle_connection(
                     .write_all(format!("{tag} OK CLOSE completed\r\n").as_bytes())
                     .await?;
             }
+            "EXPUNGE" => {
+                handle_uid_expunge(tag, "1:*", selected_mailbox.as_deref(), &state, &mut writer)
+                    .await?;
+            }
             "APPEND" => {
                 handle_append(tag, args, &state, &mut reader, &mut writer).await?;
             }
@@ -856,8 +862,13 @@ async fn handle_connection(
                                         writer.write_all(line.as_bytes()).await?;
                                         writer.flush().await?;
                                     }
-                                    IdlePush::Expunge { mailbox, seq, .. } if mailbox == sel => {
-                                        writer.write_all(format!("* {seq} EXPUNGE\r\n").as_bytes()).await?;
+                                    IdlePush::Expunge { mailbox, seq, uid } if mailbox == sel => {
+                                        let line = if qresync_enabled {
+                                            format!("* VANISHED {uid}\r\n")
+                                        } else {
+                                            format!("* {seq} EXPUNGE\r\n")
+                                        };
+                                        writer.write_all(line.as_bytes()).await?;
                                         writer.flush().await?;
                                     }
                                     _ => {}

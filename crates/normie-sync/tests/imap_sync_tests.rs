@@ -1287,3 +1287,131 @@ async fn gmail_quoted_labels_and_utf7_round_trip_initial_condstore_and_uid_store
         vec!["Ads & newsletters".to_string()]
     );
 }
+
+#[tokio::test]
+async fn icloud_qresync_idle_vanished_triggers_immediate_sync() {
+    let server = MockImapServer::start_icloud().await.unwrap();
+    let base_ms = now_ms() - 10_000;
+
+    let raw = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@icloud.com",
+        "External Delete Test",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<icloud-vanish-1@example.com>",
+        "Delete me from another device.",
+    );
+    let uid = server
+        .deliver_message("INBOX", raw, vec![], vec![], None, base_ms)
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "icloud:me@icloud.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@icloud.com".to_string(),
+        auth: ImapAuth::Password("app-pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let mut engine_cfg = SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@icloud.com");
+    engine_cfg.poll_interval = Duration::from_secs(60);
+    engine_cfg.debounce = Duration::from_millis(50);
+
+    let engine = Arc::new(SyncEngine::new(
+        engine_cfg,
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    ));
+    let handle = Arc::clone(&engine).spawn_live();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if store.unified_inbox(10).unwrap().len() == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial iCloud sync did not populate INBOX in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Give IDLE watcher a brief moment to enter IDLE, then expunge on server (emits * VANISHED).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    server.expunge_uid("INBOX", uid).await;
+
+    let vanish_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if store.unified_inbox(10).unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < vanish_deadline,
+            "QRESYNC * VANISHED over IDLE did not trigger sync before poll_interval"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn imap_envelope_unescapes_quoted_subject_and_handles_non_uidplus_delete() {
+    let mut state = normie_sync::mock_imap::MockImapState::generic_imap();
+    state.capabilities.retain(|c| c != "UIDPLUS");
+    let server = MockImapServer::start_with_state(state).await.unwrap();
+    let base_ms = now_ms() - 10_000;
+
+    let raw = sample_rfc5322(
+        "\"Ada \\\"Countess\\\" Lovelace\" <ada@example.com>",
+        "me@example.com",
+        "Re: \"Quarterly\" Review",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<env-quote-1@example.com>",
+        "Quoted envelope body.",
+    );
+    let uid = server
+        .deliver_message("INBOX", raw, vec![], vec![], None, base_ms)
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@example.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@example.com".to_string(),
+        auth: ImapAuth::Password("pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@example.com"),
+        Box::new(ImapProvider::new(cfg.clone())),
+        store.clone(),
+        SyncObserver::default(),
+    );
+
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].subject, r#"Re: "Quarterly" Review"#);
+    assert_eq!(inbox[0].from, r#"Ada "Countess" Lovelace"#);
+
+    // Non-UIDPLUS delete_messages falls back to EXPUNGE cleanly.
+    let mut direct = ImapProvider::new(cfg);
+    direct.connect().await.unwrap();
+    direct.delete_messages("INBOX", &[uid]).await.unwrap();
+    direct.close().await.unwrap();
+    assert!(server.mailbox_uids("INBOX").await.is_empty());
+}

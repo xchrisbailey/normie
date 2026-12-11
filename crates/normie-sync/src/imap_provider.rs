@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use futures_util::TryStreamExt;
 use normie_core::domain::{
     Address, Caps, ChangeSet, FlagChange, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage,
-    RemoteHeader, SyncState, decode_gmail_label,
+    RemoteHeader, SyncState, decode_gmail_label, decode_imap_utf7_lossless, unescape_imap_quoted,
 };
 use normie_core::search::SearchField;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -24,10 +24,34 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
+use utf7_imap::encode_utf7_imap;
 
 const HEADER_CHUNK_SIZE: usize = 500;
-const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(29 * 60);
+/// Idle refresh interval (4 minutes) so NAT/sleep-dropped connections recover quickly.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn with_imap_timeout<T>(
+    fut: impl std::future::Future<Output = Result<T, SyncError>>,
+) -> Result<T, SyncError> {
+    tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, fut)
+        .await
+        .map_err(|_| SyncError::Other("IMAP command timed out".to_string()))?
+}
+
+macro_rules! timed_session {
+    ($self:ident, $fut:expr) => {{
+        let res = tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, $fut).await;
+        match res {
+            Ok(val) => val,
+            Err(_) => {
+                $self.session = None;
+                $self.selected_mailbox = None;
+                Err(SyncError::Other("IMAP command timed out".to_string()))
+            }
+        }
+    }};
+}
 
 /// Transport security mode for [`ImapConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,13 +201,50 @@ fn map_imap_err(err: async_imap::error::Error) -> SyncError {
 async fn connect_session(
     cfg: &ImapConfig,
 ) -> Result<(Session<ImapStream>, async_imap::types::Capabilities, bool), SyncError> {
-    let addr = format!("{}:{}", cfg.host, cfg.port);
-    let tcp = TcpStream::connect(&addr)
-        .await
-        .map_err(|e| SyncError::Other(format!("connect {addr}: {e}")))?;
+    with_imap_timeout(async {
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| SyncError::Other(format!("connect {addr}: {e}")))?;
 
-    let stream = match cfg.security {
-        ImapSecurity::Tls => {
+        let stream = match cfg.security {
+            ImapSecurity::Tls => {
+                let tls_cfg = match &cfg.tls_config {
+                    Some(c) => Arc::clone(c),
+                    None => default_tls_config()?,
+                };
+                let connector = TlsConnector::from(tls_cfg);
+                let server_name = rustls::pki_types::ServerName::try_from(cfg.host.clone())
+                    .map_err(|e| SyncError::Other(format!("invalid TLS server name: {e}")))?;
+                let tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| SyncError::Other(format!("TLS handshake failed: {e}")))?;
+                ImapStream::Tls(Box::new(tls))
+            }
+            ImapSecurity::StartTls | ImapSecurity::Plaintext => ImapStream::Plaintext(tcp),
+        };
+
+        let mut client = Client::new(stream);
+        // Always consume the initial server greeting before sending AUTH/LOGIN/STARTTLS.
+        let _greeting = client
+            .read_response()
+            .await
+            .map_err(|e| SyncError::Other(format!("read greeting: {e}")))?
+            .ok_or_else(|| {
+                SyncError::Other("unexpected EOF waiting for IMAP greeting".to_string())
+            })?;
+
+        if cfg.security == ImapSecurity::StartTls {
+            client
+                .run_command_and_check_ok("STARTTLS", None)
+                .await
+                .map_err(map_imap_err)?;
+            let ImapStream::Plaintext(tcp) = client.into_inner() else {
+                return Err(SyncError::Other(
+                    "expected plaintext stream for STARTTLS".to_string(),
+                ));
+            };
             let tls_cfg = match &cfg.tls_config {
                 Some(c) => Arc::clone(c),
                 None => default_tls_config()?,
@@ -194,70 +255,38 @@ async fn connect_session(
             let tls = connector
                 .connect(server_name, tcp)
                 .await
-                .map_err(|e| SyncError::Other(format!("TLS handshake failed: {e}")))?;
-            ImapStream::Tls(Box::new(tls))
+                .map_err(|e| SyncError::Other(format!("STARTTLS handshake failed: {e}")))?;
+            client = Client::new(ImapStream::Tls(Box::new(tls)));
         }
-        ImapSecurity::StartTls | ImapSecurity::Plaintext => ImapStream::Plaintext(tcp),
-    };
 
-    let mut client = Client::new(stream);
-    // Always consume the initial server greeting before sending AUTH/LOGIN/STARTTLS.
-    let _greeting = client
-        .read_response()
-        .await
-        .map_err(|e| SyncError::Other(format!("read greeting: {e}")))?
-        .ok_or_else(|| SyncError::Other("unexpected EOF waiting for IMAP greeting".to_string()))?;
-
-    if cfg.security == ImapSecurity::StartTls {
-        client
-            .run_command_and_check_ok("STARTTLS", None)
-            .await
-            .map_err(map_imap_err)?;
-        let ImapStream::Plaintext(tcp) = client.into_inner() else {
-            return Err(SyncError::Other(
-                "expected plaintext stream for STARTTLS".to_string(),
-            ));
-        };
-        let tls_cfg = match &cfg.tls_config {
-            Some(c) => Arc::clone(c),
-            None => default_tls_config()?,
-        };
-        let connector = TlsConnector::from(tls_cfg);
-        let server_name = rustls::pki_types::ServerName::try_from(cfg.host.clone())
-            .map_err(|e| SyncError::Other(format!("invalid TLS server name: {e}")))?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| SyncError::Other(format!("STARTTLS handshake failed: {e}")))?;
-        client = Client::new(ImapStream::Tls(Box::new(tls)));
-    }
-
-    let mut session = match &cfg.auth {
-        ImapAuth::XOAuth2(provider) => {
-            let token = provider.access_token().await?;
-            let auth = XOAuth2Authenticator {
-                payload: format!("user={}\x01auth=Bearer {token}\x01\x01", cfg.user),
-            };
-            client
-                .authenticate("XOAUTH2", auth)
+        let mut session = match &cfg.auth {
+            ImapAuth::XOAuth2(provider) => {
+                let token = provider.access_token().await?;
+                let auth = XOAuth2Authenticator {
+                    payload: format!("user={}\x01auth=Bearer {token}\x01\x01", cfg.user),
+                };
+                client
+                    .authenticate("XOAUTH2", auth)
+                    .await
+                    .map_err(|(err, _)| map_imap_err(err))?
+            }
+            ImapAuth::Password(pass) => client
+                .login(&cfg.user, pass)
                 .await
-                .map_err(|(err, _)| map_imap_err(err))?
+                .map_err(|(err, _)| map_imap_err(err))?,
+        };
+
+        let server_caps = session.capabilities().await.map_err(map_imap_err)?;
+        let mut qresync_enabled = false;
+        if server_caps.has_str("QRESYNC")
+            && let Ok(enabled) = session.enable("QRESYNC").await
+        {
+            qresync_enabled = enabled.has_str("QRESYNC");
         }
-        ImapAuth::Password(pass) => client
-            .login(&cfg.user, pass)
-            .await
-            .map_err(|(err, _)| map_imap_err(err))?,
-    };
 
-    let server_caps = session.capabilities().await.map_err(map_imap_err)?;
-    let mut qresync_enabled = false;
-    if server_caps.has_str("QRESYNC")
-        && let Ok(enabled) = session.enable("QRESYNC").await
-    {
-        qresync_enabled = enabled.has_str("QRESYNC");
-    }
-
-    Ok((session, server_caps, qresync_enabled))
+        Ok((session, server_caps, qresync_enabled))
+    })
+    .await
 }
 
 /// Pure-`rustls` Tokio IMAP [`AsyncMailProvider`].
@@ -296,19 +325,21 @@ impl ImapProvider {
     ) -> Result<SyncState, SyncError> {
         let encoded = encode_utf7_imap(mailbox.to_string());
         let condstore = self.caps.condstore;
-        let session = self.session_mut()?;
-        let mbox = if read_write || condstore {
-            if condstore {
-                session
-                    .select_condstore(&encoded)
-                    .await
-                    .map_err(map_imap_err)?
+        let mbox = timed_session!(self, async {
+            let session = self.session_mut()?;
+            if read_write || condstore {
+                if condstore {
+                    session
+                        .select_condstore(&encoded)
+                        .await
+                        .map_err(map_imap_err)
+                } else {
+                    session.select(&encoded).await.map_err(map_imap_err)
+                }
             } else {
-                session.select(&encoded).await.map_err(map_imap_err)?
+                session.examine(&encoded).await.map_err(map_imap_err)
             }
-        } else {
-            session.examine(&encoded).await.map_err(map_imap_err)?
-        };
+        })?;
         self.selected_mailbox = Some(mailbox.to_string());
         Ok(SyncState {
             uid_validity: mbox.uid_validity.unwrap_or(1).to_string(),
@@ -327,8 +358,10 @@ impl ImapProvider {
             Some(ex) if !ex.is_empty() => format!("{ex} SINCE {date_str}"),
             _ => format!("SINCE {date_str}"),
         };
-        let session = self.session_mut()?;
-        let set = session.uid_search(&query).await.map_err(map_imap_err)?;
+        let set = timed_session!(self, async {
+            let session = self.session_mut()?;
+            session.uid_search(&query).await.map_err(map_imap_err)
+        })?;
         let mut uids: Vec<u32> = set.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
@@ -352,12 +385,14 @@ impl ImapProvider {
         let mut out = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(HEADER_CHUNK_SIZE) {
             let uid_set = join_uids(chunk);
-            let session = self.session_mut()?;
-            let stream = session
-                .uid_fetch(&uid_set, query)
-                .await
-                .map_err(map_imap_err)?;
-            let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+            let fetches: Vec<Fetch> = timed_session!(self, async {
+                let session = self.session_mut()?;
+                let stream = session
+                    .uid_fetch(&uid_set, query)
+                    .await
+                    .map_err(map_imap_err)?;
+                stream.try_collect().await.map_err(map_imap_err)
+            })?;
             for fetch in fetches {
                 out.push(remote_header_from_fetch(&fetch, mailbox, gmail));
             }
@@ -393,19 +428,21 @@ impl AsyncMailProvider for ImapProvider {
     async fn close(&mut self) -> Result<(), SyncError> {
         self.selected_mailbox = None;
         if let Some(mut session) = self.session.take() {
-            let _ = session.logout().await;
+            let _ = tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, session.logout()).await;
         }
         Ok(())
     }
 
     async fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>, SyncError> {
         let has_special_use = self.has_special_use;
-        let session = self.session_mut()?;
-        let stream = session
-            .list(Some(""), Some("*"))
-            .await
-            .map_err(map_imap_err)?;
-        let names: Vec<_> = stream.try_collect().await.map_err(map_imap_err)?;
+        let names: Vec<_> = timed_session!(self, async {
+            let session = self.session_mut()?;
+            let stream = session
+                .list(Some(""), Some("*"))
+                .await
+                .map_err(map_imap_err)?;
+            stream.try_collect().await.map_err(map_imap_err)
+        })?;
         let mut out = Vec::new();
         for name in names {
             let attrs = name.attributes();
@@ -415,7 +452,12 @@ impl AsyncMailProvider for ImapProvider {
             }) {
                 continue;
             }
-            let decoded_path = decode_utf7_imap(name.name().to_string());
+            let raw_name = if name.is_quoted_name() {
+                unescape_imap_quoted(name.name())
+            } else {
+                name.name().to_string()
+            };
+            let decoded_path = decode_imap_utf7_lossless(&raw_name);
             let role = role_of(&decoded_path, attrs, has_special_use);
             out.push(Mailbox {
                 path: decoded_path,
@@ -482,27 +524,32 @@ impl AsyncMailProvider for ImapProvider {
             } else {
                 format!("(CHANGEDSINCE {prev_modseq})")
             };
-            let session = self.session_mut()?;
-            // Drain any stale unsolicited responses before running CHANGEDSINCE fetch.
-            while session.unsolicited_responses.try_recv().is_ok() {}
             let fetch_query = format!("{flag_items} {modifier}");
-            let stream = session
-                .uid_fetch(&range, &fetch_query)
-                .await
-                .map_err(map_imap_err)?;
-            let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+            let (fetches, vanished_uids) = timed_session!(self, async {
+                let session = self.session_mut()?;
+                // Drain any stale unsolicited responses before running CHANGEDSINCE fetch.
+                while session.unsolicited_responses.try_recv().is_ok() {}
+                let stream = session
+                    .uid_fetch(&range, &fetch_query)
+                    .await
+                    .map_err(map_imap_err)?;
+                let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+                let mut v_uids = Vec::new();
+                while let Ok(unsol) = session.unsolicited_responses.try_recv() {
+                    if let UnsolicitedResponse::Other(resp) = unsol
+                        && let Response::Vanished { uids, .. } = resp.parsed()
+                    {
+                        for range in uids {
+                            v_uids.extend(range.clone());
+                        }
+                    }
+                }
+                Ok::<_, SyncError>((fetches, v_uids))
+            })?;
             for f in fetches {
                 flag_changes.push(flag_change_from_fetch(&f, gmail));
             }
-            while let Ok(unsol) = session.unsolicited_responses.try_recv() {
-                if let UnsolicitedResponse::Other(resp) = unsol
-                    && let Response::Vanished { uids, .. } = resp.parsed()
-                {
-                    for range in uids {
-                        vanished.extend(range.clone());
-                    }
-                }
-            }
+            vanished.extend(vanished_uids);
         } else if !condstore && since.uid_next > 1 {
             let known: Vec<u32> = self
                 .search_window(opts.window_start, None)
@@ -512,12 +559,14 @@ impl AsyncMailProvider for ImapProvider {
                 .collect();
             for chunk in known.chunks(HEADER_CHUNK_SIZE) {
                 let uid_set = join_uids(chunk);
-                let session = self.session_mut()?;
-                let stream = session
-                    .uid_fetch(&uid_set, flag_items)
-                    .await
-                    .map_err(map_imap_err)?;
-                let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+                let fetches: Vec<Fetch> = timed_session!(self, async {
+                    let session = self.session_mut()?;
+                    let stream = session
+                        .uid_fetch(&uid_set, flag_items)
+                        .await
+                        .map_err(map_imap_err)?;
+                    stream.try_collect().await.map_err(map_imap_err)
+                })?;
                 for f in fetches {
                     flag_changes.push(flag_change_from_fetch(&f, gmail));
                 }
@@ -541,11 +590,13 @@ impl AsyncMailProvider for ImapProvider {
     async fn uids_before(&mut self, mailbox: &str, before_ms: i64) -> Result<Vec<u32>, SyncError> {
         self.open_mailbox(mailbox, false).await?;
         let date_str = format_imap_search_date(before_ms);
-        let session = self.session_mut()?;
-        let set = session
-            .uid_search(format!("BEFORE {date_str}"))
-            .await
-            .map_err(map_imap_err)?;
+        let set = timed_session!(self, async {
+            let session = self.session_mut()?;
+            session
+                .uid_search(format!("BEFORE {date_str}"))
+                .await
+                .map_err(map_imap_err)
+        })?;
         let mut uids: Vec<u32> = set.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
@@ -573,12 +624,14 @@ impl AsyncMailProvider for ImapProvider {
         }
         self.open_mailbox(mailbox, false).await?;
         let uid_set = join_uids(uids);
-        let session = self.session_mut()?;
-        let stream = session
-            .uid_fetch(&uid_set, "(UID BODY.PEEK[])")
-            .await
-            .map_err(map_imap_err)?;
-        let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+        let fetches: Vec<Fetch> = timed_session!(self, async {
+            let session = self.session_mut()?;
+            let stream = session
+                .uid_fetch(&uid_set, "(UID BODY.PEEK[])")
+                .await
+                .map_err(map_imap_err)?;
+            stream.try_collect().await.map_err(map_imap_err)
+        })?;
         let mut out = Vec::new();
         for f in fetches {
             if let (Some(uid), Some(body)) = (f.uid, f.body()) {
@@ -603,7 +656,6 @@ impl AsyncMailProvider for ImapProvider {
         self.open_mailbox(mailbox, true).await?;
         let uid_set = join_uids(uids);
         let gmail = self.caps.labels;
-        let session = self.session_mut()?;
 
         let mut ops: Vec<(&'static str, &[String], bool)> = Vec::new();
         if let Some(flags) = edit.add_flags.as_deref()
@@ -641,10 +693,13 @@ impl AsyncMailProvider for ImapProvider {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            session
-                .run_command_and_check_ok(format!("UID STORE {uid_set} {op} ({formatted})"))
-                .await
-                .map_err(map_imap_err)?;
+            timed_session!(self, async {
+                let session = self.session_mut()?;
+                session
+                    .run_command_and_check_ok(format!("UID STORE {uid_set} {op} ({formatted})"))
+                    .await
+                    .map_err(map_imap_err)
+            })?;
         }
         Ok(())
     }
@@ -654,11 +709,10 @@ impl AsyncMailProvider for ImapProvider {
             return Ok(Vec::new());
         };
         self.open_mailbox(mailbox, false).await?;
-        let session = self.session_mut()?;
-        let set = session
-            .uid_search(&imap_query)
-            .await
-            .map_err(map_imap_err)?;
+        let set = timed_session!(self, async {
+            let session = self.session_mut()?;
+            session.uid_search(&imap_query).await.map_err(map_imap_err)
+        })?;
         let mut uids: Vec<u32> = set.into_iter().collect();
         uids.sort_unstable();
         Ok(uids)
@@ -682,32 +736,34 @@ impl AsyncMailProvider for ImapProvider {
         // Collect Message-IDs before moving so we can still resolve destination UIDs if COPYUID is absent.
         let mut msg_ids: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         {
-            let session = self.session_mut()?;
-            let stream = session
-                .uid_fetch(&uid_set, "(UID ENVELOPE)")
-                .await
-                .map_err(map_imap_err)?;
-            let fetches: Vec<Fetch> = stream.try_collect().await.map_err(map_imap_err)?;
+            let fetches: Vec<Fetch> = timed_session!(self, async {
+                let session = self.session_mut()?;
+                let stream = session
+                    .uid_fetch(&uid_set, "(UID ENVELOPE)")
+                    .await
+                    .map_err(map_imap_err)?;
+                stream.try_collect().await.map_err(map_imap_err)
+            })?;
             for f in fetches {
                 if let Some(uid) = f.uid
                     && let Some(mid) = f
                         .envelope()
                         .and_then(|e| e.message_id.as_deref())
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .and_then(|s| normalize_envelope_message_ids(s).into_iter().next())
+                        .and_then(|b| decode_env_str(&f, b))
+                        .and_then(|s| normalize_envelope_message_ids(&s).into_iter().next())
                 {
                     msg_ids.insert(uid, mid);
                 }
             }
         }
 
-        let copy_uid = {
+        let copy_uid = timed_session!(self, async {
             let session = self.session_mut()?;
             if move_cap {
                 session
                     .uid_mv(&uid_set, &encoded_dest)
                     .await
-                    .map_err(map_imap_err)?
+                    .map_err(map_imap_err)
             } else {
                 let copied = session
                     .uid_copy(&uid_set, &encoded_dest)
@@ -726,9 +782,9 @@ impl AsyncMailProvider for ImapProvider {
                     let exp = session.expunge().await.map_err(map_imap_err)?;
                     let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
                 }
-                copied
+                Ok(copied)
             }
-        };
+        })?;
 
         let mut out = if let Some(cu) = copy_uid {
             let map: std::collections::HashMap<u32, u32> = cu.uid_map().into_iter().collect();
@@ -741,7 +797,6 @@ impl AsyncMailProvider for ImapProvider {
 
         if out.contains(&0) && !msg_ids.is_empty() {
             self.open_mailbox(destination, false).await?;
-            let session = self.session_mut()?;
             for (idx, &src_uid) in uids.iter().enumerate() {
                 if out[idx] != 0 {
                     continue;
@@ -749,8 +804,10 @@ impl AsyncMailProvider for ImapProvider {
                 if let Some(mid) = msg_ids.get(&src_uid) {
                     let escaped = mid.replace('\\', "\\\\").replace('"', "\\\"");
                     let query = format!("HEADER Message-ID \"{escaped}\"");
-                    if let Ok(found) = session.uid_search(&query).await
-                        && let Some(max_uid) = found.into_iter().max()
+                    if let Ok(found) = timed_session!(self, async {
+                        let session = self.session_mut()?;
+                        session.uid_search(&query).await.map_err(map_imap_err)
+                    }) && let Some(max_uid) = found.into_iter().max()
                     {
                         out[idx] = max_uid;
                     }
@@ -773,11 +830,13 @@ impl AsyncMailProvider for ImapProvider {
         } else {
             Some(format!("({})", flags.join(" ")))
         };
-        let session = self.session_mut()?;
-        let res = session
-            .append(&encoded, flags_str.as_deref(), None, raw)
-            .await
-            .map_err(map_imap_err)?;
+        let res = timed_session!(self, async {
+            let session = self.session_mut()?;
+            session
+                .append(&encoded, flags_str.as_deref(), None, raw)
+                .await
+                .map_err(map_imap_err)
+        })?;
         Ok(res.and_then(|au| au.first_uid()))
     }
 
@@ -787,20 +846,30 @@ impl AsyncMailProvider for ImapProvider {
         }
         self.open_mailbox(mailbox, true).await?;
         let uid_set = join_uids(uids);
-        let session = self.session_mut()?;
-        session
-            .run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
-            .await
-            .map_err(map_imap_err)?;
-        let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
-        let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
-        Ok(())
+        let has_uidplus = self.has_uidplus;
+        timed_session!(self, async {
+            let session = self.session_mut()?;
+            session
+                .run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+                .await
+                .map_err(map_imap_err)?;
+            if has_uidplus {
+                let exp = session.uid_expunge(&uid_set).await.map_err(map_imap_err)?;
+                let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
+            } else {
+                let exp = session.expunge().await.map_err(map_imap_err)?;
+                let _: Vec<u32> = exp.try_collect().await.map_err(map_imap_err)?;
+            }
+            Ok(())
+        })
     }
 
     async fn create_mailbox(&mut self, mailbox: &str) -> Result<(), SyncError> {
         let encoded = encode_utf7_imap(mailbox.to_string());
-        let session = self.session_mut()?;
-        session.create(&encoded).await.map_err(map_imap_err)
+        timed_session!(self, async {
+            let session = self.session_mut()?;
+            session.create(&encoded).await.map_err(map_imap_err)
+        })
     }
 
     fn idle_watcher(&self) -> Arc<dyn IdleWatcher> {
@@ -824,10 +893,10 @@ impl IdleWatcher for ImapIdleWatcher {
     ) -> Result<(), SyncError> {
         let (mut session, _, _) = connect_session(&self.config).await?;
         let encoded = encode_utf7_imap(mailbox.to_string());
-        session.select(&encoded).await.map_err(map_imap_err)?;
+        with_imap_timeout(async { session.select(&encoded).await.map_err(map_imap_err) }).await?;
 
         let mut idle_handle = session.idle();
-        idle_handle.init().await.map_err(map_imap_err)?;
+        with_imap_timeout(async { idle_handle.init().await.map_err(map_imap_err) }).await?;
 
         let idle_timeout = self.config.idle_timeout;
         let mut should_exit = *cancel.borrow();
@@ -847,19 +916,25 @@ impl IdleWatcher for ImapIdleWatcher {
                     if let Some(ev) = mail_event_from_response(mailbox, &resp) {
                         let _ = events.send(ev);
                     }
-                    let next_session = idle_handle.done().await.map_err(map_imap_err)?;
+                    let next_session =
+                        with_imap_timeout(async { idle_handle.done().await.map_err(map_imap_err) })
+                            .await?;
                     while let Ok(unsol) = next_session.unsolicited_responses.try_recv() {
                         if let Some(ev) = mail_event_from_unsolicited(mailbox, &unsol) {
                             let _ = events.send(ev);
                         }
                     }
                     idle_handle = next_session.idle();
-                    idle_handle.init().await.map_err(map_imap_err)?;
+                    with_imap_timeout(async { idle_handle.init().await.map_err(map_imap_err) })
+                        .await?;
                 }
                 Ok(IdleResponse::Timeout) => {
-                    let next_session = idle_handle.done().await.map_err(map_imap_err)?;
+                    let next_session =
+                        with_imap_timeout(async { idle_handle.done().await.map_err(map_imap_err) })
+                            .await?;
                     idle_handle = next_session.idle();
-                    idle_handle.init().await.map_err(map_imap_err)?;
+                    with_imap_timeout(async { idle_handle.init().await.map_err(map_imap_err) })
+                        .await?;
                 }
                 Ok(IdleResponse::ManualInterrupt) => {
                     should_exit = true;
@@ -870,8 +945,10 @@ impl IdleWatcher for ImapIdleWatcher {
             }
         }
 
-        if let Ok(mut sess) = idle_handle.done().await {
-            let _ = sess.logout().await;
+        if let Ok(Ok(mut sess)) =
+            tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, idle_handle.done()).await
+        {
+            let _ = tokio::time::timeout(DEFAULT_COMMAND_TIMEOUT, sess.logout()).await;
         }
         Ok(())
     }
@@ -1064,30 +1141,39 @@ fn flag_change_from_fetch(fetch: &Fetch, gmail: bool) -> FlagChange {
     }
 }
 
-fn map_env_addr(a: &imap_proto::Address<'_>) -> Option<Address> {
+fn decode_env_str(fetch: &Fetch, bytes: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    if fetch.is_quoted_slice(bytes) {
+        Some(unescape_imap_quoted(s))
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn map_env_addr(fetch: &Fetch, a: &imap_proto::Address<'_>) -> Option<Address> {
     let mailbox = a
         .mailbox
         .as_deref()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .unwrap_or("");
+        .and_then(|b| decode_env_str(fetch, b))
+        .unwrap_or_default();
     let host = a
         .host
         .as_deref()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .unwrap_or("");
+        .and_then(|b| decode_env_str(fetch, b))
+        .unwrap_or_default();
     if mailbox.is_empty() && host.is_empty() {
         return None;
     }
     let address = if host.is_empty() {
-        mailbox.to_string()
+        mailbox
     } else {
         format!("{mailbox}@{host}")
     };
     let name = a
         .name
         .as_deref()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(decode_rfc2047_if_needed)
+        .and_then(|b| decode_env_str(fetch, b))
+        .map(|s| decode_rfc2047_if_needed(&s))
         .filter(|s| !s.is_empty());
     Some(Address { name, address })
 }
@@ -1158,24 +1244,24 @@ fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> Remote
     let env = fetch.envelope();
     let subject = env
         .and_then(|e| e.subject.as_deref())
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(decode_rfc2047_if_needed)
+        .and_then(|b| decode_env_str(fetch, b))
+        .map(|s| decode_rfc2047_if_needed(&s))
         .unwrap_or_default();
     let from = env
         .and_then(|e| e.from.as_deref())
-        .and_then(|list| list.iter().find_map(map_env_addr));
+        .and_then(|list| list.iter().find_map(|a| map_env_addr(fetch, a)));
     let to: Vec<Address> = env
         .and_then(|e| e.to.as_deref())
-        .map(|list| list.iter().filter_map(map_env_addr).collect())
+        .map(|list| list.iter().filter_map(|a| map_env_addr(fetch, a)).collect())
         .unwrap_or_default();
     let message_id = env
         .and_then(|e| e.message_id.as_deref())
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| normalize_envelope_message_ids(s).into_iter().next());
+        .and_then(|b| decode_env_str(fetch, b))
+        .and_then(|s| normalize_envelope_message_ids(&s).into_iter().next());
     let in_reply_to_ids = env
         .and_then(|e| e.in_reply_to.as_deref())
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(normalize_envelope_message_ids)
+        .and_then(|b| decode_env_str(fetch, b))
+        .map(|s| normalize_envelope_message_ids(&s))
         .unwrap_or_default();
     let in_reply_to = in_reply_to_ids.first().cloned();
     let date = env
@@ -1236,6 +1322,10 @@ fn mail_event_from_response(mailbox: &str, resp: &ResponseData) -> Option<MailEv
         Response::Expunge(_) => Some(MailEvent::Expunge {
             mailbox: mailbox.to_string(),
             uid: None,
+        }),
+        Response::Vanished { uids, .. } => Some(MailEvent::Expunge {
+            mailbox: mailbox.to_string(),
+            uid: uids.first().map(|r| *r.start()),
         }),
         Response::Fetch(_, attrs) => {
             let mut uid = 0u32;

@@ -747,7 +747,9 @@ pub fn decode_gmail_label(raw: &str) -> String {
     }
 }
 
-fn unescape_imap_quoted(raw: &str) -> String {
+/// Unescapes RFC 3501 quoted-string escapes (`\\` -> `\` and `\"` -> `"`) without modifying
+/// single-backslash prefixes such as `\Inbox`.
+pub fn unescape_imap_quoted(raw: &str) -> String {
     if !raw.contains('\\') {
         return raw.to_string();
     }
@@ -773,7 +775,9 @@ fn unescape_imap_quoted(raw: &str) -> String {
     out
 }
 
-fn decode_imap_utf7_lossless(s: &str) -> String {
+/// Decodes modified IMAP UTF-7 sequences (`&-` -> `&`, `&...-...-` -> UTF-8), leaving
+/// already-decoded or malformed `&` sequences untouched without panicking.
+pub fn decode_imap_utf7_lossless(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

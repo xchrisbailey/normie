@@ -4,7 +4,7 @@
 //! against `bench/.fixtures/store-100k.sqlite` (`user_version = 20`). Additive Rust migrations
 //! start at version 21+.
 
-use crate::domain::{INBOX_LABEL, SNOOZED_LABEL, decode_gmail_label};
+use crate::domain::{INBOX_LABEL, SNOOZED_LABEL, decode_gmail_label, unescape_imap_quoted};
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -266,8 +266,8 @@ pub const MIGRATIONS: &[&str] = &[
 ];
 
 /// Current SQLite schema version (`MIGRATIONS.len()` verbatim `v0.1.3` migrations plus Rust
-/// additive migration 21).
-pub const SCHEMA_VERSION: usize = MIGRATIONS.len() + 1;
+/// additive migrations 21–22).
+pub const SCHEMA_VERSION: usize = MIGRATIONS.len() + 2;
 
 /// Errors returned while inspecting or applying SQLite migrations.
 #[derive(Debug, Error)]
@@ -303,9 +303,15 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<i64, SchemaError> {
         tx.pragma_update(None, "user_version", (idx + 1) as i64)?;
         tx.commit()?;
     }
-    if stored_usize < SCHEMA_VERSION {
+    if stored_usize < 21 {
         let tx = conn.transaction()?;
         repair_gmail_labels_v21(&tx)?;
+        tx.pragma_update(None, "user_version", 21i64)?;
+        tx.commit()?;
+    }
+    if stored_usize < 22 {
+        let tx = conn.transaction()?;
+        repair_escaped_envelope_subjects_v22(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
         tx.commit()?;
     }
@@ -368,6 +374,46 @@ fn repair_gmail_labels_v21(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<(
         )?;
         for (account_id, thread_key) in touched {
             update_thread.execute(params![account_id, thread_key, SNOOZED_LABEL])?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Migration 22: unescapes `\"` / `\\` left by `imap-proto`'s quoted-string parser in
+/// `ENVELOPE` subjects on existing `messages` (firing FTS5 update triggers) and `threads`.
+fn repair_escaped_envelope_subjects_v22(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let msg_rows: Vec<(i64, String)> = {
+        let mut stmt =
+            tx.prepare(r#"SELECT id, subject FROM messages WHERE instr(subject, '\"') > 0"#)?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !msg_rows.is_empty() {
+        let mut update_msg = tx.prepare("UPDATE messages SET subject = ?1 WHERE id = ?2")?;
+        for (id, subject) in msg_rows {
+            let unescaped = unescape_imap_quoted(&subject);
+            if unescaped != subject {
+                update_msg.execute(params![unescaped, id])?;
+            }
+        }
+    }
+
+    let thread_rows: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            r#"SELECT account_id, thread_key, subject FROM threads WHERE instr(subject, '\"') > 0"#,
+        )?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !thread_rows.is_empty() {
+        let mut update_thread = tx
+            .prepare("UPDATE threads SET subject = ?1 WHERE account_id = ?2 AND thread_key = ?3")?;
+        for (account_id, thread_key, subject) in thread_rows {
+            let unescaped = unescape_imap_quoted(&subject);
+            if unescaped != subject {
+                update_thread.execute(params![unescaped, account_id, thread_key])?;
+            }
         }
     }
 

@@ -2,8 +2,8 @@
 //! `accounts.json` persistence, and `Account` removal cleanup.
 
 use crate::imap_provider::{
-    ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider, TokenProvider,
-    default_tls_config,
+    DEFAULT_IDLE_TIMEOUT, ImapAuth, ImapConfig, ImapProvider, ImapSecurity, StaticTokenProvider,
+    TokenProvider, default_tls_config,
 };
 use crate::oauth::{
     GoogleClientConfig, GoogleTokenProvider, OAuthTokenSet, SignInRequiredCallback,
@@ -788,7 +788,7 @@ impl AccountManager {
                     auth: ImapAuth::Password(password),
                     saves_sent: parsed.saves_sent,
                     tls_config: None,
-                    idle_timeout: Duration::from_secs(29 * 60),
+                    idle_timeout: DEFAULT_IDLE_TIMEOUT,
                 })
             }
             _ => Err(AccountManagerError::InvalidSettings(
