@@ -343,6 +343,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     unsafe_pinned!(conn: Connection<T>);
 
@@ -1419,6 +1420,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
     unsafe_pinned!(stream: ImapStream<T>);
 

@@ -6,22 +6,20 @@ Supersedes Electron runtime selection via [ADR-0004](../adr/0004-rust-and-rune.m
 
 ---
 
-## 1. Branching, Workspace Layout, and CI
+## 1. Workspace Layout and CI
 
-_(Amended from initial side-by-side plan to use a dedicated `rust` branch while Electron stays in maintenance-only mode on `main`.)_
+_(Cutover complete: `main` now runs the Rust + Rune workspace; legacy Electron `v0.1.x` is archived at tag `v0.1.3`.)_
 
-- **Branch workflow:**
-  - `main` remains clean and shippable for `v0.1.x` maintenance only.
-  - All Rust milestones (`M1`–`M6`) land on the `rust` branch.
-  - One cutover PR merges `rust` → `main` for `v0.2.0` after passing all four cutover gates (§9).
-- **Root Cargo workspace on `rust`:**
-  - `Cargo.toml`
+- **Root Cargo workspace (`Cargo.toml`):**
   - `crates/normie-core/` — SQLite schema & queries, `Split`/filter evaluation, domain types, `Theme`/config/keymap/snippet loaders, HTML/CSS sanitizer, MIME builders, and Electron `safeStorage` decryption.
   - `crates/normie-sync/` — `MailProvider` trait, vendored `async-imap` IMAP sync + `IDLE`, `mail-send` SMTP transport, OAuth2 PKCE loopback flow, and Tokio sync/scheduler runtime.
   - `crates/normie-app/` — Rune UI, grouped `Theme` + `Color Mode` engine, pure `TextEdit` composer, `WKWebView` Reader bridge, macOS menus/tray/notifications/login item, Keychain migration, and self-updater.
+  - `crates/normie-bundle/` — macOS `.app` / `.dmg` packager, signer, notarizer, and `ShipIt` trampoline.
+  - `crates/normie-bench/` — 100k-message performance and memory budget harness.
+  - `crates/normie-tear/` — `tear-host` model-based tests (`triage-sync`, `outbox-scheduler`, `draft-sync`).
   - `vendor/async-imap/` — vendored `async-imap` `0.12` + `imap-proto` patches (`X-GM-THRID`, `APPENDUID`, `COPYUID`, `ENABLE QRESYNC`).
   - `assets/fonts/` (decompressed Geist & Katagami `.ttf`/`.otf`) and `assets/themes/` (grouped VS Code JSON themes).
-- **CI:** Dedicated `.github/workflows/verify-rust.yml` running on PRs to `rust` (`cargo clippy`, `cargo test`, `rune-headless` smoke suite, and `normie-bench` release smoke check). Rune commit bumps happen in isolated bump PRs.
+- **CI:** `.github/workflows/verify.yml` runs on `main` pushes and PRs (`cargo fmt --check`, `cargo clippy`, `cargo test --workspace`, `normie-app --smoke`, and `normie-bench --release --smoke`). `.github/workflows/release.yml` handles signed/notarized macOS builds on `v*` tags and packaging PRs. Rune commit bumps happen in isolated bump PRs.
 
 ---
 
@@ -127,18 +125,18 @@ Architecture validated in the [WKWebView Reader prototype](https://github.com/xc
 
 ---
 
-## 9. Implementation Milestones & Cutover Gates
+## 9. Completed Cutover Milestones (`v0.2.0`)
 
 | Milestone                             | Scope                                                                                                                                                                                                                             |
 | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **M1 — Foundation & Workspace**       | Create root Cargo workspace (`normie-core`, `normie-sync`, `normie-app`) on `rust`, 38-step SQLite schema + WAL reader/writer actors, config/theme loaders, `notify` watcher, and `.github/workflows/verify-rust.yml`.            |
+| **M1 — Foundation & Workspace**       | Create root Cargo workspace (`normie-core`, `normie-sync`, `normie-app`), 38-step SQLite schema + WAL reader/writer actors, config/theme loaders, `notify` watcher, and CI verification.            |
 | **M2 — Auth, Sync & Scheduler**       | OAuth2 PKCE loopback + `safeStorage` silent Keychain migration, vendored `async-imap` + `mail-send` + `mail-parser`, per-`Account` sync/`IDLE`, and Tokio scheduler (`Snooze`, `Reminder`, `Outbox`).                             |
 | **M3 — Inbox Shell & Themes**         | Virtualized `Unified Inbox`, `Splits`, custom `keymap.json` engine, Command Palette, grouped `Theme` + 3-way `Color Mode` + diagonal split preview tiles, bundled Geist/Katagami fonts, macOS menu/tray/notifications/login item. |
 | **M4 — Secure HTML Reader**           | Production `WKWebView` Reader + `html5ever`/`cssparser` sanitizer + 32-Thread LRU prefetch cache + Shadow DOM + CSP `i`/`Shift+I` reload + attachment open/save + external link delegates + overlay focus handoff.                |
 | **M5 — Composer, Search & Triage**    | Pure Rune `TextEdit` Compose/Reply/Forward, `Identity` selector, Contacts autocomplete, Snippets, attachment picker + drag-and-drop, draft autosave, search, undo-send & `Send Later`.                                            |
 | **M6 — Packaging, Updater & Cutover** | Repo-owned macOS bundler/notarizer, custom Rust updater + `v0.2.0` `ShipIt` trampoline, `rune-headless` smoke + live IMAP tests + `normie-bench` 100k suite.                                                                      |
 
-### Four Cutover Gates (Before Merging `rust` → `main` for `v0.2.0`)
+### Cutover Gates (Passed for `v0.2.0`)
 
 1. **Feature parity:** All `v0.1.3` workflows verified green in `cargo test` + `rune-headless` smoke suite.
 2. **Performance budgets:** `normie-bench` passes all 100k-message interactive (`< 16 ms` p95), cold-start, and memory budgets.
