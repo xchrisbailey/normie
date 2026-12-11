@@ -718,6 +718,8 @@ fn sanitize_rule_list(
                         Token::BadUrl(_)
                         | Token::BadString(_)
                         | Token::UnquotedUrl(_)
+                        | Token::QuotedString(_)
+                        | Token::AtKeyword(_)
                         | Token::CloseCurlyBracket => {
                             selector_safe = false;
                         }
