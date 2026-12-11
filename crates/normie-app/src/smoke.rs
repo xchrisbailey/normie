@@ -838,8 +838,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
         ));
     }
 
-    // Verify marking selected Thread Done removes it from UI immediately (no multi-frame slide lag)
-    // and persists in SQLite.
+    // Verify marking selected Thread Done starts collapsing immediately (no 150ms blank hold)
+    // and settles smoothly well under 250ms, while persisting in SQLite.
     let count_before = rt.state.rows.len();
     let removed_row_key = format!("row-{second_account_id}-{second_thread_key}");
     let next_row_key = rt
@@ -848,6 +848,10 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .get(2)
         .map(|r| format!("row-{}-{}", r.account_id, r.thread_key));
     let removed_y = rt.find(&removed_row_key).map(|p| p.1);
+    let next_y_before = next_row_key
+        .as_deref()
+        .and_then(|k| rt.find(k))
+        .map(|p| p.1);
     send_text(&mut rt, "e");
     if rt.state.rows.len() != count_before - 1 {
         return Err("pressing 'e' must remove the Done thread from Unified Inbox".to_string());
@@ -860,11 +864,36 @@ pub fn run_smoke_suite() -> Result<(), String> {
     {
         return Err("Done thread still present in NormieApp state".to_string());
     }
-    if let (Some(target_y), Some(next_key)) = (removed_y, next_row_key.as_deref()) {
-        let settled_y = rt.find(next_key).map(|p| p.1);
-        if settled_y.is_none_or(|y| (y - target_y).abs() > 1.0) {
+    if let (Some(target_y), Some(start_y), Some(next_key)) =
+        (removed_y, next_y_before, next_row_key.as_deref())
+    {
+        // Advance 60 fps frames: row must start moving within 2 frames (no 150ms freeze)
+        // and settle within 14 frames (~233 ms, vs ~467 ms before).
+        let mut first_move_frame: Option<usize> = None;
+        let mut settled_frame: Option<usize> = None;
+        for f in 0..20 {
+            if f > 0 {
+                rt.frame(1.0 / 60.0);
+            }
+            let cur_y = rt.find(next_key).map(|p| p.1);
+            if let Some(y) = cur_y {
+                if first_move_frame.is_none() && (start_y - y).abs() > 1.0 {
+                    first_move_frame = Some(f);
+                }
+                if (y - target_y).abs() <= 1.0 {
+                    settled_frame = Some(f);
+                    break;
+                }
+            }
+        }
+        if first_move_frame.is_none_or(|f| f > 2) {
             return Err(format!(
-                "pressing 'e' must settle the following row into place immediately: expected y≈{target_y:.1}, got {settled_y:?}"
+                "pressing 'e' delayed before moving following row: first_move_frame={first_move_frame:?} (expected <= 2)"
+            ));
+        }
+        if settled_frame.is_none_or(|f| !(2..=14).contains(&f)) {
+            return Err(format!(
+                "pressing 'e' should smoothly animate and settle fast: first_move={first_move_frame:?}, settled={settled_frame:?} (expected settled in 2..=14)"
             ));
         }
     }

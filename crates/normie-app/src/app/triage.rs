@@ -52,15 +52,11 @@ impl NormieApp {
         action: ThreadAction,
         optimistic: impl FnOnce(&ThreadRow) -> Option<ThreadRow>,
         undo_after: Option<ThreadAction>,
-        mut tx: Option<&mut Tx>,
+        tx: Option<&mut Tx>,
     ) -> bool {
         let Some(row) = self.selected_row().cloned() else {
             return false;
         };
-
-        if let Some(tx_ref) = tx.as_deref_mut() {
-            tx_ref.instant();
-        }
 
         let is_snooze = matches!(action, ThreadAction::Snooze { .. });
         let updated = optimistic(&row);
@@ -317,9 +313,6 @@ impl NormieApp {
         self.prefetcher.invalidate(key);
         let _ = self.refresh_inbox();
         self.pending_status = self.store.pending_status().unwrap_or_default();
-        if let Some(tx_ref) = tx.as_deref_mut() {
-            tx_ref.instant();
-        }
         if self.reader.as_ref().is_some_and(|r| r.key == key) {
             if self.rows.is_empty() {
                 self.close_reader(tx.as_deref_mut());
@@ -361,9 +354,6 @@ impl NormieApp {
         }
         if let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
-        }
-        if let Some(tx_ref) = tx.as_deref_mut() {
-            tx_ref.instant();
         }
         if self.reader.is_some() && !self.rows.iter().any(|r| r.key == key) {
             if self.rows.is_empty() {
@@ -412,9 +402,6 @@ impl NormieApp {
         let _ = self.refresh_inbox();
         self.pending_status = self.store.pending_status().unwrap_or_default();
 
-        if let Some(tx_ref) = tx.as_deref_mut() {
-            tx_ref.instant();
-        }
         if let Some(idx) = self.rows.iter().position(|r| r.key == entry.key) {
             self.selected = idx;
             if self.reader.is_some() {

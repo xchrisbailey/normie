@@ -8,7 +8,8 @@ use crate::ui::update_badge;
 use crate::ui::{icons, splits, sync_badge};
 use normie_core::when::describe_when_ms;
 use rune::{
-    Color, Cursor, Cx, El, Family, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, row, text,
+    Color, Cursor, Curve, Cx, Easing, El, Family, GrowthSpec, ScrollSpec, Spring, TextStyle,
+    Transition, Tx, col, el, row, text,
 };
 
 /// Builds the root `Unified Inbox` element tree centered at the configured zen column width.
@@ -139,13 +140,16 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             state.appearance.width,
         );
         let p = *palette;
+        let triage_spring = Spring::new(0.14, 0.0);
         let list = col()
             .key("inbox-rows")
             .role("listbox")
             .label("Unified Inbox")
             .w_full()
-            .growth(GrowthSpec::default())
-            .instant_changes()
+            .growth(GrowthSpec {
+                spring: triage_spring,
+                ..GrowthSpec::default()
+            })
             .virtual_rows(
                 count,
                 row_height,
@@ -174,6 +178,12 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                     };
                     let mut row_el = row()
                         .key(format!("inner-{}-{}", r.account_id, r.thread_key))
+                        .fold_glide(triage_spring)
+                        .transition(Transition::opacity())
+                        .transition_motion(
+                            Curve::tween(0.10, Easing::EASE_OUT),
+                            Curve::tween(0.09, Easing::EASE_OUT),
+                        )
                         .w_full()
                         .h(row_height)
                         .px(12.0)
