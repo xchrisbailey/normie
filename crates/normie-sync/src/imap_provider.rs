@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use futures_util::TryStreamExt;
 use normie_core::domain::{
     Address, Caps, ChangeSet, FlagChange, MailEvent, Mailbox, MailboxRole, MessageEdit, RawMessage,
-    RemoteHeader, SyncState,
+    RemoteHeader, SyncState, decode_gmail_label,
 };
 use normie_core::search::SearchField;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -605,34 +605,40 @@ impl AsyncMailProvider for ImapProvider {
         let gmail = self.caps.labels;
         let session = self.session_mut()?;
 
-        let mut ops: Vec<(String, &[String])> = Vec::new();
+        let mut ops: Vec<(&'static str, &[String], bool)> = Vec::new();
         if let Some(flags) = edit.add_flags.as_deref()
             && !flags.is_empty()
         {
-            ops.push(("+FLAGS.SILENT".to_string(), flags));
+            ops.push(("+FLAGS.SILENT", flags, false));
         }
         if let Some(flags) = edit.remove_flags.as_deref()
             && !flags.is_empty()
         {
-            ops.push(("-FLAGS.SILENT".to_string(), flags));
+            ops.push(("-FLAGS.SILENT", flags, false));
         }
         if gmail
             && let Some(labels) = edit.add_labels.as_deref()
             && !labels.is_empty()
         {
-            ops.push(("+X-GM-LABELS.SILENT".to_string(), labels));
+            ops.push(("+X-GM-LABELS.SILENT", labels, true));
         }
         if gmail
             && let Some(labels) = edit.remove_labels.as_deref()
             && !labels.is_empty()
         {
-            ops.push(("-X-GM-LABELS.SILENT".to_string(), labels));
+            ops.push(("-X-GM-LABELS.SILENT", labels, true));
         }
 
-        for (op, items) in ops {
+        for (op, items, is_label) in ops {
             let formatted = items
                 .iter()
-                .map(|i| format_imap_flag_or_label(i))
+                .map(|i| {
+                    if is_label {
+                        format_imap_gmail_label(i)
+                    } else {
+                        format_imap_flag(i)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
             session
@@ -878,11 +884,30 @@ fn join_uids(uids: &[u32]) -> String {
         .join(",")
 }
 
-fn format_imap_flag_or_label(s: &str) -> String {
+fn is_imap_atom_char(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && !matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+}
+
+fn format_imap_flag(s: &str) -> String {
     if s.starts_with('\\') || !s.contains(' ') {
         s.to_string()
     } else {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn format_imap_gmail_label(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix('\\') {
+        if !rest.is_empty() && rest.bytes().all(is_imap_atom_char) {
+            return s.to_string();
+        }
+        return format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    }
+    let encoded = encode_utf7_imap(s.to_string());
+    if !encoded.is_empty() && encoded.bytes().all(is_imap_atom_char) {
+        encoded
+    } else {
+        format!("\"{}\"", encoded.replace('\\', "\\\\").replace('"', "\\\""))
     }
 }
 
@@ -1026,7 +1051,7 @@ fn flag_change_from_fetch(fetch: &Fetch, gmail: bool) -> FlagChange {
         Some(
             fetch
                 .gmail_labels()
-                .map(|ls| ls.iter().map(|l| l.to_string()).collect())
+                .map(|ls| ls.iter().map(|l| decode_gmail_label(l)).collect())
                 .unwrap_or_default(),
         )
     } else {
@@ -1163,7 +1188,7 @@ fn remote_header_from_fetch(fetch: &Fetch, mailbox: &str, gmail: bool) -> Remote
     let labels: Vec<String> = if gmail {
         fetch
             .gmail_labels()
-            .map(|ls| ls.iter().map(|l| l.to_string()).collect())
+            .map(|ls| ls.iter().map(|l| decode_gmail_label(l)).collect())
             .unwrap_or_default()
     } else {
         vec![mailbox.to_string()]

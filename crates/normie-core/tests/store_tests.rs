@@ -2,7 +2,7 @@ use normie_core::domain::{
     AccountKind, Address, AttachmentPayload, CurrentAddressEntry, DraftContent, OutboxState,
     OutgoingMessage, current_address_entry, format_addresses, parse_addresses,
 };
-use normie_core::store::migrations::{MIGRATIONS, SchemaError};
+use normie_core::store::migrations::{MIGRATIONS, SCHEMA_VERSION, SchemaError};
 use normie_core::store::{Store, StoreConfig, StoreError};
 use rusqlite::{Connection, params};
 use std::path::PathBuf;
@@ -43,7 +43,7 @@ fn applies_all_migrations_verbatim_and_enables_wal_pragmas() {
     let store = Store::open(db.path()).expect("open fresh store");
 
     assert_eq!(MIGRATIONS.len(), 20);
-    assert_eq!(store.schema_version().unwrap(), 20);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION as i64);
 
     let stats = store.stats().unwrap();
     assert_eq!(stats.journal_mode.to_ascii_lowercase(), "wal");
@@ -58,7 +58,7 @@ fn refuses_future_schema_version_cleanly() {
     let db = TempDb::new("future");
     {
         let conn = Connection::open(db.path()).unwrap();
-        conn.pragma_update(None, "user_version", 21).unwrap();
+        conn.pragma_update(None, "user_version", 22).unwrap();
     }
 
     let err = Store::open(db.path()).expect_err("must refuse future schema version");
@@ -66,8 +66,8 @@ fn refuses_future_schema_version_cleanly() {
         matches!(
             err,
             StoreError::Schema(SchemaError::FutureSchemaVersion {
-                stored: 21,
-                supported: 20,
+                stored: 22,
+                supported: SCHEMA_VERSION,
             })
         ),
         "unexpected error: {err:?}"
@@ -77,7 +77,7 @@ fn refuses_future_schema_version_cleanly() {
     let stored: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(stored, 21);
+    assert_eq!(stored, 22);
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn migrates_v1_database_forward_to_v20_and_triggers_fts5() {
     }
 
     let store = Store::open(db.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 20);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION as i64);
 
     // Migration 4 should have backfilled starred = 1 from \\Flagged
     let rows = store.unified_inbox(10).unwrap();
@@ -961,4 +961,99 @@ fn current_address_entry_respects_quotes_and_angle_brackets() {
             entry: "grace".to_string(),
         }
     );
+}
+
+#[test]
+fn migration_21_repairs_double_escaped_and_utf7_gmail_labels_and_restores_inbox() {
+    let db = TempDb::new("migration_21");
+    {
+        let mut conn = Connection::open(db.path()).unwrap();
+        for (idx, sql) in MIGRATIONS.iter().enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (idx + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO accounts(id, kind, email) VALUES
+             ('gmail:me@example.com', 'gmail', 'me@example.com'),
+             ('icloud:me@icloud.com', 'imap', 'me@icloud.com')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes(account_id, path, role) VALUES
+             ('gmail:me@example.com', '[Gmail]/All Mail', 'all'),
+             ('icloud:me@icloud.com', 'INBOX', 'inbox')",
+            [],
+        )
+        .unwrap();
+
+        // Corrupted Gmail Inbox messages (double-escaped \\Inbox, \\Important, UTF-7 labels)
+        conn.execute(
+            "INSERT INTO messages(account_id, mailbox, uid, remote_id, thread_key, subject, from_json, to_json, date, flags_json, labels_json, in_inbox, unread)
+             VALUES
+             ('gmail:me@example.com', '[Gmail]/All Mail', 1, 'gm-1', 't-1', 'Double inbox', '{\"name\":\"Ada\",\"address\":\"ada@example.com\"}', '[]', 4000, '[]', '[\"\\\\\\\\Inbox\"]', 0, 1),
+             ('gmail:me@example.com', '[Gmail]/All Mail', 2, 'gm-2', 't-2', 'Important + UTF-7', '{\"name\":\"Grace\",\"address\":\"grace@example.com\"}', '[]', 3000, '[]', '[\"\\\\\\\\Important\",\"\\\\\\\\Inbox\",\"Ads &- newsletters\",\"Caf&AOk-\"]', 0, 1),
+             ('gmail:me@example.com', '[Gmail]/All Mail', 3, 'gm-3', 't-3', 'Archived UTF-7', '{\"name\":\"Bob\",\"address\":\"bob@example.com\"}', '[]', 2000, '[]', '[\"Ads &- newsletters\"]', 0, 0),
+             ('gmail:me@example.com', '[Gmail]/All Mail', 4, 'gm-4', 't-4', 'Already clean', '{\"name\":\"Cara\",\"address\":\"cara@example.com\"}', '[]', 1000, '[]', '[\"\\\\Inbox\",\"Ads & newsletters\"]', 1, 1),
+             ('icloud:me@icloud.com', 'INBOX', 1, 'INBOX:1', 'ic-1', 'iCloud folder', '{\"name\":\"Dan\",\"address\":\"dan@example.com\"}', '[]', 500, '[]', '[\"Ads &- newsletters\"]', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads(account_id, thread_key, subject, from_label, last_date, snippet, unread, count, in_inbox, labels_json)
+             VALUES
+             ('gmail:me@example.com', 't-1', 'Double inbox', 'Ada', 4000, '', 1, 1, 0, '[]'),
+             ('gmail:me@example.com', 't-2', 'Important + UTF-7', 'Grace', 3000, '', 1, 1, 0, '[\"Ads &- newsletters\",\"Caf&AOk-\"]'),
+             ('gmail:me@example.com', 't-3', 'Archived UTF-7', 'Bob', 2000, '', 0, 1, 0, '[\"Ads &- newsletters\"]'),
+             ('gmail:me@example.com', 't-4', 'Already clean', 'Cara', 1000, '', 1, 1, 1, '[\"Ads & newsletters\"]'),
+             ('icloud:me@icloud.com', 'ic-1', 'iCloud folder', 'Dan', 500, '', 1, 1, 1, '[\"Ads &- newsletters\"]')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(db.path()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 21);
+
+    let inbox = store.unified_inbox(20).unwrap();
+    let keys: Vec<&str> = inbox.iter().map(|t| t.thread_key.as_str()).collect();
+    assert_eq!(keys, vec!["t-1", "t-2", "t-4", "ic-1"]);
+
+    let t2 = inbox.iter().find(|t| t.thread_key == "t-2").unwrap();
+    assert_eq!(
+        t2.tags.labels,
+        vec!["Ads & newsletters".to_string(), "Café".to_string()]
+    );
+
+    store
+        .with_reader(|conn| {
+            let m1_labels: String = conn.query_row(
+                "SELECT labels_json FROM messages WHERE account_id = 'gmail:me@example.com' AND uid = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(m1_labels, r#"["\\Inbox"]"#);
+
+            let t3_labels: String = conn.query_row(
+                "SELECT labels_json FROM threads WHERE account_id = 'gmail:me@example.com' AND thread_key = 't-3'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(t3_labels, r#"["Ads & newsletters"]"#);
+
+            // Non-Gmail account row must not be touched by Gmail label repair.
+            let ic_labels: String = conn.query_row(
+                "SELECT labels_json FROM messages WHERE account_id = 'icloud:me@icloud.com' AND uid = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ic_labels, r#"["Ads &- newsletters"]"#);
+            Ok(())
+        })
+        .unwrap();
+
+    store.close().unwrap();
 }

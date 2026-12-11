@@ -732,3 +732,139 @@ fn decode_uri_component(input: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
+
+/// Decodes a raw `X-GM-LABELS` token returned by `imap-proto`.
+///
+/// `imap-proto`'s `quoted_utf8` strips outer double quotes from RFC 3501 quoted strings
+/// without unescaping `\\` / `\"`, and Gmail sends user labels in modified IMAP UTF-7
+/// (e.g. `"\\\\Inbox"` -> `"\\Inbox"` after unescaping, `"Ads &- newsletters"` -> `"Ads & newsletters"`).
+pub fn decode_gmail_label(raw: &str) -> String {
+    let unescaped = unescape_imap_quoted(raw);
+    if unescaped.starts_with('\\') {
+        unescaped
+    } else {
+        decode_imap_utf7_lossless(&unescaped)
+    }
+}
+
+fn unescape_imap_quoted(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some(&'\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some(&'"') => {
+                    chars.next();
+                    out.push('"');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_imap_utf7_lossless(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    use base64::Engine as _;
+
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&s[last..i]);
+        if i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            out.push('&');
+            i += 2;
+            last = i;
+            continue;
+        }
+        if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'-') {
+            let encoded = &s[i + 1..i + 1 + rel_end];
+            if !encoded.is_empty()
+                && encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b',')
+            {
+                let mut b64 = encoded.replace(',', "/");
+                while !b64.len().is_multiple_of(4) {
+                    b64.push('=');
+                }
+                if let Ok(raw_utf16) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                    && !raw_utf16.is_empty()
+                    && raw_utf16.len().is_multiple_of(2)
+                {
+                    let (chunks, _) = raw_utf16.as_chunks::<2>();
+                    let units: Vec<u16> = chunks.iter().map(|&c| u16::from_be_bytes(c)).collect();
+                    if let Ok(decoded) = String::from_utf16(&units) {
+                        out.push_str(&decoded);
+                        i = i + 1 + rel_end + 1;
+                        last = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('&');
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_gmail_label_handles_quoted_system_labels_and_utf7() {
+        // Double-escaped system labels as returned by imap-proto quoted_utf8
+        assert_eq!(decode_gmail_label(r"\\Inbox"), r"\Inbox");
+        assert_eq!(decode_gmail_label(r"\\Important"), r"\Important");
+        assert_eq!(decode_gmail_label(r"\\Sent"), r"\Sent");
+        assert_eq!(decode_gmail_label(r"\\Starred"), r"\Starred");
+
+        // Already-unquoted system labels remain unchanged (idempotent)
+        assert_eq!(decode_gmail_label(r"\Inbox"), r"\Inbox");
+        assert_eq!(decode_gmail_label(r"\Important"), r"\Important");
+
+        // Escaped quotes in user labels
+        assert_eq!(decode_gmail_label(r#"Foo \"Bar\""#), r#"Foo "Bar""#);
+
+        // Modified IMAP UTF-7 user labels
+        assert_eq!(
+            decode_gmail_label("Ads &- newsletters"),
+            "Ads & newsletters"
+        );
+        assert_eq!(decode_gmail_label("Caf&AOk-"), "Café");
+        assert_eq!(
+            decode_gmail_label("&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"),
+            "Отправленные"
+        );
+
+        // Idempotent on already-decoded or malformed & sequences (no panics)
+        assert_eq!(decode_gmail_label("Ads & newsletters"), "Ads & newsletters");
+        assert_eq!(decode_gmail_label("R&D - Q4"), "R&D - Q4");
+        assert_eq!(decode_gmail_label("AT&T"), "AT&T");
+        assert_eq!(decode_gmail_label("&invalid!base64-"), "&invalid!base64-");
+        assert_eq!(decode_gmail_label("&A-"), "&A-");
+    }
+}
