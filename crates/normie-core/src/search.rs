@@ -58,7 +58,8 @@ impl ParsedSearchQuery {
     pub fn to_fts_query(&self) -> Option<String> {
         let mut parts = Vec::with_capacity(self.terms.len());
         for term in &self.terms {
-            let trimmed = term.text.trim();
+            let cleaned = term.text.replace('\0', "");
+            let trimmed = cleaned.trim();
             if !has_alnum(trimmed) {
                 continue;
             }
