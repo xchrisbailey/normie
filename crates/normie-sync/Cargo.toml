@@ -28,3 +28,6 @@ tokio-rustls.workspace = true
 url.workspace = true
 utf7-imap.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tear-pbt.workspace = true

@@ -10,3 +10,6 @@ bench/.fixtures/
 
 # Fake-mailbox runs (--fake) keep their data here, away from the real app.
 .normie-fake/
+
+# tear-pbt failure replay logs.
+.tear-failures/

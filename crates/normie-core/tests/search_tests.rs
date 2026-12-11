@@ -333,3 +333,19 @@ Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
         "thr-g2"
     );
 }
+
+#[test]
+fn fts_query_strips_embedded_nul_bytes_so_sqlite_never_errors() {
+    assert_eq!(fts_query("\0"), None);
+    assert_eq!(fts_query("a\0"), Some("\"a\"*".to_string()));
+    assert_eq!(
+        fts_query("from:\"ada\0\""),
+        Some("sender : \"ada\"".to_string())
+    );
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let rows = store.search("a\0", None, 50).unwrap();
+    assert!(rows.is_empty());
+    store.close().unwrap();
+}
