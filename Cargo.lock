@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "normie-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "normie-bench"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "normie-app",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "normie-bundle"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hex",
  "resvg",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "normie-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "normie-sync"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-imap",
  "async-trait",
