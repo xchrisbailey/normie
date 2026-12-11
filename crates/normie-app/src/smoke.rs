@@ -838,8 +838,16 @@ pub fn run_smoke_suite() -> Result<(), String> {
         ));
     }
 
-    // Verify marking selected Thread Done removes it from UI and persists in SQLite.
+    // Verify marking selected Thread Done removes it from UI immediately (no multi-frame slide lag)
+    // and persists in SQLite.
     let count_before = rt.state.rows.len();
+    let removed_row_key = format!("row-{second_account_id}-{second_thread_key}");
+    let next_row_key = rt
+        .state
+        .rows
+        .get(2)
+        .map(|r| format!("row-{}-{}", r.account_id, r.thread_key));
+    let removed_y = rt.find(&removed_row_key).map(|p| p.1);
     send_text(&mut rt, "e");
     if rt.state.rows.len() != count_before - 1 {
         return Err("pressing 'e' must remove the Done thread from Unified Inbox".to_string());
@@ -851,6 +859,14 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .any(|r| r.account_id == second_account_id && r.thread_key == second_thread_key)
     {
         return Err("Done thread still present in NormieApp state".to_string());
+    }
+    if let (Some(target_y), Some(next_key)) = (removed_y, next_row_key.as_deref()) {
+        let settled_y = rt.find(next_key).map(|p| p.1);
+        if settled_y.is_none_or(|y| (y - target_y).abs() > 1.0) {
+            return Err(format!(
+                "pressing 'e' must settle the following row into place immediately: expected y≈{target_y:.1}, got {settled_y:?}"
+            ));
+        }
     }
 
     // Verify Star (`s`), Read/Unread (`u`), Mute (`m`), Delete (`#`), Undo (`z`), and rollback toast visibility.

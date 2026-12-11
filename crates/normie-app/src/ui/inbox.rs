@@ -145,6 +145,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .label("Unified Inbox")
             .w_full()
             .growth(GrowthSpec::default())
+            .instant_changes()
             .virtual_rows(
                 count,
                 row_height,
