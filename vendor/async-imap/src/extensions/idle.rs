@@ -66,6 +66,7 @@ pub struct IdleStream<'a, St> {
 
 impl<St: Unpin> Unpin for IdleStream<'_, St> {}
 
+#[allow(deprecated)]
 impl<'a, St: Stream + Unpin> IdleStream<'a, St> {
     unsafe_pinned!(stream: &'a mut St);
 
@@ -109,6 +110,7 @@ impl<T: Read + Write + Unpin + fmt::Debug> AsMut<T> for Handle<T> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
     unsafe_pinned!(session: Session<T>);
 

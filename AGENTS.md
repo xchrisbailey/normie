@@ -6,7 +6,7 @@ Issues are tracked in GitHub Issues for xchrisbailey/normie, through the `gh` CL
 
 ### Triage labels
 
-Uses the default label names: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
+Uses the default label names: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix.
 
 ### Domain docs
 
@@ -24,7 +24,11 @@ Every push (`.githooks/pre-push`) and CI (`.github/workflows/verify.yml`, macOS)
 
 New UI gets coverage in `crates/normie-app/src/smoke.rs` (driven through `rune::HeadlessRuntime`); a bug fix's check fails on the old code first. Run `cargo run -p normie-app -- --webview-selftest` when touching the `WKWebView` Reader, `cargo run --release -p normie-bench` when touching the key path, memory, or startup, and `cargo run -p normie-app -- --fake` for looking at UI by hand.
 
-`cargo test --workspace` includes `tear-pbt` property tests (`normie-core`, `normie-sync`) and `tear-host` model-based tests (`crates/normie-tear`); with the `tear` CLI installed, `tear test crates/normie-tear/Cargo.toml` can also be used for interactive recording/replay (`tear view`, `--replay`, `--plant-bug`).
+Adding or debugging tear property/model tests: see `crates/normie-tear/README.md`.
+
+### Releases
+
+Releasing or bumping version: see `docs/agents/release.md`.
 
 ### Architecture (v0.2.0)
 

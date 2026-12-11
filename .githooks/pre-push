@@ -2,6 +2,31 @@
 # Nothing reaches GitHub without the checks passing.
 set -e
 
+# Skip local checks when pushing release tags that already sit on origin/main.
+if [ ! -t 0 ]; then
+  saw_ref=0
+  all_verified_tags=1
+  while read -r local_ref local_oid _remote_ref _remote_oid; do
+    [ -n "$local_ref" ] || continue
+    saw_ref=1
+    case "$local_ref" in
+      refs/tags/*)
+        case "$local_oid" in
+          ""|0000000000000000000000000000000000000000) all_verified_tags=0 ;;
+          *) git merge-base --is-ancestor "$local_oid" origin/main 2>/dev/null || all_verified_tags=0 ;;
+        esac
+        ;;
+      *)
+        all_verified_tags=0
+        ;;
+    esac
+  done
+  if [ "$saw_ref" -eq 1 ] && [ "$all_verified_tags" -eq 1 ]; then
+    echo "[pre-push] skipping checks for tag(s) already on origin/main"
+    exit 0
+  fi
+fi
+
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
