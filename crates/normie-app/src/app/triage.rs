@@ -66,12 +66,19 @@ impl NormieApp {
                 if let Some(slot) = self.all_rows.iter_mut().find(|r| r.key == row.key) {
                     *slot = next_row;
                 }
+                self.recompute_visible_rows();
             }
             None => {
                 self.all_rows.retain(|r| r.key != row.key);
+                self.rows.retain(|r| r.key != row.key);
+                if self.rows.is_empty() {
+                    self.selected = 0;
+                } else if self.selected >= self.rows.len() {
+                    self.selected = self.rows.len() - 1;
+                }
+                self.sync_tray();
             }
         }
-        self.recompute_visible_rows();
         let left_view = was_removed || !self.rows.iter().any(|r| r.key == row.key);
 
         let change_ids = match self.store.record_action(
@@ -113,6 +120,8 @@ impl NormieApp {
                 }
                 return true;
             }
+            self.prefetcher
+                .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
             if let Some(tx) = tx
                 && let Some(next_row) = self.selected_row()
             {

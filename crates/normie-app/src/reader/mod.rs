@@ -509,6 +509,7 @@ pub struct ReaderHost {
     pub native_view: NativeView,
     bridge: RefCell<Option<webview::WebViewBridge>>,
     loaded: RefCell<Option<LoadedKey>>,
+    last_html_key: RefCell<Option<LoadedKey>>,
     last_html: RefCell<Option<String>>,
     app_handle: RefCell<Option<AppHandle<NormieApp>>>,
 }
@@ -520,6 +521,7 @@ impl ReaderHost {
             native_view: NativeView::new(),
             bridge: RefCell::new(None),
             loaded: RefCell::new(None),
+            last_html_key: RefCell::new(None),
             last_html: RefCell::new(None),
             app_handle: RefCell::new(None),
         }
@@ -539,10 +541,27 @@ impl ReaderHost {
         let Some(doc) = open.doc.as_ref() else {
             return;
         };
-        let (html, csp_remote) = build_reader_html(doc, &open.session_allowed_messages, palette);
-        *self.last_html.borrow_mut() = Some(html.clone());
+        let csp_remote = doc.allows_any_remote_images(&open.session_allowed_messages);
+        let desired = LoadedKey {
+            thread_key: open.key.clone(),
+            revision: open.render_revision,
+            csp_remote,
+            dark: palette.is_dark,
+        };
+        let in_window = self.native_view.in_window();
+        let needs_html = self.last_html_key.borrow().as_ref() != Some(&desired);
+        let needs_load = in_window && self.loaded.borrow().as_ref() != Some(&desired);
+        if !needs_html && !needs_load {
+            return;
+        }
 
-        if !self.native_view.in_window() {
+        if needs_html {
+            let (html, _) = build_reader_html(doc, &open.session_allowed_messages, palette);
+            *self.last_html.borrow_mut() = Some(html);
+            *self.last_html_key.borrow_mut() = Some(desired.clone());
+        }
+
+        if !in_window {
             // Headless mode or window not yet presented: skip WKWebView creation cleanly.
             return;
         }
@@ -554,16 +573,11 @@ impl ReaderHost {
             }
         }
 
-        let desired = LoadedKey {
-            thread_key: open.key.clone(),
-            revision: open.render_revision,
-            csp_remote,
-            dark: palette.is_dark,
-        };
-        if self.loaded.borrow().as_ref() != Some(&desired)
+        if needs_load
             && let Some(bridge) = self.bridge.borrow().as_ref()
+            && let Some(html) = self.last_html.borrow().as_deref()
         {
-            bridge.load_html(&html);
+            bridge.load_html(html);
             *self.loaded.borrow_mut() = Some(desired);
         }
     }
@@ -590,6 +604,7 @@ impl ReaderHost {
     /// Clears the loaded snapshot marker so re-opening reloads cleanly.
     pub fn clear_loaded(&self) {
         *self.loaded.borrow_mut() = None;
+        *self.last_html_key.borrow_mut() = None;
     }
 }
 
