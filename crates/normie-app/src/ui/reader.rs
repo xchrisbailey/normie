@@ -6,7 +6,7 @@ use crate::reader::OpenReader;
 use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::ToastKind;
 use crate::ui::{icons, sync_badge};
-use rune::{Color, Cursor, El, Family, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, El, Family, TextStyle, Tx, col, el, row, text};
 
 /// Builds the Reader element tree centered at the configured zen column width.
 pub fn view(
@@ -53,7 +53,7 @@ pub fn view(
             .radius(6.0)
             .fill(if active { palette.sel } else { palette.well })
             .border(1.0, if active { palette.accent } else { palette.line })
-            .on_press_tx(move |app: &mut NormieApp, tx| {
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                 dispatch_command(app, cmd_id, Some(tx));
             });
         if let Some(icon_def) = svg {
@@ -96,7 +96,7 @@ pub fn view(
                         .center_y()
                         .radius(6.0)
                         .fill(Color::TRANSPARENT)
-                        .on_press_tx(|app: &mut NormieApp, tx| {
+                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                             dispatch_command(app, "reader.close", Some(tx));
                         })
                         .child(icons::svg_icon(&icons::BACK_ICON, 16.0, palette.fg2))
@@ -273,7 +273,7 @@ pub fn view(
                 .radius(5.0)
                 .fill(palette.sel)
                 .border(1.0, palette.line2)
-                .on_press_tx(move |app: &mut NormieApp, tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     dispatch_command(app, cmd_id, Some(tx));
                 })
                 .child(text(caption).font(label_style).color(palette.fg))

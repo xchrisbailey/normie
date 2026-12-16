@@ -123,7 +123,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .on_input_change(|app: &mut NormieApp, _tx| {
             app.run_local_search();
         })
-        .on_submit(|app: &mut NormieApp, tx| {
+        .on_submit(|app: &mut NormieApp, tx: &mut Tx| {
             app.open_selected_search_result(Some(tx));
         })
         .on_input_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
@@ -195,7 +195,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     .radius(6.0)
                     .fill(palette.well)
                     .border(1.0, palette.line2)
-                    .on_press_tx(|app: &mut NormieApp, tx| {
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                         app.trigger_server_search(Some(tx));
                     })
                     .child(
@@ -274,7 +274,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_tx(move |app: &mut NormieApp, tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     app.open_search_result_at(i, Some(tx));
                 })
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
@@ -342,7 +342,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .radius(12.0)
         .fill(palette.paper)
         .border(1.0, palette.line2)
-        .modal_tx(true, |app: &mut NormieApp, tx| {
+        .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_search(Some(tx));
         })
         .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {

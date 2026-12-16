@@ -40,7 +40,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .size(28.0, 28.0)
             .center()
             .radius(6.0)
-            .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                 dispatch_command(app, cmd_id, Some(tx));
             })
             .child(icons::svg_icon(svg, 18.0, palette.fg3))
@@ -192,7 +192,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                         .cursor(Cursor::Pointer)
                         .center_y()
                         .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
-                        .on_press_tx(move |app: &mut NormieApp, tx| {
+                        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                             app.open_thread_at(i, Some(tx));
                         })
                         .child(
@@ -379,7 +379,7 @@ fn needs_sign_in_banner(
             .justify_between()
             .fill(palette.sel)
             .border(1.0, palette.accent)
-            .on_press_tx(move |app: &mut NormieApp, tx| {
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                 app.retry_sign_in(&acct_id, Some(tx));
             })
             .child(left)

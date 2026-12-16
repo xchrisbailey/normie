@@ -71,7 +71,7 @@ impl CredentialStore for RuneCredentialStore {
     }
 
     fn delete(&self, service: &str) -> Result<(), CredentialStoreError> {
-        self.inner.delete(service).map_err(map_error)
+        self.inner.delete(service).map(|_| ()).map_err(map_error)
     }
 }
 

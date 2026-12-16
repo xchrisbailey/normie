@@ -551,7 +551,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .py(6.0)
                 .radius(6.0)
                 .fill(palette.accent)
-                .on_press_tx(|app: &mut NormieApp, tx| {
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                     if app.add_account.busy {
                         return;
                     }

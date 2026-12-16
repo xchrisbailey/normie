@@ -191,7 +191,7 @@ pub fn tab_bar(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette
                         Color::TRANSPARENT
                     },
                 )
-                .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     app.open_split(&split_id, Some(tx));
                 })
                 .child(tab_face(
@@ -301,7 +301,7 @@ pub fn more_menu(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) 
                 .radius(6.0)
                 .justify_between()
                 .center_y()
-                .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     app.open_split(&split_id, Some(tx));
                 })
                 .child(tab_face(
@@ -418,7 +418,7 @@ fn account_pill(
         .radius(6.0)
         .fill(if active { palette.sel } else { palette.well })
         .border(1.0, if active { palette.line2 } else { palette.line })
-        .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
             app.set_account_filter(target_account.clone(), Some(tx));
         })
         .child(
