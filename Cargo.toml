@@ -36,8 +36,8 @@ mail-send = { version = "0.7.0", default-features = false, features = ["ring", "
 pbkdf2 = "0.13"
 pulldown-cmark = "0.13.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }
 rusqlite = { version = "0.35", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
@@ -60,15 +60,6 @@ zeroize = "1.9"
 
 [patch.crates-io]
 async-imap = { path = "vendor/async-imap" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3b22dcb52ce08243f6ebfe9daf6d42ba695efd27" }
 
 [profile.dev]
 debug = "line-tables-only"

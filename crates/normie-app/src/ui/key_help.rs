@@ -80,7 +80,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .radius(5.0)
                 .fill(palette.well)
                 .border(1.0, palette.line)
-                .on_press_tx(|app: &mut NormieApp, tx| {
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                     app.close_overlays(Some(tx));
                 })
                 .child(text("Esc").font(kbd_style).color(palette.fg2)),
@@ -100,7 +100,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .border(1.0, palette.line2)
         .focusable(true)
         .autofocus()
-        .modal_tx(true, |app: &mut NormieApp, tx| {
+        .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_overlays(Some(tx));
         })
         .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {

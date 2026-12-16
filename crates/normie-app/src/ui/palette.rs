@@ -152,7 +152,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .on_input_change(|app: &mut NormieApp, _tx| {
             app.palette.selected = 0;
         })
-        .on_submit(|app: &mut NormieApp, tx| {
+        .on_submit(|app: &mut NormieApp, tx: &mut Tx| {
             execute_selected(app, Some(tx));
         })
         .on_input_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
@@ -197,7 +197,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_tx(move |app: &mut NormieApp, tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     run_palette_item(app, &action_id, Some(tx));
                 })
                 .child(
@@ -230,7 +230,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .radius(12.0)
         .fill(palette.paper)
         .border(1.0, palette.line2)
-        .modal_tx(true, |app: &mut NormieApp, tx| {
+        .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_overlays(Some(tx));
         })
         .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {

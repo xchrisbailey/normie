@@ -163,7 +163,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .py(3.0)
                 .radius(4.0)
                 .fill(palette.well)
-                .on_press_tx(|app: &mut NormieApp, tx| {
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                     app.close_when_picker(Some(tx));
                 })
                 .child(text("Esc").font(mono_style).color(palette.fg2)),
@@ -191,7 +191,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             app.when_picker.selected = 0;
             app.when_picker.now_ms = normie_core::current_epoch_ms();
         })
-        .on_submit(|app: &mut NormieApp, tx| {
+        .on_submit(|app: &mut NormieApp, tx: &mut Tx| {
             app.confirm_when_picker(Some(tx));
         })
         .on_input_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
@@ -243,7 +243,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_tx(move |app: &mut NormieApp, tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     app.pick_when_picker(at_ms, Some(tx));
                 })
                 .child(
@@ -266,7 +266,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .radius(12.0)
         .fill(palette.paper)
         .border(1.0, palette.line2)
-        .modal_tx(true, |app: &mut NormieApp, tx| {
+        .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_when_picker(Some(tx));
         })
         .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {

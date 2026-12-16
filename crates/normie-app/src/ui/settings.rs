@@ -373,7 +373,7 @@ fn accounts_tab(
                             .radius(6.0)
                             .fill(palette.sel)
                             .border(1.0, palette.accent)
-                            .on_press_tx(move |app: &mut NormieApp, tx| {
+                            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                                 app.retry_sign_in(&id_reauth, Some(tx));
                             })
                             .child(text("Sign in again").font(note_style).color(palette.accent)),
@@ -1034,7 +1034,7 @@ fn general_tab(
                 palette.line
             },
         )
-        .on_press_tx(move |app: &mut NormieApp, tx| {
+        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
             if is_install {
                 app.install_or_download_update(Some(tx));
             } else {
@@ -1168,7 +1168,7 @@ fn action_pill_tx(
                 .color(if enabled { palette.fg } else { palette.fg3 }),
         );
     if enabled {
-        btn = btn.on_press_tx(on_press);
+        btn = btn.on_press(on_press);
     }
     btn
 }
@@ -1611,7 +1611,7 @@ fn splits_tab(
             .py(7.0)
             .radius(6.0)
             .fill(palette.accent)
-            .on_press_tx(|app: &mut NormieApp, tx| {
+            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                 let res = app.split_editor.to_entry().and_then(|entry| {
                     if let Some(orig) = app.split_editor.editing_id.clone() {
                         app.update_split(&orig, entry)
@@ -2009,7 +2009,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
                         Color::TRANSPARENT
                     },
                 )
-                .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     cb(app, tx, value);
                 })
                 .child(text(label).font(label_style).color(if selected {
@@ -2066,7 +2066,7 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
                         Color::TRANSPARENT
                     },
                 )
-                .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     let mut next = app.appearance.clone();
                     next.size = size;
                     app.set_appearance(next, Some(tx));
@@ -2105,7 +2105,7 @@ fn switch_control(
         } else {
             palette.line2
         })
-        .on_press_tx(on_toggle)
+        .on_press(on_toggle)
         .child(
             el().ml(thumb_offset)
                 .size(16.0, 16.0)
@@ -2171,7 +2171,7 @@ fn theme_tile(
         } else {
             Color::TRANSPARENT
         })
-        .on_press_tx(move |app: &mut NormieApp, tx: &mut Tx| {
+        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
             app.choose_theme(&id, app.color_mode, system_dark, Some(tx));
         })
         .child(preview)

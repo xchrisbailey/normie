@@ -3,7 +3,7 @@
 use crate::app::NormieApp;
 use crate::ui::theme::ThemePalette;
 use crate::updater::UpdateState;
-use rune::{Cursor, El, Family, TextStyle, el, row, text};
+use rune::{Cursor, El, Family, TextStyle, Tx, el, row, text};
 
 /// Renders the quiet `UpdateState` badge or status note for the inbox header.
 ///
@@ -82,7 +82,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
                 .radius(6.0)
                 .fill(palette.sel)
                 .border(1.0, palette.accent)
-                .on_press_tx(|app: &mut NormieApp, tx| {
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                     app.install_or_download_update(Some(tx));
                 })
                 .child(text("Update").font(badge_style).color(palette.accent)),
@@ -98,7 +98,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
                 .radius(6.0)
                 .fill(palette.sel)
                 .border(1.0, palette.accent)
-                .on_press_tx(|app: &mut NormieApp, tx| {
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                     app.install_or_download_update(Some(tx));
                 })
                 .child(
