@@ -22,11 +22,16 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
     let row_height = state.appearance.row_height_px();
     let col_w = state.appearance.column_width_px();
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let is_compact = cx.window_size().0 < 600.0;
+    let side_pad = if is_compact { 12.0 } else { 24.0 };
     let top_drag_h = if cx.titlebar_inset() > 0.0 {
-        40.0
+        40.0_f32
     } else {
-        16.0
-    };
+        16.0_f32
+    }
+    .max(safe_top);
 
     let count = state.rows.len();
     let tool_btn = |key: &'static str,
@@ -307,7 +312,9 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         .key("root")
         .w_full()
         .h_full()
-        .px(24.0)
+        .pl(side_pad + safe_left)
+        .pr(side_pad + safe_right)
+        .pb(bottom_pad)
         .items_center()
         .fill(palette.ground)
         .child(header);

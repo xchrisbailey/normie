@@ -2206,6 +2206,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     verify_account_onboarding_and_removal_smoke()?;
     verify_desktop_shell_smoke()?;
+    verify_mobile_inbox_smoke()?;
 
     Ok(())
 }
@@ -2613,5 +2614,93 @@ fn verify_account_onboarding_and_removal_smoke() -> Result<(), String> {
     }
 
     smtp_stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Verifies the `Unified Inbox` renders seeded fake `Thread`s at iPhone 393×852 @3x
+/// dimensions while respecting `Cx::safe_area()` top/bottom insets without overflow.
+pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile smoke store: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile smoke NormieApp")
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    if rt.state.rows.len() < 10 {
+        return Err(format!(
+            "expected >= 10 seeded fake threads on mobile, got {}",
+            rt.state.rows.len()
+        ));
+    }
+
+    if rt.find("top-bar").is_none()
+        || rt.find("inbox-scroll").is_none()
+        || rt.find("inbox-rows").is_none()
+    {
+        return Err("missing top-bar, inbox-scroll, or inbox-rows at 393x852".to_string());
+    }
+
+    let first = &rt.state.rows[0];
+    let first_key = format!("row-{}-{}", first.account_id, first.thread_key);
+    let (first_rect, _) = rt
+        .presented(&first_key)
+        .ok_or_else(|| format!("missing presented rect for first fake thread {first_key}"))?;
+    if first_rect[1] < safe_area[0] || first_rect[1] + first_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "first thread row {first_key} rect {:?} violates vertical safe area [59..818]",
+            first_rect
+        ));
+    }
+
+    let (top_inner_rect, _) = rt
+        .presented("top-bar-inner")
+        .ok_or_else(|| "missing presented rect for top-bar-inner".to_string())?;
+    if top_inner_rect[1] < safe_area[0] {
+        return Err(format!(
+            "top-bar-inner y={} overlaps top safe area {}",
+            top_inner_rect[1], safe_area[0]
+        ));
+    }
+
+    let (scroll_rect, _) = rt
+        .presented("inbox-scroll")
+        .ok_or_else(|| "missing presented rect for inbox-scroll".to_string())?;
+    if scroll_rect[1] + scroll_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "inbox-scroll bottom={} overlaps bottom safe area {}",
+            scroll_rect[1] + scroll_rect[3],
+            852.0 - safe_area[2]
+        ));
+    }
+
+    let warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        // `split-measure-row` is an intentionally offscreen, unclipped measurement strip.
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected layout overflow warnings at 393x852: {warnings:?}"
+        ));
+    }
+
     Ok(())
 }

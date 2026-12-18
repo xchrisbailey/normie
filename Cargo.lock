@@ -1597,6 +1597,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "normie-ios"
+version = "0.2.6"
+dependencies = [
+ "normie-app",
+ "normie-core",
+ "normie-sync",
+ "rune",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "normie-sync"
 version = "0.2.6"
 dependencies = [
