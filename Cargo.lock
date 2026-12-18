@@ -1605,6 +1605,7 @@ dependencies = [
  "normie-core",
  "normie-sync",
  "rune",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

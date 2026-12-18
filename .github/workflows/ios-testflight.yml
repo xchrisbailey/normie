@@ -1,0 +1,193 @@
+name: ios-testflight
+
+# Archives Normie for iOS using a stored Apple Distribution certificate and
+# App Store Connect provisioning profile (manual signing only; never mints
+# ephemeral cloud certificates) and uploads the IPA to TestFlight.
+on:
+  push:
+    tags: ['ios-v*']
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Optional CFBundleVersion override (defaults to github.run_number)'
+        required: false
+        type: string
+      upload_to_testflight:
+        description: 'Upload exported IPA to TestFlight via App Store Connect'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read workspace version and build number
+        id: meta
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          version=$(grep '^version = ' Cargo.toml | head -n1 | sed -E 's/version = "(.*)"/\1/')
+          build_number="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+
+      - name: Verify iOS tag matches Cargo.toml workspace version
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#ios-v}"
+          tag_base="${tag_version%%[-+]*}"
+          if [ "$tag_base" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version ${{ steps.meta.outputs.version }}"
+            exit 1
+          fi
+
+      - name: Validate required TestFlight secrets
+        env:
+          IOS_CSC_LINK: ${{ secrets.IOS_CSC_LINK }}
+          IOS_CSC_KEY_PASSWORD: ${{ secrets.IOS_CSC_KEY_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=0
+          for var in IOS_CSC_LINK IOS_CSC_KEY_PASSWORD IOS_PROVISIONING_PROFILE APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+
+      - name: Build device NormieCore.xcframework (Release)
+        run: ./scripts/ios-build-xcframework.sh --target device --release
+
+      - name: Import stored Apple Distribution certificate into ephemeral keychain
+        env:
+          IOS_CSC_LINK: ${{ secrets.IOS_CSC_LINK }}
+          IOS_CSC_KEY_PASSWORD: ${{ secrets.IOS_CSC_KEY_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/normie-ios-signing.keychain-db"
+          keychain_pass=$(uuidgen)
+          p12="$RUNNER_TEMP/ios-dist.p12"
+          echo "$IOS_CSC_LINK" | base64 --decode > "$p12"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security import "$p12" -k "$keychain" -P "$IOS_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain"
+          rm -f "$p12"
+
+          if ! security find-identity -v -p codesigning "$keychain" | grep -q "Apple Distribution"; then
+            echo "::error::Imported P12 does not contain an Apple Distribution signing identity"
+            exit 1
+          fi
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Install stored provisioning profile and prepare ExportOptions.plist
+        id: profile
+        env:
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+        run: |
+          profiles_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+          raw_profile="$RUNNER_TEMP/normie.mobileprovision"
+          decoded_plist="$RUNNER_TEMP/normie-profile.plist"
+          echo "$IOS_PROVISIONING_PROFILE" | base64 --decode > "$raw_profile"
+
+          security cms -D -i "$raw_profile" > "$decoded_plist"
+          profile_uuid=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$decoded_plist")
+          profile_name=$(/usr/libexec/PlistBuddy -c "Print :Name" "$decoded_plist")
+          team_id=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$decoded_plist")
+
+          installed_profile="$profiles_dir/${profile_uuid}.mobileprovision"
+          cp "$raw_profile" "$installed_profile"
+          rm -f "$raw_profile" "$decoded_plist"
+
+          export_opts="$RUNNER_TEMP/ExportOptions.plist"
+          cp ios/ExportOptions.plist "$export_opts"
+          /usr/libexec/PlistBuddy -c "Set :teamID $team_id" "$export_opts"
+          /usr/libexec/PlistBuddy -c "Set :provisioningProfiles:dev.normie.app $profile_uuid" "$export_opts"
+
+          echo "uuid=$profile_uuid" >> "$GITHUB_OUTPUT"
+          echo "name=$profile_name" >> "$GITHUB_OUTPUT"
+          echo "team_id=$team_id" >> "$GITHUB_OUTPUT"
+          echo "INSTALLED_PROFILE=$installed_profile" >> "$GITHUB_ENV"
+          echo "EXPORT_OPTIONS_PLIST=$export_opts" >> "$GITHUB_ENV"
+
+      - name: Write App Store Connect API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        run: |
+          keys_dir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$keys_dir"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$keys_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          chmod 600 "$keys_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "API_PRIVATE_KEYS_DIR=$keys_dir" >> "$GITHUB_ENV"
+
+      - name: Archive Normie for iOS (manual signing)
+        env:
+          OAUTH_SCHEME: ${{ vars.IOS_GOOGLE_OAUTH_REVERSED_CLIENT_ID || 'com.googleusercontent.apps.normie-ios-placeholder' }}
+        run: |
+          xcodebuild archive \
+            -project ios/Normie/Normie.xcodeproj \
+            -scheme Normie \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/build/Normie.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            DEVELOPMENT_TEAM="${{ steps.profile.outputs.team_id }}" \
+            PROVISIONING_PROFILE_SPECIFIER="${{ steps.profile.outputs.uuid }}" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            GOOGLE_OAUTH_REVERSED_CLIENT_ID="$OAUTH_SCHEME" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN"
+
+      - name: Export signed IPA for TestFlight
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/build/Normie.xcarchive" \
+            -exportOptionsPlist "$EXPORT_OPTIONS_PLIST" \
+            -exportPath "$RUNNER_TEMP/build/export"
+
+      - name: Upload IPA to TestFlight
+        if: github.event_name != 'workflow_dispatch' || inputs.upload_to_testflight
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          ipa_path=$(find "$RUNNER_TEMP/build/export" -maxdepth 1 -name '*.ipa' | head -n1)
+          [ -n "$ipa_path" ] || { echo "::error::No .ipa produced by -exportArchive"; exit 1; }
+          xcrun altool --upload-app \
+            -f "$ipa_path" \
+            --type ios \
+            --api-key "$APPLE_API_KEY_ID" \
+            --api-issuer "$APPLE_API_ISSUER"
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -rf "${API_PRIVATE_KEYS_DIR:-}" "${INSTALLED_PROFILE:-}" "$RUNNER_TEMP/ios-dist.p12" "$RUNNER_TEMP/normie.mobileprovision" "$RUNNER_TEMP/ExportOptions.plist"
