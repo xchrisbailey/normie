@@ -5,10 +5,15 @@ pub mod keychain;
 
 use crate::keychain::IosKeychainCredentialStore;
 use normie_app::app::{NormieApp, ServerSearchCallback, app_spec};
-use normie_app::attachments::RawMessageFetcher;
+use normie_app::attachments::{IosAttachmentOps, RawMessageFetcher, register_ios_attachment_ops};
 use normie_app::commands::color_scheme_of;
 use normie_app::credentials::{StartupAccounts, load_startup_accounts};
-use normie_core::config::load_settings_or_default;
+use normie_app::reader::webview_ios::{
+    IosWebViewOps, dispatch_bridge_message, dispatch_edge_back, dispatch_open_url,
+    register_webview_ops,
+};
+use normie_app::reader::{LinkDecision, USER_BRIDGE_JS, classify_navigation_url};
+use normie_core::config::{ColorMode, load_settings_or_default};
 use normie_core::credentials::CredentialStore;
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
@@ -597,4 +602,189 @@ pub extern "C" fn normie_ios_set_network_offline(offline: bool) {
     if let Some(controller) = active_controller() {
         controller.set_network_offline(offline);
     }
+}
+
+/// Registers the Swift `WKWebView` bridge implementation used by Reader `NativeView`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_webview_ops(ops: IosWebViewOps) {
+    register_webview_ops(ops);
+}
+
+/// Registers the Swift attachment preview/share implementation (`QLPreviewController` / `UIActivityViewController`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_attachment_ops(ops: IosAttachmentOps) {
+    register_ios_attachment_ops(ops);
+}
+
+/// Returns a static NUL-terminated UTF-8 pointer to [`USER_BRIDGE_JS`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_reader_user_bridge_js() -> *const std::ffi::c_char {
+    static JS_CSTR: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    JS_CSTR
+        .get_or_init(|| {
+            std::ffi::CString::new(USER_BRIDGE_JS)
+                .expect("USER_BRIDGE_JS must not contain interior NUL")
+        })
+        .as_ptr()
+}
+
+/// Evaluates Normie's Reader link policy for `url_utf8`:
+/// `0 = AllowInitialAboutBlank`, `1 = OpenExternally`, `2 = BlockAndLog`.
+///
+/// # Safety
+/// `url_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_classify_url(
+    url_utf8: *const std::ffi::c_char,
+    is_initial_about_blank: bool,
+) -> i32 {
+    if url_utf8.is_null() {
+        return 2;
+    }
+    // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
+    let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_utf8) }.to_str() else {
+        return 2;
+    };
+    match classify_navigation_url(url, is_initial_about_blank) {
+        LinkDecision::AllowInitialAboutBlank => 0,
+        LinkDecision::OpenExternally => 1,
+        LinkDecision::BlockAndLog => 2,
+    }
+}
+
+/// Delivers a `WKScriptMessageHandler` (`normie`) JSON payload from Swift to Rust.
+///
+/// # Safety
+/// `json_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_webview_on_message(
+    ctx_id: u64,
+    json_utf8: *const std::ffi::c_char,
+) {
+    if json_utf8.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `json_utf8` is a valid NUL-terminated C string for this call.
+    if let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_utf8) }.to_str() {
+        dispatch_bridge_message(ctx_id, json);
+    }
+}
+
+/// Delivers an external link tap from Swift `WKNavigationDelegate` / `WKUIDelegate` to Rust.
+///
+/// # Safety
+/// `url_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_webview_on_open_url(
+    ctx_id: u64,
+    url_utf8: *const std::ffi::c_char,
+) {
+    if url_utf8.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
+    if let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_utf8) }.to_str() {
+        dispatch_open_url(ctx_id, url);
+    }
+}
+
+/// Delivers a left-edge swipe back gesture over `WKWebView` from Swift to Rust.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_webview_on_edge_back(ctx_id: u64) {
+    dispatch_edge_back(ctx_id);
+}
+
+/// Simulator selftest helper: opens the first Inbox `Thread` in the Reader.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_open_first_thread() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, tx| {
+        let _ = app.open_thread_at(0, Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: closes the active Reader.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_close_reader() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, tx| {
+        app.close_reader(Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: unlocks remote images for the open `Thread`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_load_images() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, _| {
+        let _ = app.load_reader_images(false);
+    });
+    true
+}
+
+/// Simulator selftest helper: switches `Theme` and `ColorMode`.
+///
+/// # Safety
+/// `theme_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_selftest_set_theme(
+    theme_utf8: *const std::ffi::c_char,
+    dark: bool,
+) -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    if theme_utf8.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `theme_utf8` is a valid NUL-terminated C string for this call.
+    let Ok(theme) = unsafe { std::ffi::CStr::from_ptr(theme_utf8) }.to_str() else {
+        return false;
+    };
+    let theme_owned = theme.to_string();
+    let mode = if dark {
+        ColorMode::Dark
+    } else {
+        ColorMode::Light
+    };
+    controller.app_handle.update(move |app, tx| {
+        app.choose_theme(&theme_owned, mode, dark, Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: opens or closes the mobile Reader `More` sheet.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_set_more_sheet(open: bool) -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(move |app, tx| {
+        if open {
+            app.open_reader_more(Some(tx));
+        } else {
+            app.close_reader_more(Some(tx));
+        }
+    });
+    true
 }

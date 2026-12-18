@@ -397,3 +397,259 @@ fn reader_images_bar_fits_buttons_within_standard_and_narrow_columns() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reader_html_includes_mobile_viewport_allowing_pinch_zoom_and_mobile_css() {
+    let doc = PreparedThread::from_messages(
+        "fake:me@example.com",
+        "t-vp",
+        "Viewport",
+        vec![ThreadMessage {
+            id: 9,
+            from: Some(Address {
+                name: Some("Ada".to_string()),
+                address: "ada@example.com".to_string(),
+            }),
+            to: vec![Address {
+                name: None,
+                address: "me@example.com".to_string(),
+            }],
+            date: 1_700_000_000_000,
+            subject: "Viewport".to_string(),
+            text: None,
+            html: Some("<p>Mobile body</p>".to_string()),
+            images_allowed: false,
+            attachments: Vec::new(),
+        }],
+    );
+
+    let (html, _) = build_reader_html(&doc, &HashSet::new(), &ThemePalette::normie_dark());
+    assert!(
+        html.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1.0">"#),
+        "Reader HTML must include mobile viewport meta tag: {html}"
+    );
+    assert!(
+        !html.contains("user-scalable=no") && !html.contains("maximum-scale=1"),
+        "Reader viewport must allow pinch-zoom"
+    );
+    assert!(
+        html.contains("@media (max-width: 600px)"),
+        "Reader HTML must include responsive mobile padding/typography CSS"
+    );
+}
+
+#[test]
+fn reader_rebuilds_html_when_theme_changes_within_same_color_mode() {
+    use normie_app::app::app_spec;
+    use rune::{App, Env};
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("normie-reader-theme-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("reader-theme.sqlite");
+    let store = Store::open(&db).expect("open store");
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .expect("seed fake store");
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark).expect("init app")
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+
+    rt.frame(0.0);
+    let row = rt.state.rows[0].clone();
+    assert!(rt.state.open_thread_row(row, None));
+    rt.frame(0.05);
+
+    let normie_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .expect("initial theme snapshot");
+    assert!(normie_html.contains("background: #1a1725;"));
+
+    rt.state
+        .choose_theme("dracula", ColorMode::Dark, true, None);
+    rt.invalidate();
+    rt.frame(0.05);
+
+    let dracula_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .expect("updated theme snapshot");
+    assert_ne!(
+        dracula_html, normie_html,
+        "changing Theme within same ColorMode must rebuild Reader HTML CSS"
+    );
+    assert!(dracula_html.contains("color-scheme: dark;"));
+
+    rt.state
+        .choose_theme("normie-light", ColorMode::Light, false, None);
+    rt.invalidate();
+    rt.frame(0.05);
+    let light_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .expect("light mode snapshot");
+    assert!(light_html.contains("color-scheme: light;"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ios_webview_ops_dispatch_callbacks_scrolls_to_top_and_safe_drop() {
+    use normie_app::app::app_spec;
+    use normie_app::reader::webview_ios::{
+        IosWebViewOps, WebViewBridge, dispatch_bridge_message, dispatch_edge_back,
+        dispatch_open_url, register_webview_ops,
+    };
+    use rune::{App, Env};
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Log {
+        attached: usize,
+        last_ctx: u64,
+        loaded_html: Vec<String>,
+        scroll_dirs: Vec<i32>,
+        scrolls_to_top: Vec<bool>,
+        resigned: usize,
+        destroyed: usize,
+    }
+
+    static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
+    fn log() -> &'static Mutex<Log> {
+        LOG.get_or_init(|| Mutex::new(Log::default()))
+    }
+
+    unsafe extern "C" fn attach(_container: *mut c_void, ctx_id: u64) -> *mut c_void {
+        let mut g = log().lock().unwrap();
+        g.attached += 1;
+        g.last_ctx = ctx_id;
+        0x1234usize as *mut c_void
+    }
+    unsafe extern "C" fn load_html(_bridge: *mut c_void, html: *const c_char) {
+        let s = unsafe { CStr::from_ptr(html) }
+            .to_string_lossy()
+            .into_owned();
+        log().lock().unwrap().loaded_html.push(s);
+    }
+    unsafe extern "C" fn scroll_page(_bridge: *mut c_void, dir: i32) {
+        log().lock().unwrap().scroll_dirs.push(dir);
+    }
+    unsafe extern "C" fn resign_focus(_bridge: *mut c_void) {
+        log().lock().unwrap().resigned += 1;
+    }
+    unsafe extern "C" fn set_scrolls_to_top(_bridge: *mut c_void, active: bool) {
+        log().lock().unwrap().scrolls_to_top.push(active);
+    }
+    unsafe extern "C" fn destroy(_bridge: *mut c_void) {
+        log().lock().unwrap().destroyed += 1;
+    }
+
+    register_webview_ops(IosWebViewOps {
+        attach,
+        load_html,
+        scroll_page,
+        resign_focus,
+        set_scrolls_to_top,
+        destroy,
+    });
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("normie-ios-wv-test-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let store = Store::open(dir.join("db.sqlite")).expect("open store");
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .expect("seed");
+
+    let app = App::new(app_spec(|| unreachable!()));
+    let app_handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init")
+                .with_app_handle(app_handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.frame(0.0);
+    let row = rt.state.rows[0].clone();
+    assert!(rt.state.open_thread_row(row, None));
+
+    let handle = rt.state.app_handle.clone();
+    let bridge = unsafe { WebViewBridge::attach_uikit_ptr(0x9999usize as *mut c_void, handle) }
+        .expect("attach iOS WebViewBridge");
+    let ctx_id = log().lock().unwrap().last_ctx;
+    assert_ne!(ctx_id, 0);
+
+    bridge.load_html("<html><body>ok</body></html>");
+    bridge.set_scrolls_to_top(true);
+    bridge.scroll_page(1);
+    bridge.resign_focus();
+
+    // Unsafe URLs must be blocked; https:// must update last_opened_url.
+    dispatch_open_url(ctx_id, "javascript:alert(1)");
+    rt.frame(0.02);
+    assert!(rt.state.last_opened_url.is_none());
+
+    dispatch_open_url(ctx_id, "https://example.com/reader-link");
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.last_opened_url.as_deref(),
+        Some("https://example.com/reader-link")
+    );
+
+    // Bridge key 'i' unlocks remote images via NormieApp::handle_key.
+    dispatch_bridge_message(ctx_id, r#"{"type":"key","key":"i"}"#);
+    rt.frame(0.02);
+    assert!(
+        !rt.state
+            .reader
+            .as_ref()
+            .unwrap()
+            .has_blocked_remote_images()
+    );
+
+    // Edge-swipe back closes Reader.
+    dispatch_edge_back(ctx_id);
+    rt.frame(0.02);
+    assert!(rt.state.reader.is_none());
+
+    drop(bridge);
+    // Post-drop callbacks must be ignored safely without panicking.
+    dispatch_edge_back(ctx_id);
+    dispatch_open_url(ctx_id, "https://example.com/after-drop");
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.last_opened_url.as_deref(),
+        Some("https://example.com/reader-link")
+    );
+
+    let g = log().lock().unwrap();
+    assert_eq!(g.attached, 1);
+    assert_eq!(g.loaded_html, vec!["<html><body>ok</body></html>"]);
+    assert_eq!(g.scrolls_to_top, vec![true, false]);
+    assert_eq!(g.scroll_dirs, vec![1]);
+    assert_eq!(g.resigned, 1);
+    assert_eq!(g.destroyed, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

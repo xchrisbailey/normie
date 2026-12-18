@@ -309,7 +309,8 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .key("label-picker-modal")
         .role("dialog")
         .label(dialog_title)
-        .w(460.0)
+        .w_full()
+        .max_w(460.0)
         .px(14.0)
         .py(14.0)
         .gap(10.0)
@@ -325,6 +326,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
 
     el().key("label-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .px(16.0)
         .center()
         .fill(Color {
             r: 0.0,

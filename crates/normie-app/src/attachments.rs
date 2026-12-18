@@ -10,9 +10,10 @@ use normie_sync::provider::{MailProvider, SyncError};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -209,7 +210,63 @@ pub fn quarantine_file(path: &Path) {
     }
 }
 
-/// Production attachment opener (`NSWorkspace` with `/usr/bin/open` fallback on macOS).
+/// C-ABI vtable registered by the Swift attachment presenter (`QLPreviewController` / `UIActivityViewController`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IosAttachmentOps {
+    pub preview_file: unsafe extern "C" fn(path_utf8: *const std::ffi::c_char) -> bool,
+    pub share_file: unsafe extern "C" fn(path_utf8: *const std::ffi::c_char) -> bool,
+}
+
+static REGISTERED_IOS_ATTACHMENT_OPS: Mutex<Option<IosAttachmentOps>> = Mutex::new(None);
+
+/// Registers Swift `QLPreviewController` / `UIActivityViewController` hooks for iOS attachments.
+pub fn register_ios_attachment_ops(ops: IosAttachmentOps) {
+    *REGISTERED_IOS_ATTACHMENT_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ops);
+}
+
+#[allow(unsafe_code)]
+pub fn ios_preview_file(path: &Path) -> Result<(), String> {
+    let ops = *REGISTERED_IOS_ATTACHMENT_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ops) = ops else {
+        return Err("iOS attachment preview bridge is not registered".to_string());
+    };
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
+        .map_err(|_| "attachment path contains interior NUL".to_string())?;
+    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string for the duration of the call.
+    let ok = unsafe { (ops.preview_file)(c_path.as_ptr()) };
+    if ok {
+        Ok(())
+    } else {
+        Err("could not open attachment preview".to_string())
+    }
+}
+
+#[allow(unsafe_code)]
+pub fn ios_share_file(path: &Path) -> Result<(), String> {
+    let ops = *REGISTERED_IOS_ATTACHMENT_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ops) = ops else {
+        return Err("iOS attachment share bridge is not registered".to_string());
+    };
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
+        .map_err(|_| "attachment path contains interior NUL".to_string())?;
+    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string for the duration of the call.
+    let ok = unsafe { (ops.share_file)(c_path.as_ptr()) };
+    if ok {
+        Ok(())
+    } else {
+        Err("could not open attachment share sheet".to_string())
+    }
+}
+
+/// Production attachment opener (`NSWorkspace` with `/usr/bin/open` fallback on macOS,
+/// `QLPreviewController` on iOS).
 pub struct SystemAttachmentOpener;
 
 impl AttachmentOpener for SystemAttachmentOpener {
@@ -236,7 +293,11 @@ impl AttachmentOpener for SystemAttachmentOpener {
                 Err(format!("/usr/bin/open exited with status {status}"))
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        {
+            ios_preview_file(path)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let status = Command::new("xdg-open")
                 .arg(path)
@@ -426,6 +487,7 @@ pub struct AttachmentService {
     opener: Arc<dyn AttachmentOpener>,
     open_chooser: Arc<dyn AttachmentOpenChooser>,
     save_chooser: Arc<dyn AttachmentSaveChooser>,
+    uses_system_save_chooser: bool,
     remote_fetcher: Option<RawMessageFetcher>,
     temp_root: PathBuf,
     default_save_dir: Option<PathBuf>,
@@ -433,10 +495,12 @@ pub struct AttachmentService {
 
 impl Default for AttachmentService {
     fn default() -> Self {
-        Self::new(
+        let mut service = Self::new(
             Arc::new(SystemAttachmentOpener),
             Arc::new(SystemSaveChooser),
-        )
+        );
+        service.uses_system_save_chooser = true;
+        service
     }
 }
 
@@ -450,10 +514,16 @@ impl AttachmentService {
             opener,
             open_chooser: Arc::new(SystemOpenChooser),
             save_chooser,
+            uses_system_save_chooser: false,
             remote_fetcher: None,
             temp_root: std::env::temp_dir(),
             default_save_dir: default_downloads_dir(),
         }
+    }
+
+    /// Whether this service uses the default OS save chooser (as opposed to an injected test chooser).
+    pub fn uses_system_save_chooser(&self) -> bool {
+        self.uses_system_save_chooser
     }
 
     /// Configures a remote [`RawMessageFetcher`] fallback used when no local [`MailProvider`]
@@ -548,14 +618,11 @@ impl AttachmentService {
         extract_attachment_content(&raw, index).ok_or(AttachmentError::NotFound)
     }
 
-    /// Writes `content` to a sanitized temporary path (`0600`), marks quarantine, and opens it
-    /// in the default application (refusing risky executables).
-    pub fn open_attachment(&self, content: &AttachmentContent) -> Result<PathBuf, AttachmentError> {
+    fn write_staged_attachment(
+        &self,
+        content: &AttachmentContent,
+    ) -> Result<PathBuf, AttachmentError> {
         let name = safe_filename(&content.filename);
-        if is_risky_filename(&name) {
-            return Err(AttachmentError::RiskyFile(name));
-        }
-
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = self
             .temp_root
@@ -579,8 +646,26 @@ impl AttachmentService {
         file.write_all(&content.content)?;
         file.flush()?;
         drop(file);
-
         quarantine_file(&target);
+        Ok(target)
+    }
+
+    /// Stages `content` to a sanitized temporary file (`0600`) for system share/export sheets.
+    pub fn stage_attachment_file(
+        &self,
+        content: &AttachmentContent,
+    ) -> Result<PathBuf, AttachmentError> {
+        self.write_staged_attachment(content)
+    }
+
+    /// Writes `content` to a sanitized temporary path (`0600`), marks quarantine, and opens it
+    /// in the default application (refusing risky executables).
+    pub fn open_attachment(&self, content: &AttachmentContent) -> Result<PathBuf, AttachmentError> {
+        let name = safe_filename(&content.filename);
+        if is_risky_filename(&name) {
+            return Err(AttachmentError::RiskyFile(name));
+        }
+        let target = self.write_staged_attachment(content)?;
         self.opener
             .open_file(&target)
             .map_err(AttachmentError::Opener)?;

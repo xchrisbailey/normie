@@ -18,6 +18,7 @@ impl NormieApp {
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.key_help_open = false;
+        self.reader_more_open = false;
         self.composer = Some(ComposerState::new_blank(&self.accounts));
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
@@ -94,6 +95,7 @@ impl NormieApp {
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.key_help_open = false;
+        self.reader_more_open = false;
         self.composer = Some(draft);
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);

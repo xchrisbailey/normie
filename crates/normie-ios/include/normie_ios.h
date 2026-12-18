@@ -2,10 +2,28 @@
 #define NORMIE_IOS_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// C-ABI vtable implemented by Swift `ReaderWebViewBridge` for hosting `WKWebView` inside Rune's `NativeView`.
+typedef struct NormieIosWebViewOps {
+    void *(*attach)(void *container_view, uint64_t ctx_id);
+    void (*load_html)(void *bridge, const char *html_utf8);
+    void (*scroll_page)(void *bridge, int32_t direction);
+    void (*resign_focus)(void *bridge);
+    void (*set_scrolls_to_top)(void *bridge, bool active);
+    void (*destroy)(void *bridge);
+} NormieIosWebViewOps;
+
+// C-ABI vtable implemented by Swift for native iOS attachment preview (`QLPreviewController`)
+// and share/export (`UIActivityViewController`).
+typedef struct NormieIosAttachmentOps {
+    bool (*preview_file)(const char *path_utf8);
+    bool (*share_file)(const char *path_utf8);
+} NormieIosAttachmentOps;
 
 // Overrides Normie's iOS user-data directory (UTF-8 path, e.g.
 // `<AppContainer>/Library/Application Support/normie`). Must be called before
@@ -19,6 +37,28 @@ void normie_ios_set_use_fake(bool use_fake);
 // `NormieApp` on the UIKit main thread.
 void *normie_ios_create_view(void);
 
+// Registers the Swift `WKWebView` bridge implementation before `normie_ios_create_view` runs.
+void normie_ios_register_webview_ops(NormieIosWebViewOps ops);
+
+// Registers the Swift attachment preview/share implementation before `normie_ios_create_view` runs.
+void normie_ios_register_attachment_ops(NormieIosAttachmentOps ops);
+
+// Returns the static NUL-terminated `USER_BRIDGE_JS` script injected into `WKContentWorld.defaultClientWorld`.
+const char *normie_ios_reader_user_bridge_js(void);
+
+// Classifies a navigation URL using Normie's link policy:
+// 0 = AllowInitialAboutBlank, 1 = OpenExternally, 2 = BlockAndLog.
+int32_t normie_ios_classify_url(const char *url_utf8, bool is_initial_about_blank);
+
+// Delivers a `WKScriptMessageHandler` (`normie`) JSON payload back to Rust.
+void normie_ios_webview_on_message(uint64_t ctx_id, const char *json_utf8);
+
+// Delivers a validated external link tap (`https:`, `http:`, `mailto:`) back to Rust.
+void normie_ios_webview_on_open_url(uint64_t ctx_id, const char *url_utf8);
+
+// Delivers a left-edge swipe back gesture detected over `WKWebView` back to Rust.
+void normie_ios_webview_on_edge_back(uint64_t ctx_id);
+
 // Pauses live IMAP IDLE sync when the iOS scene enters the background.
 void normie_ios_scene_did_enter_background(void);
 
@@ -27,6 +67,13 @@ void normie_ios_scene_will_enter_foreground(void);
 
 // Reports device network reachability (`true` when offline) to the UI status indicator.
 void normie_ios_set_network_offline(bool offline);
+
+// Simulator selftest helpers used by `NormieTests`.
+bool normie_ios_selftest_open_first_thread(void);
+bool normie_ios_selftest_close_reader(void);
+bool normie_ios_selftest_load_images(void);
+bool normie_ios_selftest_set_theme(const char *theme_utf8, bool dark);
+bool normie_ios_selftest_set_more_sheet(bool open);
 
 #ifdef __cplusplus
 }
