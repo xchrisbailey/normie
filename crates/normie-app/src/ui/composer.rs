@@ -1575,7 +1575,7 @@ pub fn view(
         .min_h(if is_compact { 96.0 } else { 220.0 })
         .color(palette.fg)
         .placeholder(
-            if is_compact {
+            if is_compact || cfg!(target_os = "ios") {
                 "Write in Markdown"
             } else {
                 "Write in Markdown (;trigger ⇥ for snippets)"
@@ -1593,7 +1593,10 @@ pub fn view(
         .on_input_change(|app: &mut NormieApp, tx: &mut Tx| {
             app.mark_composer_dirty(Some(tx));
         })
-        .on_input_key(|app: &mut NormieApp, ev, tx| {
+        .on_input_key(move |app: &mut NormieApp, ev, tx| {
+            if is_compact || cfg!(target_os = "ios") {
+                return false;
+            }
             if ev.key != Key::Tab || ev.mods.shift || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                 return false;
             }
@@ -1782,26 +1785,6 @@ pub fn view(
                     .child(text("Photos").font(label_style).color(palette.fg2)),
             )
             .child(
-                footer_btn(
-                    "composer-snippets-btn",
-                    "Snippets",
-                    composer.snippet_picker_open,
-                )
-                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                    if let Some(c) = app.composer.as_mut() {
-                        c.snippet_picker_open = !c.snippet_picker_open;
-                        c.snippet_query.clear();
-                        c.snippet_selected = 0;
-                        if c.snippet_picker_open {
-                            tx.focus("composer-snippet-search", false);
-                        } else {
-                            tx.focus("composer-body", false);
-                        }
-                    }
-                })
-                .child(text("Snippets").font(label_style).color(palette.fg2)),
-            )
-            .child(
                 footer_btn("composer-remind-btn", "Reminder…", false)
                     .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                         app.open_composer_reminder(Some(tx));
@@ -1850,49 +1833,51 @@ pub fn view(
                 .color(palette.ansi[1])
                 .wrap()
         } else {
-            text("Markdown · ;snippet ⇥ · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft")
-                .w_full()
-                .font(mono_style)
-                .color(palette.fg3)
-                .wrap()
+            text(if cfg!(target_os = "ios") {
+                "Markdown · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft"
+            } else {
+                "Markdown · ;snippet ⇥ · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft"
+            })
+            .w_full()
+            .font(mono_style)
+            .color(palette.fg3)
+            .wrap()
         };
+        let mut left_actions = row().gap(6.0).center_y().child(
+            footer_btn("composer-attach-btn", "Attach", false)
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                    app.pick_composer_attachments(Some(tx));
+                })
+                .child(text("Attach").font(label_style).color(palette.fg2)),
+        );
+        if !cfg!(target_os = "ios") {
+            left_actions = left_actions.child(
+                footer_btn(
+                    "composer-snippets-btn",
+                    "Snippets",
+                    composer.snippet_picker_open,
+                )
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                    if let Some(c) = app.composer.as_mut() {
+                        c.snippet_picker_open = !c.snippet_picker_open;
+                        c.snippet_query.clear();
+                        c.snippet_selected = 0;
+                        if c.snippet_picker_open {
+                            tx.focus("composer-snippet-search", false);
+                        } else {
+                            tx.focus("composer-body", false);
+                        }
+                    }
+                })
+                .child(text("Snippets").font(label_style).color(palette.fg2)),
+            );
+        }
         let footer_actions = row()
             .w_full()
             .gap(8.0)
             .center_y()
             .justify_between()
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        footer_btn("composer-attach-btn", "Attach", false)
-                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                                app.pick_composer_attachments(Some(tx));
-                            })
-                            .child(text("Attach").font(label_style).color(palette.fg2)),
-                    )
-                    .child(
-                        footer_btn(
-                            "composer-snippets-btn",
-                            "Snippets",
-                            composer.snippet_picker_open,
-                        )
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            if let Some(c) = app.composer.as_mut() {
-                                c.snippet_picker_open = !c.snippet_picker_open;
-                                c.snippet_query.clear();
-                                c.snippet_selected = 0;
-                                if c.snippet_picker_open {
-                                    tx.focus("composer-snippet-search", false);
-                                } else {
-                                    tx.focus("composer-body", false);
-                                }
-                            }
-                        })
-                        .child(text("Snippets").font(label_style).color(palette.fg2)),
-                    ),
-            )
+            .child(left_actions)
             .child(
                 row()
                     .gap(6.0)
@@ -1999,17 +1984,6 @@ pub fn view(
         if let Some(strip) = attachments_strip {
             middle = middle.child(strip);
         }
-        if composer.snippet_picker_open {
-            middle = middle.child(snippet_picker_view(
-                state,
-                composer,
-                is_compact,
-                palette,
-                body_style,
-                label_style,
-                mono_style,
-            ));
-        }
         dialog = dialog.child(middle).child(footer);
 
         el().key("composer-backdrop")
@@ -2029,7 +2003,7 @@ pub fn view(
         if let Some(strip) = attachments_strip {
             dialog = dialog.child(strip);
         }
-        if composer.snippet_picker_open {
+        if !cfg!(target_os = "ios") && composer.snippet_picker_open {
             dialog = dialog.child(snippet_picker_view(
                 state,
                 composer,

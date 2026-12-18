@@ -44,10 +44,10 @@ pub fn view(
         .reader_host
         .sync_document(open, palette, state.has_modal_overlay());
 
-    let selected_row = state.selected_row();
-    let is_starred = selected_row.is_some_and(|r| r.starred);
-    let is_unread = selected_row.is_some_and(|r| r.unread);
-    let is_muted = selected_row.is_some_and(|r| r.tags.muted);
+    let active_row = state.thread_row_by_key(&open.key, Some((&open.account_id, &open.thread_key)));
+    let is_starred = active_row.as_ref().is_some_and(|r| r.starred);
+    let is_unread = active_row.as_ref().is_some_and(|r| r.unread);
+    let is_muted = active_row.as_ref().is_some_and(|r| r.tags.muted);
 
     let toolbar_btn = |key: &'static str,
                        a11y_label: &'static str,
@@ -232,7 +232,8 @@ pub fn view(
         open.subject.as_str()
     };
 
-    let applied_labels = selected_row
+    let applied_labels = active_row
+        .as_ref()
         .map(|r| r.tags.labels.as_slice())
         .unwrap_or(&[]);
     let mut subject_col = col()

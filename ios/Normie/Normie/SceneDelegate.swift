@@ -8,6 +8,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     private(set) var runeViewController: RuneViewController?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "dev.normie.app.networkMonitor")
+    private let bgTaskLock = NSLock()
+    private var pauseBgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var didEnterBackground = false
 
     func scene(
@@ -45,19 +47,45 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         didEnterBackground = true
-        var bgTask: UIBackgroundTaskIdentifier = .invalid
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "dev.normie.pauseSync") {
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-                bgTask = .invalid
+        let lock = bgTaskLock
+        var finished = false
+
+        lock.lock()
+        let staleId = pauseBgTaskId
+        pauseBgTaskId = .invalid
+        lock.unlock()
+        if staleId != .invalid {
+            UIApplication.shared.endBackgroundTask(staleId)
+        }
+
+        let endTask: () -> Void = { [weak self] in
+            lock.lock()
+            finished = true
+            let id = self?.pauseBgTaskId ?? .invalid
+            self?.pauseBgTaskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
             }
         }
+
+        let newId = UIApplication.shared.beginBackgroundTask(withName: "dev.normie.pauseSync") {
+            endTask()
+        }
+        if newId != .invalid {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                UIApplication.shared.endBackgroundTask(newId)
+            } else {
+                pauseBgTaskId = newId
+                lock.unlock()
+            }
+        }
+
         normie_ios_scene_did_enter_background()
         (UIApplication.shared.delegate as? AppDelegate)?.scheduleAppRefresh()
-        if bgTask != .invalid {
-            UIApplication.shared.endBackgroundTask(bgTask)
-            bgTask = .invalid
-        }
+        endTask()
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {

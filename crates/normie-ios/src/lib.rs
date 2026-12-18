@@ -21,7 +21,7 @@ use normie_app::shell::{
     ScheduledNotification, ScheduledNotificationSink, notify_arrived_threads,
     reconcile_scheduled_notifications, unread_badge_count,
 };
-use normie_core::config::{ColorMode, load_settings_or_default};
+use normie_core::config::load_settings_or_default;
 use normie_core::credentials::{CredentialStore, CredentialStoreError};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
@@ -442,6 +442,7 @@ pub fn queue_cold_notification_tap(thread_key: &str) {
     guard.push(thread_key.to_string());
 }
 
+#[cfg(any(debug_assertions, test))]
 fn route_notification_tap(thread_key: &str) {
     if let Some(controller) = active_controller() {
         controller.handle_notification_tap(thread_key);
@@ -1004,8 +1005,16 @@ pub extern "C" fn normie_ios_reader_user_bridge_js() -> *const std::ffi::c_char 
         .as_ptr()
 }
 
-/// Evaluates Normie's Reader link policy for `url_utf8`:
-/// `0 = AllowInitialAboutBlank`, `1 = OpenExternally`, `2 = BlockAndLog`.
+/// Link navigation decision returned across the C FFI by [`normie_ios_classify_url`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormieIosUrlAction {
+    AllowInitialAboutBlank = 0,
+    OpenExternally = 1,
+    BlockAndLog = 2,
+}
+
+/// Evaluates Normie's Reader link policy for `url_utf8`.
 ///
 /// # Safety
 /// `url_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
@@ -1014,18 +1023,18 @@ pub extern "C" fn normie_ios_reader_user_bridge_js() -> *const std::ffi::c_char 
 pub unsafe extern "C" fn normie_ios_classify_url(
     url_utf8: *const std::ffi::c_char,
     is_initial_about_blank: bool,
-) -> i32 {
+) -> NormieIosUrlAction {
     if url_utf8.is_null() {
-        return 2;
+        return NormieIosUrlAction::BlockAndLog;
     }
     // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
     let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_utf8) }.to_str() else {
-        return 2;
+        return NormieIosUrlAction::BlockAndLog;
     };
     match classify_navigation_url(url, is_initial_about_blank) {
-        LinkDecision::AllowInitialAboutBlank => 0,
-        LinkDecision::OpenExternally => 1,
-        LinkDecision::BlockAndLog => 2,
+        LinkDecision::AllowInitialAboutBlank => NormieIosUrlAction::AllowInitialAboutBlank,
+        LinkDecision::OpenExternally => NormieIosUrlAction::OpenExternally,
+        LinkDecision::BlockAndLog => NormieIosUrlAction::BlockAndLog,
     }
 }
 
@@ -1075,6 +1084,7 @@ pub extern "C" fn normie_ios_webview_on_edge_back(ctx_id: u64) {
 }
 
 /// Simulator selftest helper: opens the first Inbox `Thread` in the Reader.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_open_first_thread() -> bool {
@@ -1088,6 +1098,7 @@ pub extern "C" fn normie_ios_selftest_open_first_thread() -> bool {
 }
 
 /// Simulator selftest helper: closes the active Reader.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_close_reader() -> bool {
@@ -1101,6 +1112,7 @@ pub extern "C" fn normie_ios_selftest_close_reader() -> bool {
 }
 
 /// Simulator selftest helper: unlocks remote images for the open `Thread`.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_load_images() -> bool {
@@ -1117,6 +1129,7 @@ pub extern "C" fn normie_ios_selftest_load_images() -> bool {
 ///
 /// # Safety
 /// `theme_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn normie_ios_selftest_set_theme(
@@ -1135,9 +1148,9 @@ pub unsafe extern "C" fn normie_ios_selftest_set_theme(
     };
     let theme_owned = theme.to_string();
     let mode = if dark {
-        ColorMode::Dark
+        normie_core::config::ColorMode::Dark
     } else {
-        ColorMode::Light
+        normie_core::config::ColorMode::Light
     };
     controller.app_handle.update(move |app, tx| {
         app.choose_theme(&theme_owned, mode, dark, Some(tx));
@@ -1146,6 +1159,7 @@ pub unsafe extern "C" fn normie_ios_selftest_set_theme(
 }
 
 /// Simulator selftest helper: opens or closes the mobile Reader `More` sheet.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_set_more_sheet(open: bool) -> bool {
@@ -1588,6 +1602,8 @@ fn run_background_refresh_for_ffi(
                     .map(AccountRecord::to_account)
                     .collect();
                 let _ = app.refresh_inbox();
+                app.refresh_outbox();
+                app.pending_status = app.store.pending_status().unwrap_or_default();
             });
             return Ok(out);
         }
@@ -1685,6 +1701,7 @@ pub unsafe extern "C" fn normie_ios_bg_refresh_run(token: *const NormieIosBgCanc
 ///
 /// # Safety
 /// `thread_key_utf8` must be null or a valid NUL-terminated UTF-8 C string for this call.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn normie_ios_selftest_tap_notification(
@@ -1705,6 +1722,7 @@ pub unsafe extern "C" fn normie_ios_selftest_tap_notification(
 }
 
 /// Simulator selftest helper: taps a notification for the `index`-th `Thread` in the active list.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_tap_nth_notification(index: usize) -> bool {
@@ -1734,6 +1752,7 @@ pub extern "C" fn normie_ios_register_scheduled_notification_handler(
 /// Simulator selftest helper: seeds `count` future `Snooze` rows into the active `Store`
 /// starting at `first_due_ms` (or `now + 120_000` when `<= 0`) spaced by `step_ms` and
 /// triggers 64-cap scheduled notification reconciliation through the registered Swift bridge.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_schedule_snoozes(
@@ -1827,6 +1846,7 @@ pub extern "C" fn normie_ios_selftest_schedule_snoozes(
 }
 
 /// Simulator selftest helper: unsnoozes/clears selftest snoozes and reconciles.
+#[cfg(any(debug_assertions, test))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn normie_ios_selftest_clear_snoozes() -> bool {

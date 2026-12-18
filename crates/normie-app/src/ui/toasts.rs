@@ -30,8 +30,11 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> Op
     }
 
     let is_compact = is_compact_viewport(cx);
+    let [_, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let has_outbox_toast = !state.outbox_items.is_empty() && state.composer.is_none();
     let bottom_offset = if is_compact {
-        cx.safe_area()[2].max(cx.keyboard_inset()) + 12.0
+        bottom_pad + 12.0 + if has_outbox_toast { 84.0 } else { 0.0 }
     } else {
         20.0
     };
@@ -120,10 +123,19 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> Op
         stack = stack.child(card);
     }
 
-    Some(
-        el().key("toasts-region")
+    let region = el()
+        .key("toasts-region")
+        .child(row().w_full().justify_center().child(stack));
+    Some(if is_compact {
+        region.pin(
+            Some(12.0 + safe_left),
+            None,
+            Some(78.0 + safe_right),
+            Some(bottom_offset),
+        )
+    } else {
+        region
             .pin(Some(0.0), None, Some(0.0), Some(bottom_offset))
-            .px(if is_compact { 12.0 } else { 16.0 })
-            .child(row().w_full().justify_center().child(stack)),
-    )
+            .px(16.0)
+    })
 }

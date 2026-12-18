@@ -5,6 +5,14 @@ import SafariServices
 import UIKit
 import WebKit
 
+private final class WeakScrollView {
+    weak var view: UIScrollView?
+
+    init(_ view: UIScrollView) {
+        self.view = view
+    }
+}
+
 /// Thin UIKit/WebKit bridge hosting a hardened `WKWebView` inside Rune's `NativeView`
 /// (`RuneIosNativeViewContainer`) and mediating status-bar `scrollsToTop`, left-edge swipe back,
 /// safe link opening, and attachment preview/share.
@@ -17,6 +25,7 @@ final class ReaderWebViewBridge: NSObject, WKScriptMessageHandler, WKNavigationD
     private let userContentController: WKUserContentController
     private var allowInitialLoad = false
     private var scrollsToTopActive = false
+    private var disabledHostScrollViews: [WeakScrollView] = []
 
     static func registerWithRust() {
         let webViewOps = NormieIosWebViewOps(
@@ -140,15 +149,30 @@ final class ReaderWebViewBridge: NSObject, WKScriptMessageHandler, WKNavigationD
     }
 
     /// Prevents dual-scrollView status-bar `scrollsToTop` conflict between `WKWebView.scrollView`
-    /// and Rune's `RuneIosScrollToTopView` sentinel: only one may have `scrollsToTop == true`
-    /// inside the active `UIWindow` at a time.
+    /// and Rune's `RuneIosScrollToTopView` sentinel (or any other host `UIScrollView`): only one
+    /// may have `scrollsToTop == true` inside the active `UIWindow` at a time.
     func setScrollsToTop(active: Bool) {
         scrollsToTopActive = active
         webView.scrollView.scrollsToTop = active
         let rootView = webView.window ?? container?.window ?? topRootSuperview(of: container ?? webView)
-        if let rootView {
-            for sentinel in findRuneScrollToTopViews(in: rootView) {
-                sentinel.scrollsToTop = !active
+        if active {
+            if let rootView {
+                for sv in findHostScrollViewsToDisable(in: rootView) {
+                    if !disabledHostScrollViews.contains(where: { $0.view === sv }) {
+                        disabledHostScrollViews.append(WeakScrollView(sv))
+                    }
+                    sv.scrollsToTop = false
+                }
+            }
+        } else {
+            for entry in disabledHostScrollViews {
+                entry.view?.scrollsToTop = true
+            }
+            disabledHostScrollViews.removeAll()
+            if let rootView {
+                for sentinel in findRuneScrollToTopViews(in: rootView) {
+                    sentinel.scrollsToTop = true
+                }
             }
         }
     }
@@ -194,13 +218,13 @@ final class ReaderWebViewBridge: NSObject, WKScriptMessageHandler, WKNavigationD
         let isInitial = allowInitialLoad && navigationAction.navigationType == .other
         let decision = urlStr.withCString { normie_ios_classify_url($0, isInitial) }
         switch decision {
-        case 0: // AllowInitialAboutBlank
+        case NormieIosUrlActionAllowInitialAboutBlank:
             allowInitialLoad = false
             decisionHandler(.allow)
-        case 1: // OpenExternally
+        case NormieIosUrlActionOpenExternally:
             decisionHandler(.cancel)
             openExternalURL(urlStr)
-        default: // BlockAndLog
+        default:
             decisionHandler(.cancel)
         }
     }
@@ -215,7 +239,7 @@ final class ReaderWebViewBridge: NSObject, WKScriptMessageHandler, WKNavigationD
     ) -> WKWebView? {
         let urlStr = navigationAction.request.url?.absoluteString ?? ""
         let decision = urlStr.withCString { normie_ios_classify_url($0, false) }
-        if decision == 1 {
+        if decision == NormieIosUrlActionOpenExternally {
             openExternalURL(urlStr)
         }
         return nil
@@ -246,10 +270,35 @@ final class ReaderWebViewBridge: NSObject, WKScriptMessageHandler, WKNavigationD
         return cur
     }
 
-    private func findRuneScrollToTopViews(in root: UIView) -> [UIScrollView] {
+    private static func isRuneScrollToTopView(_ sv: UIScrollView) -> Bool {
+        let className = NSStringFromClass(type(of: sv))
+        return className == runeScrollToTopClassName
+            || className.hasSuffix(".\(runeScrollToTopClassName)")
+    }
+
+    private func findHostScrollViewsToDisable(in root: UIView) -> [UIScrollView] {
+        if root === webView || root.isDescendant(of: webView) {
+            return []
+        }
         var matches: [UIScrollView] = []
         if let sv = root as? UIScrollView,
-           NSStringFromClass(type(of: sv)) == Self.runeScrollToTopClassName
+           Self.isRuneScrollToTopView(sv) || sv.scrollsToTop
+        {
+            matches.append(sv)
+        }
+        for subview in root.subviews {
+            matches.append(contentsOf: findHostScrollViewsToDisable(in: subview))
+        }
+        return matches
+    }
+
+    private func findRuneScrollToTopViews(in root: UIView) -> [UIScrollView] {
+        if root === webView || root.isDescendant(of: webView) {
+            return []
+        }
+        var matches: [UIScrollView] = []
+        if let sv = root as? UIScrollView,
+           Self.isRuneScrollToTopView(sv)
         {
             matches.append(sv)
         }
@@ -329,6 +378,7 @@ final class ReaderAttachmentPresenter: NSObject, QLPreviewControllerDataSource {
     }
 }
 
+#if DEBUG
 /// Internal bridge exposing Reader selftest triggers from the `Normie` host target to `NormieTests`
 /// without duplicating the static `NormieCore.xcframework` linkage into the test bundle.
 enum ReaderSelftestHost {
@@ -352,6 +402,10 @@ enum ReaderSelftestHost {
         normie_ios_selftest_set_more_sheet(open)
     }
 
+    static func tapNotification(_ threadKey: String) -> Bool {
+        threadKey.withCString { normie_ios_selftest_tap_notification($0) }
+    }
+
     static func tapNthNotification(_ index: Int) -> Bool {
         normie_ios_selftest_tap_nth_notification(UInt(max(0, index)))
     }
@@ -372,3 +426,4 @@ enum ReaderSelftestHost {
         return window?.rootViewController?.view
     }
 }
+#endif

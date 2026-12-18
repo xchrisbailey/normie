@@ -2,8 +2,8 @@ use normie_app::attachments::IosAttachmentOps;
 use normie_app::reader::USER_BRIDGE_JS;
 use normie_app::reader::webview_ios::IosWebViewOps;
 use normie_ios::{
-    normie_ios_classify_url, normie_ios_reader_user_bridge_js, normie_ios_register_attachment_ops,
-    normie_ios_register_webview_ops,
+    NormieIosUrlAction, normie_ios_classify_url, normie_ios_reader_user_bridge_js,
+    normie_ios_register_attachment_ops, normie_ios_register_webview_ops,
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -24,21 +24,29 @@ fn ios_ffi_exposes_user_bridge_js_and_link_classification() {
     let js_url = CString::new("javascript:alert(1)").unwrap();
     let file_url = CString::new("file:///etc/passwd").unwrap();
 
-    // 0 = AllowInitialAboutBlank, 1 = OpenExternally, 2 = BlockAndLog
-    assert_eq!(unsafe { normie_ios_classify_url(about.as_ptr(), true) }, 0);
-    assert_eq!(unsafe { normie_ios_classify_url(about.as_ptr(), false) }, 2);
-    assert_eq!(unsafe { normie_ios_classify_url(https.as_ptr(), false) }, 1);
+    assert_eq!(
+        unsafe { normie_ios_classify_url(about.as_ptr(), true) },
+        NormieIosUrlAction::AllowInitialAboutBlank
+    );
+    assert_eq!(
+        unsafe { normie_ios_classify_url(about.as_ptr(), false) },
+        NormieIosUrlAction::BlockAndLog
+    );
+    assert_eq!(
+        unsafe { normie_ios_classify_url(https.as_ptr(), false) },
+        NormieIosUrlAction::OpenExternally
+    );
     assert_eq!(
         unsafe { normie_ios_classify_url(mailto.as_ptr(), false) },
-        1
+        NormieIosUrlAction::OpenExternally
     );
     assert_eq!(
         unsafe { normie_ios_classify_url(js_url.as_ptr(), false) },
-        2
+        NormieIosUrlAction::BlockAndLog
     );
     assert_eq!(
         unsafe { normie_ios_classify_url(file_url.as_ptr(), false) },
-        2
+        NormieIosUrlAction::BlockAndLog
     );
 }
 

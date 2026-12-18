@@ -46,9 +46,15 @@ void normie_ios_register_attachment_ops(NormieIosAttachmentOps ops);
 // Returns the static NUL-terminated `USER_BRIDGE_JS` script injected into `WKContentWorld.defaultClientWorld`.
 const char *normie_ios_reader_user_bridge_js(void);
 
-// Classifies a navigation URL using Normie's link policy:
-// 0 = AllowInitialAboutBlank, 1 = OpenExternally, 2 = BlockAndLog.
-int32_t normie_ios_classify_url(const char *url_utf8, bool is_initial_about_blank);
+// Link navigation decision returned by `normie_ios_classify_url`.
+typedef enum NormieIosUrlAction {
+    NormieIosUrlActionAllowInitialAboutBlank = 0,
+    NormieIosUrlActionOpenExternally = 1,
+    NormieIosUrlActionBlockAndLog = 2,
+} NormieIosUrlAction;
+
+// Classifies a navigation URL using Normie's link policy.
+NormieIosUrlAction normie_ios_classify_url(const char *url_utf8, bool is_initial_about_blank);
 
 // Delivers a `WKScriptMessageHandler` (`normie`) JSON payload back to Rust.
 void normie_ios_webview_on_message(uint64_t ctx_id, const char *json_utf8);
@@ -80,12 +86,14 @@ void normie_ios_set_outbox_background_task_handler(normie_ios_background_task_fn
 // background `Outbox` delivery can stop cleanly while keeping SQLite `Outbox` queued.
 void normie_ios_outbox_background_task_expired(void);
 
+#ifdef DEBUG
 // Simulator selftest helpers used by `NormieTests`.
 bool normie_ios_selftest_open_first_thread(void);
 bool normie_ios_selftest_close_reader(void);
 bool normie_ios_selftest_load_images(void);
 bool normie_ios_selftest_set_theme(const char *theme_utf8, bool dark);
 bool normie_ios_selftest_set_more_sheet(bool open);
+#endif
 
 // Callback invoked by Rust on iOS when Gmail OAuth needs ASWebAuthenticationSession.
 // `auth_url_utf8` and `callback_scheme_utf8` are NUL-terminated UTF-8 strings valid
@@ -138,9 +146,11 @@ void normie_ios_bg_refresh_cancel_free(NormieIosBgCancelToken *token);
 // on the calling worker thread. Returns `true` if completed without expiration/error.
 bool normie_ios_bg_refresh_run(const NormieIosBgCancelToken *token);
 
+#ifdef DEBUG
 // Simulator selftest helpers for notification tap deep-linking.
 bool normie_ios_selftest_tap_notification(const char *thread_key_utf8);
 bool normie_ios_selftest_tap_nth_notification(uintptr_t index);
+#endif
 
 // Callback invoked by Rust whenever the 64-cap list of future `Snooze` / `Reminder`
 // local notifications is reconciled against SQLite.
@@ -153,6 +163,7 @@ void normie_ios_register_scheduled_notification_handler(
     normie_ios_scheduled_reconcile_fn handler
 );
 
+#ifdef DEBUG
 // Simulator selftest helpers for 64-cap scheduled `Snooze` / `Reminder` reconciliation.
 bool normie_ios_selftest_schedule_snoozes(
     uintptr_t count,
@@ -160,6 +171,7 @@ bool normie_ios_selftest_schedule_snoozes(
     int64_t step_ms
 );
 bool normie_ios_selftest_clear_snoozes(void);
+#endif
 
 #ifdef __cplusplus
 }

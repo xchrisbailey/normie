@@ -699,7 +699,7 @@ impl SyncEngine {
     /// Runs an Inbox-first, header-only, cancellation-aware one-shot refresh pass:
     /// 1. Connects/discovers mailboxes if not yet started.
     /// 2. Replays queued `pending_changes`.
-    /// 3. Syncs Inbox headers (`CONDSTORE` / UID delta) without syncing secondary folders or bodies.
+    /// 3. Syncs Inbox headers (`CONDSTORE` / UID delta) without syncing secondary Labels or bodies.
     ///
     /// Stops promptly when `cancel` becomes `true`, preserving any partial progress already
     /// committed to SQLite and resetting `started` if a network command was aborted mid-stream.
@@ -1242,34 +1242,16 @@ impl SyncEngine {
                         // Debounce bursts of IDLE notifications into one sync pass.
                         tokio::time::sleep(engine.cfg.debounce).await;
                         while ev_rx.try_recv().is_ok() {}
-                        if let Err(err) = engine.sync_once().await {
-                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
-                            if let Err(err2) = engine.sync_once().await
-                                && err2.is_sign_in_required()
-                            {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                     _ = wake_loop.notified() => {
-                        if let Err(err) = engine.sync_once().await {
-                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
-                            if let Err(err2) = engine.sync_once().await
-                                && err2.is_sign_in_required()
-                            {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
@@ -1306,17 +1288,8 @@ impl SyncEngine {
                         }
                     }
                     _ = poll_interval.tick() => {
-                        if let Err(err) = engine.sync_once().await {
-                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
-                            if let Err(err2) = engine.sync_once().await
-                                && err2.is_sign_in_required()
-                            {
-                                let _ = task_stop_tx.send(true);
-                                break;
-                            }
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         let _ = engine.sync_drafts().await;
                         if replay_deadline.is_none() {
@@ -1339,6 +1312,26 @@ impl SyncEngine {
             task: Mutex::new(Some(task)),
         }
     }
+}
+
+async fn sync_once_with_reconnect(
+    engine: &SyncEngine,
+    stop_rx: &watch::Receiver<bool>,
+    task_stop_tx: &watch::Sender<bool>,
+) -> bool {
+    if let Err(err) = engine.sync_once().await {
+        if err.is_sign_in_required() || !engine.reconnect(stop_rx).await {
+            let _ = task_stop_tx.send(true);
+            return false;
+        }
+        if let Err(err2) = engine.sync_once().await
+            && err2.is_sign_in_required()
+        {
+            let _ = task_stop_tx.send(true);
+            return false;
+        }
+    }
+    true
 }
 
 async fn run_replay_step(

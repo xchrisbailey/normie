@@ -33,10 +33,11 @@ final class NormieReaderTests: XCTestCase {
 
     private func findRuneScrollToTopSentinels(in root: UIView) -> [UIScrollView] {
         var result: [UIScrollView] = []
-        if let sv = root as? UIScrollView,
-           NSStringFromClass(type(of: sv)) == "RuneIosScrollToTopView"
-        {
-            result.append(sv)
+        if let sv = root as? UIScrollView {
+            let className = NSStringFromClass(type(of: sv))
+            if className == "RuneIosScrollToTopView" || className.hasSuffix(".RuneIosScrollToTopView") {
+                result.append(sv)
+            }
         }
         for sub in root.subviews {
             result.append(contentsOf: findRuneScrollToTopSentinels(in: sub))

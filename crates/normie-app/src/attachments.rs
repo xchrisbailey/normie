@@ -234,41 +234,38 @@ pub fn register_ios_attachment_ops(ops: IosAttachmentOps) {
 }
 
 #[allow(unsafe_code)]
-pub fn ios_preview_file(path: &Path) -> Result<(), String> {
+fn call_ios_attachment_op(
+    path: &Path,
+    bridge_name: &str,
+    failure_target: &str,
+    select_op: fn(IosAttachmentOps) -> unsafe extern "C" fn(*const std::ffi::c_char) -> bool,
+) -> Result<(), String> {
     let ops = *REGISTERED_IOS_ATTACHMENT_OPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ops) = ops else {
-        return Err("iOS attachment preview bridge is not registered".to_string());
+        return Err(format!(
+            "iOS attachment {bridge_name} bridge is not registered"
+        ));
     };
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
         .map_err(|_| "attachment path contains interior NUL".to_string())?;
+    let op = select_op(ops);
     // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string for the duration of the call.
-    let ok = unsafe { (ops.preview_file)(c_path.as_ptr()) };
+    let ok = unsafe { op(c_path.as_ptr()) };
     if ok {
         Ok(())
     } else {
-        Err("could not open attachment preview".to_string())
+        Err(format!("could not open attachment {failure_target}"))
     }
 }
 
-#[allow(unsafe_code)]
+pub fn ios_preview_file(path: &Path) -> Result<(), String> {
+    call_ios_attachment_op(path, "preview", "preview", |ops| ops.preview_file)
+}
+
 pub fn ios_share_file(path: &Path) -> Result<(), String> {
-    let ops = *REGISTERED_IOS_ATTACHMENT_OPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(ops) = ops else {
-        return Err("iOS attachment share bridge is not registered".to_string());
-    };
-    let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
-        .map_err(|_| "attachment path contains interior NUL".to_string())?;
-    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string for the duration of the call.
-    let ok = unsafe { (ops.share_file)(c_path.as_ptr()) };
-    if ok {
-        Ok(())
-    } else {
-        Err("could not open attachment share sheet".to_string())
-    }
+    call_ios_attachment_op(path, "share", "share sheet", |ops| ops.share_file)
 }
 
 /// Production attachment opener (`NSWorkspace` with `/usr/bin/open` fallback on macOS,

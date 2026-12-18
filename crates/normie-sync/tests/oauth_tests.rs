@@ -499,6 +499,16 @@ fn ios_public_client_config_and_reversed_scheme_validation() {
         GoogleClientConfig::ios_public("   ", None::<String>),
         Err(OAuthError::Config(_))
     ));
+    let placeholder_err = GoogleClientConfig::from_ios_reversed_scheme(
+        "com.googleusercontent.apps.normie-ios-placeholder",
+    )
+    .expect_err("placeholder Google OAuth scheme must be rejected");
+    assert!(
+        placeholder_err
+            .to_string()
+            .contains("GOOGLE_OAUTH_REVERSED_CLIENT_ID"),
+        "expected clear error mentioning GOOGLE_OAUTH_REVERSED_CLIENT_ID, got: {placeholder_err}"
+    );
 }
 
 #[test]

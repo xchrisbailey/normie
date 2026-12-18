@@ -85,6 +85,14 @@ impl fmt::Debug for GoogleClientConfig {
 
 fn validate_ios_scheme(raw: &str) -> Result<String, OAuthError> {
     let scheme = raw.trim();
+    if scheme
+        .to_ascii_lowercase()
+        .contains("normie-ios-placeholder")
+    {
+        return Err(OAuthError::Config(
+            "GOOGLE_OAUTH_REVERSED_CLIENT_ID is not configured (placeholder scheme); set it in Xcode build settings".to_string(),
+        ));
+    }
     if scheme.is_empty()
         || scheme.contains("$(")
         || scheme.chars().any(char::is_whitespace)
@@ -164,7 +172,12 @@ impl GoogleClientConfig {
         callback_scheme: Option<impl Into<String>>,
     ) -> Result<Self, OAuthError> {
         let client_id = client_id.into().trim().to_string();
-        if client_id.is_empty() || client_id.contains("$(") {
+        if client_id.is_empty()
+            || client_id.contains("$(")
+            || client_id
+                .to_ascii_lowercase()
+                .contains("normie-ios-placeholder")
+        {
             return Err(OAuthError::Config(
                 "missing or invalid iOS Google OAuth client_id".to_string(),
             ));

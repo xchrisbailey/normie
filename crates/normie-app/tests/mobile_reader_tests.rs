@@ -262,6 +262,249 @@ fn mobile_reader_edge_swipe_back_and_triage_bar_actions_work() {
     rt.frame(1.0 / 60.0);
     assert!(
         !rt.state.rows.iter().any(|r| r.key == first_key),
-        "Done in Reader must archive the active Thread"
+        "Done in Reader must mark the active Thread Done"
     );
+}
+
+#[test]
+fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selected_row() {
+    use normie_core::domain::{
+        Address, Mailbox, MailboxRole, RemoteHeader, SyncState, ThreadAction, thread_row_key,
+    };
+    use normie_core::store::ApplyChangesBatch;
+
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let now_ms = 1_700_000_000_000_i64;
+    let acct = "gmail:me@example.com";
+    store
+        .upsert_account(
+            acct,
+            normie_core::domain::AccountKind::Gmail,
+            "me@example.com",
+        )
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let header = |uid: u32, tid: &str, subj: &str, labels: Vec<&str>| RemoteHeader {
+        uid,
+        remote_id: format!("r-{uid}"),
+        thread_id: Some(tid.to_string()),
+        message_id: Some(format!("<{tid}@example.com>")),
+        in_reply_to: None,
+        references: None,
+        subject: subj.to_string(),
+        from: Some(Address {
+            name: Some("Sender".to_string()),
+            address: "sender@example.com".to_string(),
+        }),
+        to: vec![Address {
+            name: None,
+            address: "me@example.com".to_string(),
+        }],
+        date: now_ms - (uid as i64) * 1_000,
+        flags: Vec::new(),
+        labels: labels.into_iter().map(str::to_string).collect(),
+        is_list: Some(false),
+    };
+
+    store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 10,
+                    highest_modseq: Some("1".to_string()),
+                }),
+                reset: false,
+                headers: vec![
+                    header(1, "th-inbox", "Inbox First Thread", vec!["\\Inbox"]),
+                    header(2, "th-arch-1", "Archived One", vec![]),
+                    header(3, "th-arch-2", "Archived Two", vec![]),
+                    header(4, "th-arch-3", "Archived Three", vec![]),
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            now_ms,
+        )
+        .unwrap();
+    // Seed an available label "Travel" via a temporary label action on th-arch-2, then remove it.
+    let arch2_key = thread_row_key(acct, "th-arch-2");
+    store
+        .record_action(
+            &arch2_key,
+            &ThreadAction::Label {
+                label: "Travel".to_string(),
+                on: true,
+            },
+            now_ms,
+            0,
+        )
+        .unwrap();
+    store
+        .record_action(
+            &arch2_key,
+            &ThreadAction::Label {
+                label: "Travel".to_string(),
+                on: false,
+            },
+            now_ms,
+            0,
+        )
+        .unwrap();
+
+    let store_check = store.clone();
+    let app = App::new(app_spec(|| unreachable!("App::init overrides")));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init NormieApp")
+                .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let inbox_key = thread_row_key(acct, "th-inbox");
+    assert_eq!(rt.state.rows.len(), 1);
+    assert_eq!(rt.state.rows[0].key, inbox_key);
+
+    // Open archived thread th-arch-1 in Reader while Inbox row[0] remains selected_row().
+    let arch1_row = store_check
+        .thread_row(acct, "th-arch-1")
+        .unwrap()
+        .expect("th-arch-1");
+    assert!(rt.state.open_thread_row(arch1_row, None));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_row().unwrap().key, inbox_key);
+
+    // 1. Star in More sheet stars th-arch-1 (NOT th-inbox) and updates More sheet label to Unstar.
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-star").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .starred
+    );
+    assert!(
+        !rt.state.rows[0].starred,
+        "selected inbox row must not be starred"
+    );
+
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.accessibility_json().to_string().contains("Unstar"),
+        "More sheet must show Unstar for starred archived Reader thread"
+    );
+
+    // 2. Toggle Read in More sheet marks th-arch-1 read (NOT th-inbox).
+    rt.try_click("reader-more-read").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .unread
+    );
+    assert!(
+        rt.state.rows[0].unread,
+        "selected inbox row must stay unread"
+    );
+
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.accessibility_json().to_string().contains("Mark Unread"),
+        "More sheet must show Mark Unread for read archived Reader thread"
+    );
+
+    // 3. Apply Label in More sheet labels th-arch-1 (NOT th-inbox) and renders chip in Reader.
+    rt.try_click("reader-more-label").unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("label-picker-item-Travel").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .tags
+            .labels
+            .iter()
+            .any(|l| l == "Travel")
+    );
+    assert!(rt.find("reader-label-chip-Travel").is_some());
+    assert!(rt.state.rows[0].tags.labels.is_empty());
+
+    // 4. Mute in More sheet mutes th-arch-1 (NOT th-inbox) and closes Reader cleanly.
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-mute").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .tags
+            .muted
+    );
+    assert!(rt.state.reader.is_none());
+    assert_eq!(rt.state.rows.len(), 1);
+    assert!(!rt.state.rows[0].tags.muted);
+
+    // 5. Done in Reader bottom bar acts on th-arch-2 (NOT th-inbox) and leaves th-inbox in Inbox.
+    let arch2_row = store_check.thread_row(acct, "th-arch-2").unwrap().unwrap();
+    assert!(rt.state.open_thread_row(arch2_row, None));
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-done").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.reader.is_none());
+    assert_eq!(rt.state.undo_stack.last().unwrap().key, arch2_key);
+    assert_eq!(rt.state.rows.len(), 1);
+    assert_eq!(rt.state.rows[0].key, inbox_key);
+
+    // 6. Delete in Reader More sheet deletes th-arch-3 (NOT th-inbox).
+    let arch3_key = thread_row_key(acct, "th-arch-3");
+    let arch3_row = store_check.thread_row(acct, "th-arch-3").unwrap().unwrap();
+    assert!(rt.state.open_thread_row(arch3_row, None));
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-delete").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.reader.is_none());
+    assert_eq!(rt.state.undo_stack.last().unwrap().key, arch3_key);
+    let pending = store_check.pending_changes(acct, i64::MAX).unwrap();
+    assert!(
+        pending.iter().any(|c| {
+            c.thread_key == "th-arch-3"
+                && c.edit
+                    .add_labels
+                    .as_ref()
+                    .is_some_and(|ls| ls.iter().any(|l| l == "\\Trash"))
+        }),
+        "Delete in More sheet must queue Trash edit for th-arch-3: {pending:?}"
+    );
+    assert!(!pending.iter().any(|c| c.thread_key == "th-inbox"));
+    assert_eq!(rt.state.rows.len(), 1);
+    assert_eq!(rt.state.rows[0].key, inbox_key);
 }

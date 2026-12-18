@@ -159,7 +159,7 @@ final class NormieScheduledNotificationTests: XCTestCase {
         }
         let tappedThreadKey = try XCTUnwrap(earliestReq?.content.userInfo["threadKey"] as? String)
         XCTAssertTrue(
-            tappedThreadKey.withCString { normie_ios_selftest_tap_notification($0) }
+            ReaderSelftestHost.tapNotification(tappedThreadKey)
         )
         XCTAssertTrue(
             waitUntil {

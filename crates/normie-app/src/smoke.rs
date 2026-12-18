@@ -59,6 +59,16 @@ use std::thread;
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+fn overflow_warnings_excluding_split_measure(
+    rt: &rune::Runtime<NormieApp>,
+) -> Vec<rune::OverflowWarning> {
+    rt.overflow_warnings()
+        .into_iter()
+        // `split-measure-row` is an intentionally offscreen, unclipped measurement strip.
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect()
+}
+
 #[derive(Default)]
 struct SmokeAttachmentOpener {
     opened: Mutex<Vec<(PathBuf, Vec<u8>)>>,
@@ -3022,12 +3032,7 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         return Err("applying Label from mobile LabelPicker did not update row".to_string());
     }
 
-    let warnings: Vec<_> = rt
-        .overflow_warnings()
-        .into_iter()
-        // `split-measure-row` is an intentionally offscreen, unclipped measurement strip.
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect();
+    let warnings = overflow_warnings_excluding_split_measure(&rt);
     if !warnings.is_empty() {
         return Err(format!(
             "unexpected layout overflow warnings at 393x852: {warnings:?}"
@@ -3224,11 +3229,7 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
             "mobile Gmail retry button rect {retry_rect:?} violates >= 44pt or safe area"
         ));
     }
-    let banner_warnings: Vec<_> = rt
-        .overflow_warnings()
-        .into_iter()
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect();
+    let banner_warnings = overflow_warnings_excluding_split_measure(&rt);
     if !banner_warnings.is_empty() {
         return Err(format!(
             "unexpected overflow warnings on mobile Gmail re-auth banner: {banner_warnings:?}"
@@ -3376,12 +3377,12 @@ pub fn verify_mobile_reader_smoke() -> Result<(), String> {
         return Err("reader-more-cancel must restore Reader NativeView".into());
     }
 
-    // Bottom triage bar: Done archives active Thread.
+    // Bottom triage bar: Done marks active Thread Done.
     rt.try_click("reader-done")
         .map_err(|e| format!("tap reader-done: {e}"))?;
     rt.frame(1.0 / 60.0);
     if rt.state.rows.iter().any(|r| r.key == first.key) {
-        return Err("reader-done did not archive active Thread".into());
+        return Err("reader-done did not mark active Thread Done".into());
     }
 
     // Left-edge swipe back closes Reader back to Unified Inbox.
@@ -3549,7 +3550,6 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
         "composer-copies-btn",
         "composer-attach-btn",
         "composer-attach-photo-btn",
-        "composer-snippets-btn",
         "composer-remind-btn",
         "composer-send-later-btn",
         "composer-discard-btn",
@@ -3563,6 +3563,9 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
                 safe_area[0]
             ));
         }
+    }
+    if rt.find("composer-snippets-btn").is_some() {
+        return Err("mobile composer must not render desktop Snippets button".to_string());
     }
     let (body_rect, _) = rt
         .presented("composer-body")
@@ -4006,11 +4009,7 @@ Older orbital smoke-telemetry-needle record.\r\n"
     if rt.state.search.results.is_empty() {
         return Err("mobile local FTS5 search returned no results offline".to_string());
     }
-    let search_warnings: Vec<_> = rt
-        .overflow_warnings()
-        .into_iter()
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect();
+    let search_warnings = overflow_warnings_excluding_split_measure(&rt);
     if !search_warnings.is_empty() {
         return Err(format!(
             "unexpected overflow warnings in mobile search: {search_warnings:?}"
@@ -4580,13 +4579,7 @@ pub fn verify_mobile_settings_smoke() -> Result<(), String> {
         .map_err(|e| format!("open mobile Settings: {e}"))?;
     rt.try_click("settings-tab-appearance")
         .map_err(|e| format!("open Appearance tab: {e}"))?;
-    if !rt
-        .overflow_warnings()
-        .into_iter()
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect::<Vec<_>>()
-        .is_empty()
-    {
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
         return Err("overflow warnings in mobile Settings -> Appearance".to_string());
     }
     rt.try_click("settings-mode-light")
@@ -4597,13 +4590,7 @@ pub fn verify_mobile_settings_smoke() -> Result<(), String> {
     // 2. Splits: toggle notifications and reorder
     rt.try_click("settings-tab-splits")
         .map_err(|e| format!("open Splits tab: {e}"))?;
-    if !rt
-        .overflow_warnings()
-        .into_iter()
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect::<Vec<_>>()
-        .is_empty()
-    {
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
         return Err("overflow warnings in mobile Settings -> Splits".to_string());
     }
     rt.try_click("split-notify-newsletters")
@@ -4629,13 +4616,7 @@ pub fn verify_mobile_settings_smoke() -> Result<(), String> {
         .map_err(|e| format!("open Accounts tab: {e}"))?;
     rt.try_click(&format!("settings-account-remove-{victim_id}"))
         .map_err(|e| format!("tap Remove on victim account: {e}"))?;
-    if !rt
-        .overflow_warnings()
-        .into_iter()
-        .filter(|w| w.path != "root/split-measure-row")
-        .collect::<Vec<_>>()
-        .is_empty()
-    {
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
         return Err("overflow warnings in mobile Account removal confirmation".to_string());
     }
     rt.try_click(&format!("settings-account-remove-confirm-{victim_id}"))

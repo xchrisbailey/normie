@@ -449,23 +449,25 @@ fn accounts_tab(
                             .child(text("Sign in again").font(note_style).color(palette.accent)),
                     );
                 }
-                let id_idents = acct_id.clone();
-                row_actions = row_actions.child(
-                    action_pill_tx(
-                        format!("account-identities-btn-{id_idents}"),
-                        "Identities…",
-                        format!("Identities for {}", acct.email),
-                        true,
-                        palette,
-                        note_style,
-                        move |app, tx| {
-                            app.open_identity_editor(&id_idents);
-                            tx.scroll_to_bottom_instant("settings-scroll");
-                        },
-                    )
-                    .min_h(if is_compact { 44.0 } else { 0.0 })
-                    .min_w(if is_compact { 44.0 } else { 0.0 }),
-                );
+                if !is_compact && !cfg!(target_os = "ios") {
+                    let id_idents = acct_id.clone();
+                    row_actions = row_actions.child(
+                        action_pill_tx(
+                            format!("account-identities-btn-{id_idents}"),
+                            "Identities…",
+                            format!("Identities for {}", acct.email),
+                            true,
+                            palette,
+                            note_style,
+                            move |app, tx| {
+                                app.open_identity_editor(&id_idents);
+                                tx.scroll_to_bottom_instant("settings-scroll");
+                            },
+                        )
+                        .min_h(0.0)
+                        .min_w(0.0),
+                    );
+                }
                 let id_rem = acct_id.clone();
                 row_actions.child(
                     action_pill(
@@ -575,7 +577,10 @@ fn accounts_tab(
     };
 
     root = root.child(add_bar);
-    if let Some(ed) = &state.identity_editor {
+    if !is_compact
+        && !cfg!(target_os = "ios")
+        && let Some(ed) = &state.identity_editor
+    {
         root = root.child(identity_editor_panel(
             ed,
             is_compact,
@@ -1406,44 +1411,49 @@ fn splits_tab(
     label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
+    let is_mobile = is_compact || cfg!(target_os = "ios");
     let min_touch = if is_compact { 44.0 } else { 0.0 };
-    let mut list_col = col().key("settings-splits-list").w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .justify_between()
-            .center_y()
+    let mut header_row = row().w_full().gap(12.0).justify_between().center_y().child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text("Splits").font(heading_style).color(palette.fg))
             .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text("Splits").font(heading_style).color(palette.fg))
-                    .child(
-                        text("Tabs over the Unified Inbox, saved to splits.json.")
-                            .font(note_style)
-                            .color(palette.fg3)
-                            .wrap(),
-                    ),
-            )
-            .child(
-                action_pill_tx(
-                    "split-new-btn".to_string(),
-                    "+ New Split",
-                    "New Split".to_string(),
-                    true,
-                    palette,
-                    label_style,
-                    |app, tx| {
-                        app.split_editor.reset();
-                        tx.scroll_to_bottom_instant("settings-scroll");
-                    },
-                )
-                .min_h(min_touch)
-                .min_w(min_touch)
-                .center(),
+                text(if is_mobile {
+                    "Choose which Splits notify you and their tab order."
+                } else {
+                    "Tabs over the Unified Inbox, saved to splits.json."
+                })
+                .font(note_style)
+                .color(palette.fg3)
+                .wrap(),
             ),
     );
+    if !is_mobile {
+        header_row = header_row.child(
+            action_pill_tx(
+                "split-new-btn".to_string(),
+                "+ New Split",
+                "New Split".to_string(),
+                true,
+                palette,
+                label_style,
+                |app, tx| {
+                    app.split_editor.reset();
+                    tx.scroll_to_bottom_instant("settings-scroll");
+                },
+            )
+            .min_h(min_touch)
+            .min_w(min_touch)
+            .center(),
+        );
+    }
+    let mut list_col = col()
+        .key("settings-splits-list")
+        .w_full()
+        .gap(8.0)
+        .child(header_row);
 
     let min_movable = usize::from(state.split_entries.first().is_some_and(|e| e.id == "inbox"));
     let last_idx = state.split_entries.len().saturating_sub(1);
@@ -1593,17 +1603,19 @@ fn splits_tab(
                                 .child(notify_toggle),
                         ),
                 )
-                .child(
-                    row()
+                .child({
+                    let mut actions = row()
                         .w_full()
                         .flex_wrap()
                         .gap(6.0)
                         .center_y()
                         .child(up_btn)
-                        .child(down_btn)
-                        .child(edit_btn)
-                        .child(del_btn),
-                )
+                        .child(down_btn);
+                    if !is_mobile {
+                        actions = actions.child(edit_btn).child(del_btn);
+                    }
+                    actions
+                })
         } else {
             row()
                 .key(format!("split-row-{id}"))
@@ -1628,16 +1640,18 @@ fn splits_tab(
                     },
                 )
                 .child(info_col)
-                .child(
-                    row()
+                .child({
+                    let mut actions = row()
                         .gap(6.0)
                         .center_y()
                         .child(notify_toggle)
                         .child(up_btn)
-                        .child(down_btn)
-                        .child(edit_btn)
-                        .child(del_btn),
-                )
+                        .child(down_btn);
+                    if !is_mobile {
+                        actions = actions.child(edit_btn).child(del_btn);
+                    }
+                    actions
+                })
         };
         list_col = list_col.child(card_el);
     }
@@ -1934,7 +1948,10 @@ fn splits_tab(
     }
     form = form.child(form_actions);
 
-    let mut root = col().w_full().gap(20.0).child(list_col).child(form);
+    let mut root = col().w_full().gap(20.0).child(list_col);
+    if !is_mobile {
+        root = root.child(form);
+    }
     if !state.split_problems.is_empty() {
         root = root.child(
             text(format!(
@@ -2225,12 +2242,8 @@ fn appearance_tab(
         );
     }
 
-    if is_compact {
-        col()
-            .w_full()
-            .gap(28.0)
-            .child(theme_section)
-            .child(look_section)
+    if is_compact || cfg!(target_os = "ios") {
+        col().w_full().gap(28.0).child(theme_section)
     } else {
         col()
             .w_full()

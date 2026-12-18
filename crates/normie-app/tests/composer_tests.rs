@@ -1111,7 +1111,6 @@ fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_r
         "composer-from-btn",
         "composer-copies-btn",
         "composer-attach-btn",
-        "composer-snippets-btn",
         "composer-remind-btn",
         "composer-send-later-btn",
         "composer-discard-btn",
@@ -1130,6 +1129,10 @@ fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_r
             safe_area[0]
         );
     }
+    assert!(
+        rt.find("composer-snippets-btn").is_none(),
+        "mobile composer must hide desktop Snippets button"
+    );
 
     let (body_rect, _) = rt
         .presented("composer-body")
@@ -2102,5 +2105,73 @@ fn mobile_sent_thread_reminder_from_reader_more_schedules_and_returns_to_inbox()
     assert!(
         rt.accessibility_json().to_string().contains("Reminder"),
         "expected Reminder badge in Unified Inbox"
+    );
+}
+
+#[test]
+fn mobile_toasts_stack_clears_outbox_toast_and_compose_fab_393x852() {
+    let tmp = TempDir::new("mobile-toasts-overlap");
+    let store = Store::open(tmp.0.join("test.sqlite")).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+    let app = App::new(app_spec(|| unreachable!("App::init overrides")));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile NormieApp")
+                .with_app_handle(handle)
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Queue an Outbox message so outbox-toast is visible at bottom-left, then push a triage Undo toast.
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.try_click("composer-to").unwrap();
+    send_text(&mut rt, "bob@example.com");
+    rt.try_click("composer-subject").unwrap();
+    send_text(&mut rt, "Overlap check");
+    rt.try_click("composer-send-btn").unwrap();
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.mark_selected_done(None));
+    let toast_id = rt.state.push_undo_toast("Marked Done");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let (fab_rect, _) = rt.presented("tool-compose-btn").expect("tool-compose-btn");
+    let (outbox_rect, _) = rt.presented("outbox-toast").expect("outbox-toast");
+    let (toast_rect, _) = rt
+        .presented(&format!("toast-{toast_id}"))
+        .expect("toast card");
+
+    assert!(
+        toast_rect[0] + toast_rect[2] <= fab_rect[0] - 2.0,
+        "toasts-region {toast_rect:?} overlaps Compose FAB {fab_rect:?}"
+    );
+    assert!(
+        toast_rect[1] + toast_rect[3] <= outbox_rect[1] - 2.0,
+        "toasts-region {toast_rect:?} overlaps outbox-toast {outbox_rect:?}"
+    );
+    assert!(
+        toast_rect[1] + toast_rect[3] <= 852.0 - safe_area[2],
+        "toasts-region {toast_rect:?} violates bottom safe area"
     );
 }

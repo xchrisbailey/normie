@@ -25,11 +25,8 @@ impl NormieApp {
     /// Opens the pure Rune `TextEdit` Composer for a new message (`c` / `compose.new`).
     pub fn open_compose_new(&mut self, _tx: Option<&mut Tx>) {
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
-        self.reader_more_open = false;
+        self.dismiss_overlays();
         self.composer = Some(ComposerState::new_blank(&self.accounts));
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -102,11 +99,8 @@ impl NormieApp {
         };
 
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
-        self.reader_more_open = false;
+        self.dismiss_overlays();
         self.composer = Some(draft);
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -179,14 +173,12 @@ impl NormieApp {
             return false;
         };
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
+        self.dismiss_overlays();
         self.composer = Some(ComposerState::from_draft(
             draft_id,
             &content,
             &self.accounts,
         ));
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -737,11 +729,9 @@ impl NormieApp {
         }
         let _ = self.reconcile_scheduled_notifications();
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.key_help_open = false;
+        self.dismiss_overlays();
         self.composer = Some(ComposerState::from_outgoing(&msg, &self.accounts));
         self.mark_composer_dirty(tx);
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
     }
