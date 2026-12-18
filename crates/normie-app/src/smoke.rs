@@ -2216,6 +2216,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_accounts_and_sync_smoke()?;
     verify_mobile_reader_smoke()?;
     verify_mobile_composer_and_undo_send_smoke()?;
+    verify_mobile_search_and_labels_smoke()?;
 
     Ok(())
 }
@@ -3688,6 +3689,262 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
         .is_none_or(|c| c.from.address != "me@example.com")
     {
         return Err("mobile Identity picker did not switch From address".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Search (safe areas, >= 44 pt targets, offline local FTS5, and explicit
+/// `"Search server"`) plus searchable `Labels` bottom sheet (Gmail multi-select via Reader
+/// `More` -> `Label` and folder-only IMAP single-move) at iPhone `393×852 @3x`.
+pub fn verify_mobile_search_and_labels_smoke() -> Result<(), String> {
+    use crate::ui::search::ServerSearchState;
+    use normie_sync::provider::{FakeMailProvider, MailProvider};
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile search smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile search smoke store: {e}"))?;
+
+    let older_raw = b"From: Katherine Johnson <katherine@example.com>\r\n\
+Subject: Archived Smoke Telemetry\r\n\
+Date: Sun, 01 Jan 2023 10:00:00 +0000\r\n\
+Message-ID: <smoke-orbit@normie.test>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Older orbital smoke-telemetry-needle record.\r\n"
+        .to_vec();
+    let fake_provider = FakeMailProvider::gmail("me@example.com")
+        .with_account_id("fake:me@example.com")
+        .with_raw_message("[Gmail]/All Mail", 997, older_raw);
+
+    let icloud = "imap:bob@icloud.com";
+    store
+        .upsert_account(icloud, AccountKind::Imap, "bob@icloud.com")
+        .map_err(|e| format!("upsert smoke icloud account: {e}"))?;
+    store
+        .set_mailboxes(
+            icloud,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "Projects".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .map_err(|e| format!("set smoke icloud mailboxes: {e}"))?;
+    store
+        .apply_changes(
+            icloud,
+            "INBOX",
+            &ApplyChangesBatch {
+                headers: vec![RemoteHeader {
+                    uid: 1,
+                    remote_id: "INBOX:1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<ic-smoke-1@icloud.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "iCloud Smoke Folder Item".to_string(),
+                    from: Some(Address {
+                        name: Some("Bob".to_string()),
+                        address: "bob@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "bob@icloud.com".to_string(),
+                    }],
+                    date: 1_800_000_000_000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            1_800_000_000_000,
+        )
+        .map_err(|e| format!("seed smoke icloud row: {e}"))?;
+
+    let store_check = store.clone();
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            let providers: Vec<Box<dyn MailProvider>> = vec![Box::new(fake_provider)];
+            NormieApp::from_store_with_providers(
+                store,
+                providers,
+                Appearance::default(),
+                ColorMode::System,
+            )
+            .expect("init mobile search smoke NormieApp")
+            .with_accounts(vec![
+                Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: icloud.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "bob@icloud.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Offline local FTS5 search.
+    rt.state.set_network_offline(true);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("tap tool-search-btn: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in ["search-input", "search-close-btn"] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 || rect[1] < safe_area[0] || rect[1] + rect[3] > 542.5 {
+            return Err(format!("mobile search control {key} invalid rect {rect:?}"));
+        }
+    }
+    for ch in "budget".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("mobile local FTS5 search returned no results offline".to_string());
+    }
+    let search_warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    if !search_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile search: {search_warnings:?}"
+        ));
+    }
+
+    // 2. Online explicit "Search server" fetches older archived message and opens it in Reader.
+    rt.try_click("search-close-btn")
+        .map_err(|e| format!("close mobile search: {e}"))?;
+    rt.state.set_network_offline(false);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("reopen mobile search: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    for ch in "smoke-telemetry-needle".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if !rt.state.search.results.is_empty() {
+        return Err(
+            "older server message should not be in SQLite before Search server".to_string(),
+        );
+    }
+    let (srv_rect, _) = rt
+        .presented("search-server-btn")
+        .ok_or_else(|| "missing presented search-server-btn".to_string())?;
+    if srv_rect[3] < 43.9 {
+        return Err(format!("search-server-btn height {} < 44pt", srv_rect[3]));
+    }
+    rt.try_click("search-server-btn")
+        .map_err(|e| format!("tap search-server-btn: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !matches!(
+        rt.state.search.server,
+        ServerSearchState::Done { fetched: 1 }
+    ) || rt.state.search.results.len() != 1
+    {
+        return Err("mobile Search server did not fetch archived result".to_string());
+    }
+    let srv_res = rt.state.search.results[0].clone();
+    let srv_res_key = format!(
+        "search-result-{}-{}",
+        srv_res.account_id, srv_res.thread_key
+    );
+    rt.try_click(&srv_res_key)
+        .map_err(|e| format!("open server result in Reader: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(srv_res.key.as_str()) {
+        return Err("tapping mobile server search result did not open Reader".to_string());
+    }
+
+    // 3. Labels bottom sheet from Reader More -> Label (multi-select on Gmail) + folder-only single-move.
+    rt.try_click("reader-more")
+        .map_err(|e| format!("tap reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("tap reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.open || rt.state.label_picker.thread_key != srv_res.key {
+        return Err(
+            "Reader More -> Label did not open LabelPicker for active Reader Thread".to_string(),
+        );
+    }
+    rt.try_click("label-picker-item-Travel")
+        .map_err(|e| format!("apply Travel from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more")
+        .map_err(|e| format!("reopen reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("reopen reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("label-picker-item-Receipts")
+        .map_err(|e| format!("multi-select Receipts from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let labeled = store_check
+        .thread_row(&srv_res.account_id, &srv_res.thread_key)
+        .map_err(|e| format!("query labeled thread: {e}"))?
+        .ok_or_else(|| "missing labeled thread row".to_string())?;
+    if labeled.tags.labels != vec!["Travel".to_string(), "Receipts".to_string()] {
+        return Err(format!(
+            "expected Gmail multi-select labels [Travel, Receipts], got {:?}",
+            labeled.tags.labels
+        ));
+    }
+
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close Reader via reader-back: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let ic_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.account_id == icloud)
+        .ok_or_else(|| "missing folder-only iCloud row in Inbox".to_string())?
+        .clone();
+    if !rt.state.open_label_picker_for_key(&ic_row.key, None) {
+        return Err("open_label_picker_for_key failed for iCloud row".to_string());
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.moves {
+        return Err("expected moves=true for folder-only iCloud row".to_string());
+    }
+    rt.try_click("label-picker-item-Projects")
+        .map_err(|e| format!("single-move iCloud row to Projects: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.iter().any(|r| r.key == ic_row.key) {
+        return Err("single-move to Projects did not remove iCloud row from Inbox".to_string());
     }
 
     Ok(())
