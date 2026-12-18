@@ -215,12 +215,26 @@ fn xcodeproj_wires_entitlements_privacy_manifest_and_oauth_build_setting() {
         "normie_ios_set_google_oauth_client",
         "normie_ios_register_oauth_handler",
         "normie_ios_complete_gmail_oauth",
+        "normie_ios_prepare_notifications",
+        "normie_ios_bg_refresh_cancel_new",
+        "normie_ios_bg_refresh_cancel",
+        "normie_ios_bg_refresh_cancel_free",
+        "normie_ios_bg_refresh_run",
     ] {
         assert!(
             header.contains(sym),
-            "normie_ios.h missing OAuth C FFI symbol `{sym}`"
+            "normie_ios.h missing OAuth/BG C FFI symbol `{sym}`"
         );
     }
+
+    let app_delegate =
+        std::fs::read_to_string(repo_root().join("ios/Normie/Normie/AppDelegate.swift"))
+            .expect("read AppDelegate.swift");
+    assert!(
+        app_delegate.contains("BGTaskScheduler.shared.register")
+            && app_delegate.contains("dev.normie.app.refresh"),
+        "AppDelegate.swift must register BGAppRefreshTask dev.normie.app.refresh at launch"
+    );
 }
 
 #[test]

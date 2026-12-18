@@ -80,6 +80,13 @@ pub enum MockFault {
     DropConnection,
 }
 
+#[derive(Debug)]
+struct CommandStall {
+    prefix_upper: String,
+    stalled_tx: tokio::sync::oneshot::Sender<()>,
+    release_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// Shared mutable state of a [`MockImapServer`].
 #[derive(Debug)]
 pub struct MockImapState {
@@ -91,6 +98,7 @@ pub struct MockImapState {
     pub fail_next_select: Option<String>,
     pub fail_store_or_move: VecDeque<MockFault>,
     pub recorded_commands: Vec<String>,
+    command_stalls: VecDeque<CommandStall>,
     next_gmail_id: u64,
 }
 
@@ -151,6 +159,7 @@ impl MockImapState {
             fail_next_select: None,
             fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
+            command_stalls: VecDeque::new(),
             next_gmail_id: 1_000_000_000,
         }
     }
@@ -188,6 +197,7 @@ impl MockImapState {
             fail_next_select: None,
             fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
+            command_stalls: VecDeque::new(),
             next_gmail_id: 2_000_000_000,
         }
     }
@@ -223,6 +233,7 @@ impl MockImapState {
             fail_next_select: None,
             fail_store_or_move: VecDeque::new(),
             recorded_commands: Vec::new(),
+            command_stalls: VecDeque::new(),
             next_gmail_id: 3_000_000_000,
         }
     }
@@ -347,6 +358,30 @@ impl MockImapServer {
     pub async fn queue_store_or_move_faults(&self, faults: Vec<MockFault>) {
         let mut st = self.state.lock().await;
         st.fail_store_or_move.extend(faults);
+    }
+
+    /// Stalls the next IMAP command matching `command_prefix` (case-insensitive, e.g. `"UID FETCH"`
+    /// or `"EXAMINE"`). Returns `(stalled_rx, release_tx)`: `stalled_rx` fires once the server
+    /// receives the matching command, and the connection waits on `release_tx` before replying.
+    pub async fn stall_next_command(
+        &self,
+        command_prefix: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.state
+            .lock()
+            .await
+            .command_stalls
+            .push_back(CommandStall {
+                prefix_upper: command_prefix.trim().to_ascii_uppercase(),
+                stalled_tx,
+                release_rx,
+            });
+        (stalled_rx, release_tx)
     }
 
     /// Returns a snapshot of the stored message in `mailbox` at `uid`, if present.
@@ -521,6 +556,23 @@ async fn handle_connection(
         let Some((tag, rest)) = trimmed.split_once(' ') else {
             continue;
         };
+        let matching_stall = {
+            let mut st = state.lock().await;
+            let rest_upper = rest.to_ascii_uppercase();
+            if let Some(pos) = st
+                .command_stalls
+                .iter()
+                .position(|s| rest_upper.starts_with(&s.prefix_upper))
+            {
+                st.command_stalls.remove(pos)
+            } else {
+                None
+            }
+        };
+        if let Some(stall) = matching_stall {
+            let _ = stall.stalled_tx.send(());
+            let _ = stall.release_rx.await;
+        }
         let (cmd, args) = match rest.split_once(' ') {
             Some((c, a)) => (c.to_ascii_uppercase(), a.trim()),
             None => (rest.to_ascii_uppercase(), ""),

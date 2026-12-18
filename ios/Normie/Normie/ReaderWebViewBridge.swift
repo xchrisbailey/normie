@@ -352,6 +352,10 @@ enum ReaderSelftestHost {
         normie_ios_selftest_set_more_sheet(open)
     }
 
+    static func tapNthNotification(_ index: Int) -> Bool {
+        normie_ios_selftest_tap_nth_notification(UInt(max(0, index)))
+    }
+
     static func activeRuneView() -> UIView? {
         let window = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }

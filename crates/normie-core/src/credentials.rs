@@ -136,6 +136,7 @@ pub enum AccountMigrationOutcome {
     AlreadyPresent,
     Migrated,
     SkippedFake,
+    TransientlyLocked,
     AlreadyNeedsSignIn,
     NeedsSignIn { reason: String },
 }
@@ -259,6 +260,7 @@ fn check_native_credential_presence(
                 Ok(None)
             }
         }
+        Err(CredentialStoreError::Denied) => Ok(Some(AccountMigrationOutcome::TransientlyLocked)),
         Err(err) => Ok(Some(AccountMigrationOutcome::NeedsSignIn {
             reason: format!("native credential check failed: {err}"),
         })),

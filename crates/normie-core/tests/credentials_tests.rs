@@ -1,6 +1,7 @@
 use normie_core::credentials::{
-    AccountMigrationOutcome, CredentialStore, InMemoryCredentialStore, account_service_name,
-    load_and_migrate_accounts, migrate_electron_credentials, reconcile_native_accounts,
+    AccountMigrationOutcome, CredentialStore, CredentialStoreError, InMemoryCredentialStore,
+    StoredCredential, account_service_name, load_and_migrate_accounts,
+    migrate_electron_credentials, reconcile_native_accounts,
 };
 use normie_core::domain::AccountKind;
 use normie_core::safe_storage::{
@@ -487,4 +488,70 @@ fn reconcile_native_accounts_skips_electron_fallback_and_preserves_native_creden
     assert_eq!(accounts[1].status, ElectronAccountStatus::NeedsSignIn);
     assert_eq!(accounts[2].status, ElectronAccountStatus::NeedsSignIn);
     assert_eq!(accounts[3].status, ElectronAccountStatus::Ok);
+}
+
+struct DeniedCredentialStore;
+
+impl CredentialStore for DeniedCredentialStore {
+    fn read(&self, _service: &str) -> Result<Option<StoredCredential>, CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+
+    fn write(
+        &self,
+        _service: &str,
+        _account: &str,
+        _secret: &[u8],
+    ) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+
+    fn delete(&self, _service: &str) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+}
+
+#[test]
+fn denied_credential_store_skips_account_without_marking_needs_sign_in() {
+    let dir = std::env::temp_dir().join(format!("normie-cred-denied-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let accounts_path = dir.join("accounts.json");
+    let acct_id = "gmail:locked@example.com";
+    write_accounts_file(
+        &accounts_path,
+        &[AccountRecord {
+            id: acct_id.to_string(),
+            kind: AccountKind::Gmail,
+            email: "locked@example.com".to_string(),
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: None,
+        }],
+    )
+    .unwrap();
+
+    let denied = DeniedCredentialStore;
+    let (loaded, report) = load_and_migrate_accounts(&dir, &denied).unwrap();
+    assert!(!report.accounts_updated);
+    assert_eq!(report.needs_sign_in_count(), 0);
+    assert_eq!(
+        report.entries[0].outcome,
+        AccountMigrationOutcome::TransientlyLocked
+    );
+    assert_eq!(loaded[0].status, ElectronAccountStatus::Ok);
+
+    let persisted = read_accounts_file(&accounts_path).unwrap();
+    assert_eq!(persisted[0].status, ElectronAccountStatus::Ok);
+
+    let mut direct = persisted;
+    let direct_report = reconcile_native_accounts(&mut direct, &denied);
+    assert!(!direct_report.accounts_updated);
+    assert_eq!(direct[0].status, ElectronAccountStatus::Ok);
+    assert_eq!(
+        direct_report.entries[0].outcome,
+        AccountMigrationOutcome::TransientlyLocked
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -70,6 +70,28 @@ impl NormieApp {
         changed
     }
 
+    /// Attaches or replaces the [`BadgeSink`] and synchronizes the app icon unread badge.
+    pub fn set_badge_sink(&mut self, sink: Arc<dyn BadgeSink>) {
+        self.badge_sink = sink;
+        self.last_badge_count = None;
+        self.sync_badge();
+    }
+
+    /// Returns the unread non-snoozed `Thread` count across the `Unified Inbox`.
+    pub fn unread_badge_count(&self) -> usize {
+        unread_badge_count(&self.all_rows)
+    }
+
+    /// Synchronizes the app icon badge count whenever the unread count changes.
+    pub fn sync_badge(&mut self) {
+        let count = u32::try_from(self.unread_badge_count()).unwrap_or(u32::MAX);
+        if self.last_badge_count == Some(count) {
+            return;
+        }
+        self.last_badge_count = Some(count);
+        let _ = self.badge_sink.set_badge(count);
+    }
+
     /// Attaches or replaces the [`TraySink`] and synchronizes the live tray badge and menu.
     #[cfg(target_os = "macos")]
     pub fn set_tray_sink(&mut self, sink: Arc<dyn TraySink>) {
@@ -281,39 +303,17 @@ impl NormieApp {
 
     /// Clock-injected variant of [`NormieApp::on_arrived_threads`] for deterministic tests.
     pub fn on_arrived_threads_at(&mut self, arrived_keys: &[String], now_ms: i64) -> usize {
-        let mut seen = HashSet::new();
-        let mut emitted = 0usize;
         self.note_mail_check_arrivals(arrived_keys.iter().collect::<HashSet<_>>().len());
-        for key in arrived_keys {
-            if !seen.insert(key.as_str()) {
-                continue;
-            }
-            if let Some(&last_ms) = self.recent_notifications.get(key)
-                && now_ms.saturating_sub(last_ms) < NOTIFY_QUIET_MS
-            {
-                continue;
-            }
-            let row = self
-                .all_rows
-                .iter()
-                .find(|r| r.key == *key)
-                .cloned()
-                .or_else(|| {
-                    parse_thread_key(key)
-                        .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
-                });
-            let Some(row) = row else {
-                continue;
-            };
-            if !self.splits.iter().any(|s| s.notify && s.matches(&row)) {
-                continue;
-            }
-            let payload = build_notification_payload(&row);
-            if self.notification_sink.post(&payload) {
-                self.recent_notifications.insert(key.clone(), now_ms);
-                emitted += 1;
-            }
-        }
+        let emitted = notify_arrived_threads(
+            &self.store,
+            &self.splits,
+            Some(&self.all_rows),
+            arrived_keys,
+            &mut self.recent_notifications,
+            now_ms,
+            self.notification_sink.as_ref(),
+        );
+        self.sync_badge();
         emitted
     }
 
@@ -324,6 +324,9 @@ impl NormieApp {
         self.composer = None;
         self.close_overlays(tx.as_deref_mut());
 
+        if !self.all_rows.iter().any(|r| r.key == thread_key) {
+            let _ = self.refresh_inbox();
+        }
         let row = self
             .all_rows
             .iter()

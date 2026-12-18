@@ -538,6 +538,7 @@ impl NormieApp {
         }
         #[cfg(target_os = "macos")]
         self.sync_tray();
+        self.sync_badge();
     }
 
     /// Opens `Split` `id`, resetting selection to the top of the list.

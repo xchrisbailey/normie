@@ -1415,3 +1415,214 @@ async fn imap_envelope_unescapes_quoted_subject_and_handles_non_uidplus_delete()
     direct.close().await.unwrap();
     assert!(server.mailbox_uids("INBOX").await.is_empty());
 }
+
+#[tokio::test]
+async fn sync_inbox_delta_replays_pending_syncs_only_inbox_headers_without_bodies() {
+    let server = MockImapServer::start_generic_imap().await.unwrap();
+    let base_ms = now_ms() - 30_000;
+
+    let raw_inbox1 = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@example.com",
+        "Inbox Header Only 1",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<delta-1@example.com>",
+        "Body 1 should not be fetched during delta.",
+    );
+    let raw_archive = sample_rfc5322(
+        "Grace <grace@example.com>",
+        "me@example.com",
+        "Archive Ignored",
+        "Tue, 08 Dec 2026 12:01:00 +0000",
+        "<delta-arch@example.com>",
+        "Archive body.",
+    );
+    let uid_1 = server
+        .deliver_message("INBOX", raw_inbox1, vec![], vec![], None, base_ms)
+        .await;
+    server
+        .deliver_message("Archive", raw_archive, vec![], vec![], None, base_ms + 500)
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@example.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@example.com".to_string(),
+        auth: ImapAuth::Password("pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@example.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    // 1. Initial delta sync: headers only for INBOX, no Archive sync, no body fetches.
+    let first = engine.sync_inbox_delta(&cancel_rx).await.unwrap();
+    assert!(!first.canceled);
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].subject, "Inbox Header Only 1");
+    assert!(store.mailbox_state(&acct_id, "Archive").unwrap().is_none());
+    let missing_bodies = store.uids_needing_bodies(&acct_id, "INBOX", 0, 10).unwrap();
+    assert_eq!(
+        missing_bodies,
+        vec![uid_1],
+        "sync_inbox_delta must be header-only"
+    );
+
+    // 2. Queue a local Done triage + deliver a second INBOX message -> next delta replays & fetches delta.
+    let key_1 = inbox[0].key.clone();
+    store
+        .record_action(&key_1, &ThreadAction::Done, now_ms(), 0)
+        .unwrap();
+
+    let fresh_date = chrono::DateTime::from_timestamp_millis(now_ms())
+        .unwrap()
+        .to_rfc2822();
+    let raw_inbox2 = sample_rfc5322(
+        "Lin <lin@example.com>",
+        "me@example.com",
+        "Inbox Delta Arrival 2",
+        &fresh_date,
+        "<delta-2@example.com>",
+        "Body 2.",
+    );
+    server
+        .deliver_message("INBOX", raw_inbox2, vec![], vec![], None, base_ms + 5000)
+        .await;
+
+    let second = engine.sync_inbox_delta(&cancel_rx).await.unwrap();
+    assert!(!second.canceled);
+    assert_eq!(second.new_mail, 1);
+    assert_eq!(second.arrived_threads.len(), 1);
+    assert_eq!(server.mailbox_messages("Archive").await.len(), 2);
+    assert_eq!(server.mailbox_messages("INBOX").await.len(), 1);
+
+    let after = store.unified_inbox(10).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].subject, "Inbox Delta Arrival 2");
+}
+
+#[tokio::test]
+async fn sync_inbox_delta_cancels_promptly_mid_flight_preserving_partial_replay_progress() {
+    let server = MockImapServer::start_generic_imap().await.unwrap();
+    let base_ms = now_ms() - 30_000;
+
+    let raw1 = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@example.com",
+        "First Msg",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<cancel-1@example.com>",
+        "Body 1",
+    );
+    server
+        .deliver_message("INBOX", raw1, vec![], vec![], None, base_ms)
+        .await;
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct_id = "imap:me@example.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@example.com".to_string(),
+        auth: ImapAuth::Password("pw".to_string()),
+        saves_sent: false,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@example.com"),
+        Box::new(ImapProvider::new(cfg.clone())),
+        store.clone(),
+        SyncObserver::default(),
+    );
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let initial = engine.sync_inbox_delta(&cancel_rx).await.unwrap();
+    assert!(!initial.canceled);
+    let first_key = store.unified_inbox(10).unwrap()[0].key.clone();
+    let state_before = store.mailbox_state(&acct_id, "INBOX").unwrap().unwrap();
+
+    // Queue a pending Done action AND deliver a new message on the server.
+    store
+        .record_action(&first_key, &ThreadAction::Done, now_ms(), 0)
+        .unwrap();
+    let raw2 = sample_rfc5322(
+        "Lin <lin@example.com>",
+        "me@example.com",
+        "Stalled New Msg",
+        "Tue, 08 Dec 2026 12:05:00 +0000",
+        "<cancel-2@example.com>",
+        "Body 2",
+    );
+    server
+        .deliver_message("INBOX", raw2, vec![], vec![], None, base_ms + 5000)
+        .await;
+
+    // Stall the server when sync_headers issues `UID FETCH 2` (after replay already succeeded!).
+    let (stalled_rx, release_tx) = server.stall_next_command("UID FETCH 2").await;
+
+    let sync_fut = engine.sync_inbox_delta(&cancel_rx);
+    tokio::pin!(sync_fut);
+
+    let outcome = tokio::select! {
+        res = &mut sync_fut => panic!("sync finished before hitting stall: {res:?}"),
+        _ = stalled_rx => {
+            cancel_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), &mut sync_fut)
+                .await
+                .expect("sync_inbox_delta must cancel promptly once expiration triggers")
+                .unwrap()
+        }
+    };
+    let _ = release_tx.send(());
+
+    assert!(outcome.canceled, "expected outcome.canceled == true");
+    // Partial progress from replay (before the stalled UID FETCH) must be preserved!
+    assert_eq!(store.pending_status().unwrap().count, 0);
+    assert_eq!(server.mailbox_messages("Archive").await.len(), 1);
+    // Incomplete header fetch must NOT have overwritten mailbox_state.
+    assert_eq!(
+        store.mailbox_state(&acct_id, "INBOX").unwrap().unwrap(),
+        state_before
+    );
+    assert!(
+        !store
+            .unified_inbox(10)
+            .unwrap()
+            .iter()
+            .any(|r| r.subject == "Stalled New Msg")
+    );
+
+    // Re-running with a fresh engine & uncanceled token completes the delta sync.
+    let engine2 = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@example.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    let (_cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
+    let recovered = engine2.sync_inbox_delta(&cancel_rx2).await.unwrap();
+    assert!(!recovered.canceled);
+    assert_eq!(recovered.new_mail, 1);
+    assert!(
+        store
+            .unified_inbox(10)
+            .unwrap()
+            .iter()
+            .any(|r| r.subject == "Stalled New Msg")
+    );
+}
