@@ -11,13 +11,19 @@ mod reader;
 mod shell;
 mod triage;
 
-pub use accounts::{AccountTaskEvent, MailCheck, MailCheckOutcome, ServerSearchCallback};
+use accounts::PendingExternalOAuth;
+pub use accounts::{
+    AccountTaskEvent, ExternalOAuthStarter, MailCheck, MailCheckOutcome, ServerSearchCallback,
+};
 pub use composer::has_pending_immediate_outbox_items;
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
 pub use inbox::{PULL_REFRESH_THRESHOLD, PullRefreshState};
-pub use triage::{ReplayRequester, SyncRequester, UndoEntry};
+pub use triage::{
+    ReplayRequester, RowSwipeState, SWIPE_DONE_THRESHOLD, SWIPE_LEFT_TRAY_W,
+    SWIPE_REVEAL_THRESHOLD, SWIPE_SNOOZE_FULL_THRESHOLD, SyncRequester, UndoEntry,
+};
 
 /// Callback invoked when the 5-second Undo Send (`Outbox`) background grace period starts (`true`)
 /// or completes/cancels (`false`).
@@ -92,8 +98,8 @@ use normie_sync::accounts::{
     account_id_for_password, validate_password_account,
 };
 use normie_sync::oauth::{
-    GoogleClientConfig, LoopbackAuthSession, exchange_code, fetch_gmail_address, generate_pkce,
-    generate_state,
+    GoogleClientConfig, LoopbackAuthSession, build_authorization_url, exchange_code,
+    fetch_gmail_address, generate_pkce, generate_state, parse_callback_url,
 };
 use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
@@ -152,6 +158,8 @@ pub struct NormieApp {
     pub account_manager: Option<AccountManager>,
     pub account_verifier: Arc<dyn AccountVerifier>,
     pub google_client_override: Option<GoogleClientConfig>,
+    pub external_oauth_starter: Option<ExternalOAuthStarter>,
+    pending_external_oauth: Option<PendingExternalOAuth>,
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
     pub sync_states: BTreeMap<AccountId, AccountSyncStatus>,
@@ -164,6 +172,7 @@ pub struct NormieApp {
     pub sync_requester: Option<SyncRequester>,
     pub mail_check: MailCheck,
     pub pull_refresh: PullRefreshState,
+    pub row_swipe: RowSwipeState,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub add_account: AddAccountState,
     pub removing_account_id: Option<AccountId>,
@@ -266,7 +275,8 @@ fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
     let outbox_changed = state.poll_outbox_clock(tx);
     let draft_changed = state.poll_draft_autosave(tx);
     let mail_check_changed = state.poll_mail_check(tx);
-    pull_changed || outbox_changed || draft_changed || mail_check_changed
+    let toast_changed = state.poll_toasts();
+    pull_changed || outbox_changed || draft_changed || mail_check_changed || toast_changed
 }
 
 /// Top-level view builder passed to [`AppSpec`].
@@ -295,15 +305,19 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     if state.add_account.open {
         root = root.child(crate::ui::add_account::view(state, cx, palette));
     } else if state.when_picker.open {
-        root = root.child(when_picker::view(state, palette));
+        root = root.child(when_picker::view(state, cx, palette));
     } else if state.palette.open {
         root = root.child(palette::view(state, palette));
     } else if state.label_picker.open {
-        root = root.child(label_picker::view(state, palette));
+        root = root.child(label_picker::view(state, cx, palette));
     } else if state.search.open {
         root = root.child(search::view(state, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
+    } else if let Some(more_key) = state.row_swipe.more_menu_key.as_deref()
+        && let Some(menu) = inbox_ui::swipe_more_menu(state, cx, palette, more_key)
+    {
+        root = root.child(menu);
     }
     root
 }
@@ -399,6 +413,8 @@ impl NormieApp {
             account_manager: None,
             account_verifier: Arc::new(LiveAccountVerifier::default()),
             google_client_override: None,
+            external_oauth_starter: None,
+            pending_external_oauth: None,
             sync_runtime: None,
             sign_in_errors: BTreeMap::new(),
             sync_states: BTreeMap::new(),
@@ -411,6 +427,7 @@ impl NormieApp {
             sync_requester: None,
             mail_check: MailCheck::Idle,
             pull_refresh: PullRefreshState::default(),
+            row_swipe: RowSwipeState::default(),
             credential_store: None,
             add_account: AddAccountState::default(),
             removing_account_id: None,
@@ -534,9 +551,16 @@ impl NormieApp {
         self
     }
 
-    /// Overrides the Google Desktop OAuth client configuration (for tests).
+    /// Overrides the Google Desktop / iOS OAuth client configuration (for tests or iOS bundle injection).
     pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
         self.google_client_override = Some(client);
+        self
+    }
+
+    /// Installs a native external OAuth presenter (e.g. iOS `ASWebAuthenticationSession`)
+    /// instead of desktop `LoopbackAuthSession`.
+    pub fn with_external_oauth_starter(mut self, starter: ExternalOAuthStarter) -> Self {
+        self.external_oauth_starter = Some(starter);
         self
     }
 
@@ -717,7 +741,7 @@ impl NormieApp {
         self
     }
 
-    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, or `WhenPicker`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, `WhenPicker`, or mobile swipe `More` menu) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
         self.palette.open
             || self.label_picker.open
@@ -727,6 +751,7 @@ impl NormieApp {
             || self.add_account.open
             || self.composer.is_some()
             || self.when_picker.open
+            || self.row_swipe.more_menu_key.is_some()
     }
 
     /// Active keyboard/command context (`Reader` when a `Thread` is open, else `List`).
@@ -807,6 +832,14 @@ impl NormieApp {
         if self.when_picker.open {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
                 self.close_when_picker(tx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.row_swipe.more_menu_key.is_some() {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_swipe_more_menu();
                 return true;
             }
             return false;

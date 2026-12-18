@@ -3,7 +3,8 @@ use normie_core::safe_storage::{AccountSecretPayload, parse_account_secret};
 use normie_sync::imap_provider::TokenProvider;
 use normie_sync::oauth::{
     GMAIL_SCOPE, GoogleClientConfig, GoogleTokenProvider, LoopbackAuthSession, OAuthError,
-    exchange_code, generate_pkce, pkce_challenge, refresh_access_token, sign_in_with_google,
+    build_authorization_url, exchange_code, generate_pkce, parse_callback_url, pkce_challenge,
+    refresh_access_token, sign_in_with_google,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -217,7 +218,7 @@ fn loads_google_client_from_json_and_path_and_rejects_invalid() {
     }"#;
     let cfg = GoogleClientConfig::from_json_str(json).unwrap();
     assert_eq!(cfg.client_id, "test-client-id.apps.googleusercontent.com");
-    assert_eq!(cfg.client_secret, "test-secret");
+    assert_eq!(cfg.client_secret.as_deref(), Some("test-secret"));
 
     let dir = TempDirGuard::new("client-cfg");
     let path = dir.0.join("google-oauth-client.json");
@@ -450,4 +451,187 @@ async fn loopback_rejects_state_mismatch_and_refresh_rotates_and_maps_invalid_gr
 
     // Silence unused imports check for exchange_code
     let _ = std::any::type_name_of_val(&exchange_code);
+}
+
+#[test]
+fn ios_public_client_config_and_reversed_scheme_validation() {
+    let from_cid =
+        GoogleClientConfig::ios_public("123456-abc.apps.googleusercontent.com", None::<String>)
+            .unwrap();
+    assert_eq!(from_cid.client_id, "123456-abc.apps.googleusercontent.com");
+    assert_eq!(from_cid.client_secret, None);
+    assert_eq!(
+        from_cid.ios_callback_scheme().unwrap(),
+        "com.googleusercontent.apps.123456-abc"
+    );
+    assert_eq!(
+        from_cid.ios_redirect_uri().unwrap(),
+        "com.googleusercontent.apps.123456-abc:/oauthredirect"
+    );
+
+    let from_scheme =
+        GoogleClientConfig::from_ios_reversed_scheme("com.googleusercontent.apps.98765-xyz")
+            .unwrap();
+    assert_eq!(
+        from_scheme.client_id,
+        "98765-xyz.apps.googleusercontent.com"
+    );
+    assert_eq!(from_scheme.client_secret, None);
+    assert_eq!(
+        from_scheme.ios_callback_scheme().unwrap(),
+        "com.googleusercontent.apps.98765-xyz"
+    );
+    assert_eq!(
+        from_scheme.ios_redirect_uri().unwrap(),
+        "com.googleusercontent.apps.98765-xyz:/oauthredirect"
+    );
+
+    // Reject empty or unexpanded Xcode build variable schemes.
+    assert!(matches!(
+        GoogleClientConfig::from_ios_reversed_scheme(""),
+        Err(OAuthError::Config(_))
+    ));
+    assert!(matches!(
+        GoogleClientConfig::from_ios_reversed_scheme("$(GOOGLE_OAUTH_REVERSED_CLIENT_ID)"),
+        Err(OAuthError::Config(_))
+    ));
+    assert!(matches!(
+        GoogleClientConfig::ios_public("   ", None::<String>),
+        Err(OAuthError::Config(_))
+    ));
+}
+
+#[test]
+fn build_authorization_url_and_parse_callback_url_decoupled_from_loopback() {
+    let client =
+        GoogleClientConfig::from_ios_reversed_scheme("com.googleusercontent.apps.123-ios").unwrap();
+    let redirect_uri = client.ios_redirect_uri().unwrap();
+    let url = build_authorization_url(
+        &client,
+        &redirect_uri,
+        "challenge-xyz",
+        "state-123",
+        Some("ada@gmail.com"),
+    )
+    .unwrap();
+
+    let parsed = url::Url::parse(&url).unwrap();
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("client_id").map(String::as_str),
+        Some("123-ios.apps.googleusercontent.com")
+    );
+    assert_eq!(
+        params.get("redirect_uri").map(String::as_str),
+        Some("com.googleusercontent.apps.123-ios:/oauthredirect")
+    );
+    assert_eq!(
+        params.get("code_challenge").map(String::as_str),
+        Some("challenge-xyz")
+    );
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert_eq!(params.get("state").map(String::as_str), Some("state-123"));
+    assert_eq!(
+        params.get("login_hint").map(String::as_str),
+        Some("ada@gmail.com")
+    );
+
+    let code = parse_callback_url(
+        "com.googleusercontent.apps.123-ios:/oauthredirect?code=auth-code-9&state=state-123",
+        "state-123",
+    )
+    .unwrap();
+    assert_eq!(code, "auth-code-9");
+
+    assert!(matches!(
+        parse_callback_url(
+            "com.googleusercontent.apps.123-ios:/oauthredirect?code=auth-code-9&state=wrong",
+            "state-123"
+        ),
+        Err(OAuthError::RedirectError(_))
+    ));
+    assert!(matches!(
+        parse_callback_url(
+            "com.googleusercontent.apps.123-ios:/oauthredirect?error=access_denied&state=state-123",
+            "state-123"
+        ),
+        Err(OAuthError::RedirectError(_))
+    ));
+    assert!(matches!(
+        parse_callback_url(
+            "com.googleusercontent.apps.123-ios:/oauthredirect?state=state-123",
+            "state-123"
+        ),
+        Err(OAuthError::RedirectError(_))
+    ));
+}
+
+#[tokio::test]
+async fn public_client_exchange_and_refresh_omit_client_secret() {
+    let server = MockOAuthServer::start(
+        vec![
+            TokenReply::Success {
+                access_token: "ios-access-1".to_string(),
+                refresh_token: Some("ios-refresh-1".to_string()),
+                expires_in: 3600,
+            },
+            TokenReply::Success {
+                access_token: "ios-access-2".to_string(),
+                refresh_token: None,
+                expires_in: 3600,
+            },
+        ],
+        "ios.user@gmail.com",
+    )
+    .await;
+
+    let client =
+        GoogleClientConfig::from_ios_reversed_scheme("com.googleusercontent.apps.ios-pub-1")
+            .unwrap()
+            .with_base_url(&server.base_url);
+    let redirect_uri = client.ios_redirect_uri().unwrap();
+
+    let http = reqwest::Client::new();
+    let tokens = exchange_code(
+        &http,
+        &client,
+        "auth-code-ios",
+        &redirect_uri,
+        "pkce-verifier-ios",
+        10_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokens.access_token, "ios-access-1");
+    assert_eq!(tokens.refresh_token, "ios-refresh-1");
+
+    let refreshed = refresh_access_token(&http, &client, &tokens.refresh_token, 20_000)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.access_token, "ios-access-2");
+    assert_eq!(refreshed.refresh_token, "ios-refresh-1");
+
+    let reqs = server.captured_token_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs.iter() {
+        assert_eq!(
+            req.get("client_id").map(String::as_str),
+            Some("ios-pub-1.apps.googleusercontent.com")
+        );
+        assert!(
+            !req.contains_key("client_secret"),
+            "public iOS OAuth client must omit client_secret, got {req:?}"
+        );
+    }
+    assert_eq!(
+        reqs[0].get("redirect_uri").map(String::as_str),
+        Some("com.googleusercontent.apps.ios-pub-1:/oauthredirect")
+    );
+    assert_eq!(
+        reqs[0].get("code_verifier").map(String::as_str),
+        Some("pkce-verifier-ios")
+    );
 }
