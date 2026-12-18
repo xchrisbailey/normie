@@ -11,7 +11,10 @@ mod reader;
 mod shell;
 mod triage;
 
-pub use accounts::{AccountTaskEvent, MailCheck, MailCheckOutcome, ServerSearchCallback};
+use accounts::PendingExternalOAuth;
+pub use accounts::{
+    AccountTaskEvent, ExternalOAuthStarter, MailCheck, MailCheckOutcome, ServerSearchCallback,
+};
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
@@ -87,8 +90,8 @@ use normie_sync::accounts::{
     account_id_for_password, validate_password_account,
 };
 use normie_sync::oauth::{
-    GoogleClientConfig, LoopbackAuthSession, exchange_code, fetch_gmail_address, generate_pkce,
-    generate_state,
+    GoogleClientConfig, LoopbackAuthSession, build_authorization_url, exchange_code,
+    fetch_gmail_address, generate_pkce, generate_state, parse_callback_url,
 };
 use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
@@ -147,6 +150,8 @@ pub struct NormieApp {
     pub account_manager: Option<AccountManager>,
     pub account_verifier: Arc<dyn AccountVerifier>,
     pub google_client_override: Option<GoogleClientConfig>,
+    pub external_oauth_starter: Option<ExternalOAuthStarter>,
+    pending_external_oauth: Option<PendingExternalOAuth>,
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
     pub sync_states: BTreeMap<AccountId, AccountSyncStatus>,
@@ -387,6 +392,8 @@ impl NormieApp {
             account_manager: None,
             account_verifier: Arc::new(LiveAccountVerifier::default()),
             google_client_override: None,
+            external_oauth_starter: None,
+            pending_external_oauth: None,
             sync_runtime: None,
             sign_in_errors: BTreeMap::new(),
             sync_states: BTreeMap::new(),
@@ -521,9 +528,16 @@ impl NormieApp {
         self
     }
 
-    /// Overrides the Google Desktop OAuth client configuration (for tests).
+    /// Overrides the Google Desktop / iOS OAuth client configuration (for tests or iOS bundle injection).
     pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
         self.google_client_override = Some(client);
+        self
+    }
+
+    /// Installs a native external OAuth presenter (e.g. iOS `ASWebAuthenticationSession`)
+    /// instead of desktop `LoopbackAuthSession`.
+    pub fn with_external_oauth_starter(mut self, starter: ExternalOAuthStarter) -> Self {
+        self.external_oauth_starter = Some(starter);
         self
     }
 

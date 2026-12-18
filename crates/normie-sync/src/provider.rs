@@ -27,6 +27,21 @@ pub enum SyncError {
     Other(String),
 }
 
+impl SyncError {
+    /// Returns `true` when this error indicates OAuth / account re-authentication is required
+    /// rather than a transient network or server fault.
+    pub fn is_sign_in_required(&self) -> bool {
+        match self {
+            Self::Rejected(msg) => {
+                msg.contains("Sign-in required:")
+                    || msg.contains("no stored Google OAuth credentials")
+                    || msg.contains("stored credential is not a Google OAuth token set")
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Options constraining a mailbox sync window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangesOptions {
