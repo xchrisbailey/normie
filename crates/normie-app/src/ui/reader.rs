@@ -8,8 +8,8 @@ use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::ToastKind;
 use crate::ui::{icons, sync_badge};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Family, Haptic, ImpactStrength, Phase, SwipeEdge, TextStyle, Tx,
-    col, el, row, text,
+    Color, Cursor, Cx, Drag, El, Family, Haptic, ImpactStrength, Phase, ScrollSpec, SwipeEdge,
+    TextStyle, Tx, col, el, row, text,
 };
 
 const EDGE_BACK_ZONE_PT: f32 = 24.0;
@@ -605,12 +605,13 @@ pub fn view(
                     }))
             };
 
-        let sheet = col()
+        let mut sheet = col()
             .key("reader-more-sheet")
             .role("dialog")
             .label("More actions")
             .w_full()
             .max_w(460.0)
+            .max_h((cx.window_size().1 - safe_top - safe_bottom - 24.0).max(200.0))
             .px(16.0)
             .pt(14.0)
             .pb(safe_bottom.max(14.0))
@@ -618,6 +619,7 @@ pub fn view(
             .radius(14.0)
             .fill(palette.paper)
             .border(1.0, palette.line2)
+            .scroll(ScrollSpec::default())
             .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
                 app.close_reader_more(Some(tx));
             })
@@ -654,7 +656,20 @@ pub fn view(
                 "Apply Label",
                 "thread.label",
                 false,
-            ))
+            ));
+        if open.can_remind {
+            sheet = sheet.child(sheet_btn(
+                "reader-more-remind",
+                if open.reminder_due_at.is_some() {
+                    "Update Reminder…"
+                } else {
+                    "Reminder…"
+                },
+                "thread.remind",
+                open.reminder_due_at.is_some(),
+            ));
+        }
+        let sheet = sheet
             .child(sheet_btn(
                 "reader-more-mute",
                 if is_muted { "Unmute" } else { "Mute" },

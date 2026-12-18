@@ -620,7 +620,10 @@ impl NormieApp {
         if !self.when_picker.open {
             return;
         }
-        let was_snooze = matches!(self.when_picker.mode, WhenPickerMode::Snooze { .. });
+        let was_reader_modal = matches!(
+            self.when_picker.mode,
+            WhenPickerMode::Snooze { .. } | WhenPickerMode::ThreadReminder { .. }
+        );
         self.when_picker.close();
         self.resolver.reset();
         self.version = self.version.wrapping_add(1);
@@ -628,7 +631,7 @@ impl NormieApp {
             if let Some(tx_ref) = tx.as_deref_mut() {
                 tx_ref.focus("composer-body", false);
             }
-        } else if was_snooze {
+        } else if was_reader_modal {
             self.restore_reader_focus_if_needed(tx);
         }
     }
@@ -670,6 +673,16 @@ impl NormieApp {
                     tx_ref.focus("composer-body", false);
                 }
                 true
+            }
+            WhenPickerMode::ThreadReminder {
+                account_id,
+                thread_key,
+                message_id,
+            } => {
+                if let Some(tx_ref) = tx.as_deref_mut() {
+                    tx_ref.haptic(rune::Haptic::Notify(rune::HapticOutcome::Success));
+                }
+                self.set_thread_reminder(&account_id, &thread_key, &message_id, at_ms, tx)
             }
         }
     }

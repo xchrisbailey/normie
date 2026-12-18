@@ -21,6 +21,18 @@ impl NormieApp {
                 .ok()
         };
 
+        let can_remind = self
+            .store
+            .latest_sent_message_id(&row.account_id, &row.thread_key)
+            .ok()
+            .flatten()
+            .is_some();
+        let reminder_due_at = self
+            .store
+            .reminder_due_for_thread(&row.account_id, &row.thread_key)
+            .ok()
+            .flatten();
+
         self.reader = Some(OpenReader {
             key: row.key,
             account_id: row.account_id,
@@ -30,6 +42,8 @@ impl NormieApp {
             session_allowed_messages: HashSet::new(),
             last_attachment_event: None,
             status_note: None,
+            can_remind,
+            reminder_due_at,
             render_revision: 1,
         });
         self.reader_host.clear_loaded();

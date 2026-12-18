@@ -2115,17 +2115,17 @@ pub fn outbox_toast_view(
     }
 
     let wrap = if is_compact {
-        let right_clearance = if state.reader.is_none() {
-            78.0 + safe_right
+        let (right_clearance, bottom_clearance) = if state.reader.is_none() {
+            (78.0 + safe_right, 12.0 + bottom_pad)
         } else {
-            12.0 + safe_right
+            (12.0 + safe_right, 60.0 + bottom_pad.max(8.0))
         };
         el().key("outbox-toast-wrap")
             .pin(
                 Some(12.0 + safe_left),
                 None,
                 Some(right_clearance),
-                Some(12.0 + bottom_pad),
+                Some(bottom_clearance),
             )
             .child(toast)
     } else {

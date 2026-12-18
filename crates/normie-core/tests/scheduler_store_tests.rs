@@ -385,3 +385,201 @@ fn reminder_resurfaces_unanswered_thread_and_auto_cancels_on_inbound_reply() {
     assert_eq!(store.next_reminder_due_at().unwrap(), None);
     assert!(store.fire_reminders(due_at2 + 1_000).unwrap().is_empty());
 }
+
+#[test]
+fn sent_thread_reminder_lookup_upsert_and_fire_returns_to_inbox() {
+    let tmp = TempDb::new("sent_thread_rem");
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:me@example.com".to_string();
+    store
+        .upsert_account(&acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(&acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            &acct,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "[Gmail]/All Mail".to_string(),
+                    role: Some(MailboxRole::All),
+                },
+            ],
+        )
+        .unwrap();
+    let base_ms = 1_700_000_000_000i64;
+
+    // Seed: (1) an inbound-only thread (not sent by me), (2) a sent thread waiting for reply,
+    // (3) a sent thread that already received an external reply.
+    store
+        .apply_changes(
+            &acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "100".to_string(),
+                    uid_next: 10,
+                    highest_modseq: Some("10".to_string()),
+                }),
+                reset: false,
+                headers: vec![
+                    RemoteHeader {
+                        uid: 1,
+                        remote_id: "gm-1".to_string(),
+                        thread_id: Some("thr-inbound".to_string()),
+                        message_id: Some("<in-1@example.com>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Inbound".to_string(),
+                        from: Some(Address {
+                            name: Some("Ada".to_string()),
+                            address: "ada@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "me@example.com".to_string(),
+                        }],
+                        date: base_ms + 1_000,
+                        flags: vec![],
+                        labels: vec!["\\Inbox".to_string()],
+                        is_list: Some(false),
+                    },
+                    RemoteHeader {
+                        uid: 2,
+                        remote_id: "gm-2".to_string(),
+                        thread_id: Some("thr-sent-waiting".to_string()),
+                        message_id: Some("<sent-wait@example.com>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Proposal".to_string(),
+                        from: Some(Address {
+                            name: Some("Me".to_string()),
+                            address: "me@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: Some("Ada".to_string()),
+                            address: "ada@example.com".to_string(),
+                        }],
+                        date: base_ms + 2_000,
+                        flags: vec!["\\Seen".to_string()],
+                        labels: vec!["\\Sent".to_string()],
+                        is_list: Some(false),
+                    },
+                    RemoteHeader {
+                        uid: 3,
+                        remote_id: "gm-3".to_string(),
+                        thread_id: Some("thr-already-replied".to_string()),
+                        message_id: Some("<sent-old@example.com>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Old".to_string(),
+                        from: Some(Address {
+                            name: Some("Me".to_string()),
+                            address: "me@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "ada@example.com".to_string(),
+                        }],
+                        date: base_ms + 3_000,
+                        flags: vec!["\\Seen".to_string()],
+                        labels: vec!["\\Sent".to_string()],
+                        is_list: Some(false),
+                    },
+                    RemoteHeader {
+                        uid: 4,
+                        remote_id: "gm-4".to_string(),
+                        thread_id: Some("thr-already-replied".to_string()),
+                        message_id: Some("<ada-re@example.com>".to_string()),
+                        in_reply_to: Some("<sent-old@example.com>".to_string()),
+                        references: None,
+                        subject: "Re: Old".to_string(),
+                        from: Some(Address {
+                            name: None,
+                            address: "ada@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "me@example.com".to_string(),
+                        }],
+                        date: base_ms + 4_000,
+                        flags: vec![],
+                        labels: vec![],
+                        is_list: Some(false),
+                    },
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            base_ms + 5_000,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.latest_sent_message_id(&acct, "thr-inbound").unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .latest_sent_message_id(&acct, "thr-already-replied")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .latest_sent_message_id(&acct, "thr-sent-waiting")
+            .unwrap()
+            .as_deref(),
+        Some("<sent-wait@example.com>")
+    );
+
+    // Upserting twice updates due_at without creating duplicate reminder rows.
+    let due1 = base_ms + 60_000;
+    let due2 = base_ms + 120_000;
+    store
+        .upsert_reminder(&acct, "<sent-wait@example.com>", due1)
+        .unwrap();
+    store
+        .upsert_reminder(&acct, "<sent-wait@example.com>", due2)
+        .unwrap();
+    assert_eq!(store.list_reminders().unwrap().len(), 1);
+    assert_eq!(
+        store
+            .reminder_due_for_thread(&acct, "thr-sent-waiting")
+            .unwrap(),
+        Some(due2)
+    );
+
+    // Sent thread is NOT in Unified Inbox before due2.
+    assert!(
+        !store
+            .unified_inbox(10)
+            .unwrap()
+            .iter()
+            .any(|r| r.thread_key == "thr-sent-waiting")
+    );
+    assert!(store.fire_reminders(due1).unwrap().is_empty());
+
+    // Firing at due2 returns the sent Thread to Unified Inbox with reminder flag.
+    let fired = store.fire_reminders(due2).unwrap();
+    assert_eq!(
+        fired,
+        vec![FiredReminder {
+            account_id: acct.clone(),
+            thread_key: "thr-sent-waiting".to_string(),
+        }]
+    );
+    let inbox = store.unified_inbox(10).unwrap();
+    assert_eq!(inbox[0].thread_key, "thr-sent-waiting");
+    assert!(inbox[0].tags.reminder);
+    assert_eq!(
+        store
+            .reminder_due_for_thread(&acct, "thr-sent-waiting")
+            .unwrap(),
+        None
+    );
+}

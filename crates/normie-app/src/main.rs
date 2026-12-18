@@ -421,9 +421,15 @@ mod desktop {
         let mut scheduler = Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default())
             .with_event_callback(Arc::new(move |ev| {
                 sched_app_handle.update(move |app, _| match ev {
-                    SchedulerEvent::SnoozeWoke { .. } | SchedulerEvent::ReminderFired { .. } => {
+                    SchedulerEvent::SnoozeWoke { .. } => {
                         let _ = app.refresh_inbox();
                         app.pending_status = app.store.pending_status().unwrap_or_default();
+                    }
+                    SchedulerEvent::ReminderFired {
+                        account_id,
+                        thread_key,
+                    } => {
+                        app.on_reminder_fired(&account_id, &thread_key);
                     }
                     SchedulerEvent::OutboxSent { .. }
                     | SchedulerEvent::OutboxRetrying { .. }

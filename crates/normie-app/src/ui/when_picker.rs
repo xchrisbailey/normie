@@ -19,6 +19,11 @@ pub enum WhenPickerMode {
     #[default]
     SendLater,
     Reminder,
+    ThreadReminder {
+        account_id: String,
+        thread_key: String,
+        message_id: String,
+    },
 }
 
 /// A rendered choice row inside `WhenPicker`.
@@ -72,7 +77,9 @@ impl WhenPickerState {
         match &self.mode {
             WhenPickerMode::Snooze { .. } => "Snooze until",
             WhenPickerMode::SendLater => "Send at",
-            WhenPickerMode::Reminder => "Reminder if no reply by",
+            WhenPickerMode::Reminder | WhenPickerMode::ThreadReminder { .. } => {
+                "Reminder if no reply by"
+            }
         }
     }
 
@@ -137,9 +144,18 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
     let title_style = TextStyle::new((base_size + 1.0).min(16.0), 600.0).family(Family::Sans);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
+    let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
 
     let title = state.when_picker.title();
+    let show_send_later_note = matches!(state.when_picker.mode, WhenPickerMode::SendLater)
+        && (is_compact || cfg!(target_os = "ios"));
+    let max_list_h = if is_compact {
+        let reserved = if show_send_later_note { 220.0 } else { 190.0 };
+        (cx.window_size().1 - safe_top - bottom_pad - reserved).clamp(96.0, 260.0)
+    } else {
+        300.0
+    };
     let choices = state.when_picker.choices(true);
     let selected = if choices.is_empty() {
         0
@@ -222,13 +238,18 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .role("listbox")
         .label("Schedule choices")
         .w_full()
-        .max_h(if is_compact { 260.0 } else { 300.0 })
+        .max_h(max_list_h)
+        .min_h(0.0)
         .gap(2.0)
         .focusable(true)
         .scroll(ScrollSpec::default())
         .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
             handle_when_picker_key(app, ev, tx, true)
         });
+
+    if is_compact {
+        list = list.autofocus();
+    }
 
     if choices.is_empty() {
         list = list.child(
@@ -279,12 +300,13 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         }
     }
 
-    let dialog = col()
+    let mut dialog = col()
         .key("when-picker-modal")
         .role("dialog")
         .label(title)
         .w_full()
         .max_w(480.0)
+        .max_h_full()
         .px(14.0)
         .py(14.0)
         .gap(10.0)
@@ -298,8 +320,18 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
             handle_when_picker_key(app, ev, tx, true)
         })
         .child(header)
-        .child(input)
-        .child(list);
+        .child(input);
+    if show_send_later_note {
+        dialog = dialog.child(
+            text("Sends on next refresh or when Normie opens")
+                .key("when-picker-send-later-note")
+                .font(label_style)
+                .color(palette.fg3)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let dialog = dialog.child(list);
 
     el().key("when-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

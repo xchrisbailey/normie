@@ -312,6 +312,7 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         "thread.unmute" => app.unmute_selected(tx),
         "thread.snooze" => app.open_snooze_picker(tx),
         "thread.unsnooze" => app.unsnooze_selected(tx),
+        "thread.remind" => app.open_thread_reminder_picker(tx),
         "undo" => app.undo_last(tx),
         "palette.open" => {
             app.toggle_palette(tx);
