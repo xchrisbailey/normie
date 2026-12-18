@@ -1519,3 +1519,130 @@ fn sent_thread_reminder_from_reader_more_returns_thread_to_inbox_when_due() {
 
     controller.pause_foreground_sync();
 }
+
+#[test]
+fn foreground_sync_and_triage_reconcile_64_cap_scheduled_notifications_through_sink() {
+    use normie_app::shell::{RecordingScheduledNotificationSink, ScheduledNotificationKind};
+
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+    let mut imap_state = MockImapState::generic_imap();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("pw".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+    let smtp = sync_rt
+        .block_on(MockSmtpServer::start(MockSmtpConfig {
+            auth: MockSmtpAuthMode::PlainOrLogin {
+                user: "ada@example.com".to_string(),
+                password: "pw".to_string(),
+            },
+        }))
+        .unwrap();
+
+    let raw_in = b"From: Grace <grace@example.com>\r\nTo: ada@example.com\r\nSubject: Snooze Foreground\r\nDate: Tue, 08 Dec 2026 12:00:00 +0000\r\nMessage-ID: <fg-snz@example.com>\r\n\r\nHello\r\n".to_vec();
+    let raw_sent = b"From: Ada <ada@example.com>\r\nTo: grace@example.com\r\nSubject: Sent Foreground Reminder\r\nDate: Tue, 08 Dec 2026 12:05:00 +0000\r\nMessage-ID: <fg-rem@example.com>\r\n\r\nChecking in\r\n".to_vec();
+    sync_rt.block_on(imap.deliver_message("INBOX", raw_in, vec![], vec![], None, now_ms()));
+    sync_rt.block_on(imap.deliver_message(
+        "Sent",
+        raw_sent,
+        vec!["\\Seen".to_string()],
+        vec![],
+        None,
+        now_ms(),
+    ));
+
+    let tmp = TempIosDir::new("normie-ios-fg-sched");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let sched_sink = Arc::new(RecordingScheduledNotificationSink::default());
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone())
+        .with_scheduled_notification_sink(sched_sink.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).unwrap();
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+
+    // Add IMAP account via UI.
+    rt.try_click("onboarding-add-imap").unwrap();
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "pw");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", &smtp.port().to_string());
+    if rt.state.add_account.imap_security != normie_sync::accounts::SecurityMode::None {
+        rt.try_click("add-account-imap-sec-none").unwrap();
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    if rt.state.add_account.smtp_security != normie_sync::accounts::SecurityMode::None {
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && !s.accounts.is_empty()
+    }));
+
+    let acct_id = "imap:ada@example.com@127.0.0.1";
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        s.rows.iter().any(|r| r.subject == "Snooze Foreground")
+            && s.store
+                .latest_sent_message_id(acct_id, "<fg-rem@example.com>")
+                .ok()
+                .flatten()
+                .is_some()
+    }));
+
+    let snz_key = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.subject == "Snooze Foreground")
+        .unwrap()
+        .key
+        .clone();
+    let future_base = now_ms() + 300_000;
+
+    assert!(rt.state.snooze_thread(&snz_key, future_base + 10_000, None));
+    assert!(
+        sched_sink
+            .pending()
+            .iter()
+            .any(|n| n.kind == ScheduledNotificationKind::Snooze && n.body == "Snooze Foreground")
+    );
+
+    assert!(rt.state.set_thread_reminder(
+        acct_id,
+        "<fg-rem@example.com>",
+        "<fg-rem@example.com>",
+        future_base + 20_000,
+        None,
+    ));
+    assert_eq!(sched_sink.pending().len(), 2);
+
+    // Inbound reply arrives over live IDLE / sync and auto-cancels the Reminder; foreground sync
+    // completion reconciles it out of scheduled pending notifications.
+    let reply_raw = b"From: Grace <grace@example.com>\r\nTo: ada@example.com\r\nIn-Reply-To: <fg-rem@example.com>\r\nSubject: Re: Sent Foreground Reminder\r\nDate: Tue, 08 Dec 2026 12:10:00 +0000\r\nMessage-ID: <fg-reply@example.com>\r\n\r\nReplied!\r\n".to_vec();
+    sync_rt.block_on(imap.deliver_message("INBOX", reply_raw, vec![], vec![], None, now_ms()));
+    if let Some(mgr) = controller.account_manager() {
+        mgr.trigger_sync_all();
+    }
+
+    assert!(
+        wait_until(&mut rt, Duration::from_secs(5), |_| {
+            let p = sched_sink.pending();
+            p.len() == 1 && p[0].kind == ScheduledNotificationKind::Snooze
+        }),
+        "foreground sync after inbound reply must auto-cancel Reminder and reconcile pending notifications"
+    );
+
+    controller.pause_foreground_sync();
+}

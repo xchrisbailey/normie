@@ -40,8 +40,9 @@ use crate::commands::{
 };
 use crate::reader::{OpenReader, ReaderHost};
 use crate::shell::{
-    BadgeSink, NotificationSink, RuneBadgeSink, RuneNotificationSink, notify_arrived_threads,
-    unread_badge_count,
+    BadgeSink, NoopScheduledNotificationSink, NotificationSink, RuneBadgeSink,
+    RuneNotificationSink, ScheduledNotificationSink, notify_arrived_threads,
+    reconcile_scheduled_notifications, unread_badge_count,
 };
 #[cfg(target_os = "macos")]
 use crate::shell::{
@@ -241,6 +242,7 @@ pub struct NormieApp {
     last_tray_snapshot: Option<(usize, bool)>,
     pub notification_sink: Arc<dyn NotificationSink>,
     pub badge_sink: Arc<dyn BadgeSink>,
+    pub scheduled_notification_sink: Arc<dyn ScheduledNotificationSink>,
     last_badge_count: Option<u32>,
     recent_notifications: HashMap<String, i64>,
     #[cfg(target_os = "macos")]
@@ -507,6 +509,7 @@ impl NormieApp {
             last_tray_snapshot: None,
             notification_sink: Arc::new(RuneNotificationSink),
             badge_sink: Arc::new(RuneBadgeSink),
+            scheduled_notification_sink: Arc::new(NoopScheduledNotificationSink),
             last_badge_count: None,
             recent_notifications: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -743,6 +746,15 @@ impl NormieApp {
     /// Attaches a [`BadgeSink`] and pushes the current unread badge count.
     pub fn with_badge_sink(mut self, sink: Arc<dyn BadgeSink>) -> Self {
         self.set_badge_sink(sink);
+        self
+    }
+
+    /// Attaches a [`ScheduledNotificationSink`] and immediately reconciles future `Snooze`s and `Reminder`s.
+    pub fn with_scheduled_notification_sink(
+        mut self,
+        sink: Arc<dyn ScheduledNotificationSink>,
+    ) -> Self {
+        self.set_scheduled_notification_sink(sink);
         self
     }
 

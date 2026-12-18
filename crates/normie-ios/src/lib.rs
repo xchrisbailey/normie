@@ -18,7 +18,8 @@ use normie_app::reader::webview_ios::{
 use normie_app::reader::{LinkDecision, USER_BRIDGE_JS, classify_navigation_url};
 use normie_app::shell::{
     BadgeSink, NOTIFICATION_THREAD_KEY_INFO, NotificationSink, RuneBadgeSink, RuneNotificationSink,
-    notify_arrived_threads, unread_badge_count,
+    ScheduledNotification, ScheduledNotificationSink, notify_arrived_threads,
+    reconcile_scheduled_notifications, unread_badge_count,
 };
 use normie_core::config::{ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, CredentialStoreError};
@@ -58,6 +59,39 @@ type OauthPresentFn = unsafe extern "C" fn(*const std::ffi::c_char, *const std::
 static OAUTH_PRESENT_HANDLER: Mutex<Option<OauthPresentFn>> = Mutex::new(None);
 static ACTIVE_CONTROLLER: Mutex<Option<Arc<IosSyncController>>> = Mutex::new(None);
 static PENDING_NOTIFICATION_TAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// C callback signature registered by Swift to reconcile up to 64 future `Snooze` / `Reminder`
+/// notifications in `UNUserNotificationCenter`.
+pub type ScheduledReconcileFn = unsafe extern "C" fn(desired_json_utf8: *const std::ffi::c_char);
+
+static SCHEDULED_RECONCILE_HANDLER: Mutex<Option<ScheduledReconcileFn>> = Mutex::new(None);
+
+/// Live iOS [`ScheduledNotificationSink`] forwarding the 64-capped desired notification set to
+/// Swift's `UNUserNotificationCenter` bridge.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IosScheduledNotificationSink;
+
+impl ScheduledNotificationSink for IosScheduledNotificationSink {
+    fn reconcile(&self, desired: &[ScheduledNotification]) {
+        let handler = *SCHEDULED_RECONCILE_HANDLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cb) = handler else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string(desired) else {
+            return;
+        };
+        let Ok(cstr) = std::ffi::CString::new(json) else {
+            return;
+        };
+        // SAFETY: `cb` is registered by Swift and synchronously copies `cstr` within this call.
+        #[allow(unsafe_code)]
+        unsafe {
+            cb(cstr.as_ptr());
+        }
+    }
+}
 
 /// C callback signature registered by Swift to acquire/release a `UIApplication` background task
 /// during the 5-second Undo Send `Outbox` window.
@@ -138,6 +172,7 @@ pub struct IosBootstrapConfig {
     pub outbox_bg_task_handler: Option<OutboxBgTaskHandler>,
     pub google_client: Option<GoogleClientConfig>,
     pub oauth_presenter: Option<ExternalOAuthStarter>,
+    pub scheduled_notification_sink: Option<Arc<dyn ScheduledNotificationSink>>,
 }
 
 impl IosBootstrapConfig {
@@ -152,6 +187,7 @@ impl IosBootstrapConfig {
             outbox_bg_task_handler: None,
             google_client: None,
             oauth_presenter: None,
+            scheduled_notification_sink: None,
         }
     }
 
@@ -187,6 +223,14 @@ impl IosBootstrapConfig {
 
     pub fn with_oauth_presenter(mut self, presenter: ExternalOAuthStarter) -> Self {
         self.oauth_presenter = Some(presenter);
+        self
+    }
+
+    pub fn with_scheduled_notification_sink(
+        mut self,
+        sink: Arc<dyn ScheduledNotificationSink>,
+    ) -> Self {
+        self.scheduled_notification_sink = Some(sink);
         self
     }
 }
@@ -254,6 +298,7 @@ impl IosSyncController {
         self.paused.store(true, Ordering::SeqCst);
         self.app_handle.update(|app, _| {
             let _ = app.flush_composer_draft();
+            let _ = app.reconcile_scheduled_notifications();
             for status in app.sync_states.values_mut() {
                 if matches!(status, AccountSyncStatus::Syncing) {
                     *status = AccountSyncStatus::Idle;
@@ -599,6 +644,9 @@ pub fn bootstrap_app_with_controller(
     let attachment_staging_dir = user_data_dir.join("composer-attachments");
     let bg_task_bridge = Arc::new(OutboxBgTaskBridge::new(config.outbox_bg_task_handler));
     let outbox_bg_handler = bg_task_bridge.as_normie_handler();
+    let scheduled_notification_sink: Arc<dyn ScheduledNotificationSink> = config
+        .scheduled_notification_sink
+        .unwrap_or_else(|| Arc::new(IosScheduledNotificationSink));
 
     if config.use_fake {
         seed_fake_store_if_empty(&store, FakeSeedOptions::default())?;
@@ -642,6 +690,7 @@ pub fn bootstrap_app_with_controller(
             .with_attachment_staging_dir(attachment_staging_dir)
             .with_credential_store(cred_store)
             .with_outbox_bg_task_handler(outbox_bg_handler)
+            .with_scheduled_notification_sink(scheduled_notification_sink)
             .with_app_handle(init_handle)
             .with_keymap_path(keymap_path.clone())
             .with_splits_path(splits_path)
@@ -772,6 +821,7 @@ pub fn bootstrap_app_with_controller(
         .with_attachment_staging_dir(attachment_staging_dir)
         .with_outbox_notifier(outbox_notifier)
         .with_outbox_bg_task_handler(outbox_bg_handler)
+        .with_scheduled_notification_sink(scheduled_notification_sink)
         .with_replay_requester(replay_requester)
         .with_drafts_requester(drafts_requester)
         .with_sync_requester(sync_requester)
@@ -1218,6 +1268,7 @@ pub struct BackgroundRefreshConfig {
     pub google_client: Option<GoogleClientConfig>,
     pub notification_sink: Option<Arc<dyn NotificationSink>>,
     pub badge_sink: Option<Arc<dyn BadgeSink>>,
+    pub scheduled_notification_sink: Option<Arc<dyn ScheduledNotificationSink>>,
     pub now_ms: Option<i64>,
 }
 
@@ -1254,6 +1305,14 @@ impl BackgroundRefreshConfig {
         self
     }
 
+    pub fn with_scheduled_notification_sink(
+        mut self,
+        sink: Arc<dyn ScheduledNotificationSink>,
+    ) -> Self {
+        self.scheduled_notification_sink = Some(sink);
+        self
+    }
+
     pub fn with_now_ms(mut self, now_ms: i64) -> Self {
         self.now_ms = Some(now_ms);
         self
@@ -1271,6 +1330,7 @@ pub struct BackgroundRefreshOutcome {
     pub snoozes_woke: usize,
     pub reminders_fired: usize,
     pub outbox_sent: usize,
+    pub scheduled_notifications: usize,
     pub canceled: bool,
 }
 
@@ -1294,6 +1354,7 @@ struct BackgroundRefreshContext<'a> {
     google_client: Option<GoogleClientConfig>,
     notification_sink: &'a dyn NotificationSink,
     badge_sink: &'a dyn BadgeSink,
+    scheduled_notification_sink: &'a dyn ScheduledNotificationSink,
     now_ms: i64,
 }
 
@@ -1309,6 +1370,7 @@ fn execute_background_refresh(
         google_client,
         notification_sink,
         badge_sink,
+        scheduled_notification_sink,
         now_ms,
     } = ctx;
     let mut outcome = BackgroundRefreshOutcome::default();
@@ -1423,6 +1485,8 @@ fn execute_background_refresh(
     let badge = u32::try_from(unread_badge_count(&rows)).unwrap_or(u32::MAX);
     outcome.badge_count = badge;
     let _ = badge_sink.set_badge(badge);
+    let scheduled = reconcile_scheduled_notifications(store, now_ms, scheduled_notification_sink)?;
+    outcome.scheduled_notifications = scheduled.len();
 
     store.flush()?;
     Ok(outcome)
@@ -1463,6 +1527,9 @@ pub fn run_background_refresh(
         .notification_sink
         .unwrap_or_else(|| Arc::new(RuneNotificationSink));
     let badge_sink = config.badge_sink.unwrap_or_else(|| Arc::new(RuneBadgeSink));
+    let scheduled_notification_sink = config
+        .scheduled_notification_sink
+        .unwrap_or_else(|| Arc::new(IosScheduledNotificationSink));
     let now_ms = config.now_ms.unwrap_or_else(normie_core::current_epoch_ms);
 
     execute_background_refresh(
@@ -1474,6 +1541,7 @@ pub fn run_background_refresh(
             google_client,
             notification_sink: notification_sink.as_ref(),
             badge_sink: badge_sink.as_ref(),
+            scheduled_notification_sink: scheduled_notification_sink.as_ref(),
             now_ms,
         },
         cancel,
@@ -1507,6 +1575,7 @@ fn run_background_refresh_for_ffi(
                     google_client,
                     notification_sink: &RuneNotificationSink,
                     badge_sink: &RuneBadgeSink,
+                    scheduled_notification_sink: &IosScheduledNotificationSink,
                     now_ms: normie_core::current_epoch_ms(),
                 },
                 cancel,
@@ -1647,6 +1716,135 @@ pub extern "C" fn normie_ios_selftest_tap_nth_notification(index: usize) -> bool
         if let Some(row) = app.rows.get(index).cloned() {
             app.on_notification_clicked(&row.key, Some(tx));
         }
+    });
+    true
+}
+
+/// Registers the Swift `UNUserNotificationCenter` scheduled-notification reconciliation handler.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_scheduled_notification_handler(
+    handler: Option<ScheduledReconcileFn>,
+) {
+    *SCHEDULED_RECONCILE_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = handler;
+}
+
+/// Simulator selftest helper: seeds `count` future `Snooze` rows into the active `Store`
+/// starting at `first_due_ms` (or `now + 120_000` when `<= 0`) spaced by `step_ms` and
+/// triggers 64-cap scheduled notification reconciliation through the registered Swift bridge.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_schedule_snoozes(
+    count: usize,
+    first_due_ms: i64,
+    step_ms: i64,
+) -> bool {
+    use normie_core::domain::{AccountKind, Address, RemoteHeader, SyncState, ThreadAction};
+    use normie_core::store::ApplyChangesBatch;
+
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    let now = normie_core::current_epoch_ms();
+    let start_due = if first_due_ms > 0 {
+        first_due_ms
+    } else {
+        now + 120_000
+    };
+    let step = step_ms.max(1_000);
+    let acct = "fake:selftest@example.com";
+    let _ = controller
+        .store
+        .upsert_account(acct, AccountKind::Fake, "selftest@example.com");
+    let _ = controller.store.set_mailboxes(
+        acct,
+        &[normie_core::domain::Mailbox {
+            path: "[Gmail]/All Mail".to_string(),
+            role: Some(normie_core::domain::MailboxRole::All),
+        }],
+    );
+    let headers: Vec<RemoteHeader> = (0..count)
+        .map(|i| RemoteHeader {
+            uid: 10_000 + i as u32,
+            remote_id: format!("st-{i}"),
+            thread_id: Some(format!("st-thr-{i:03}")),
+            message_id: Some(format!("<st-{i}@example.com>")),
+            in_reply_to: None,
+            references: None,
+            subject: format!("Scheduled Alert {i:03}"),
+            from: Some(Address {
+                name: Some(format!("Sender {i:03}")),
+                address: format!("s{i}@example.com"),
+            }),
+            to: vec![Address {
+                name: None,
+                address: "selftest@example.com".to_string(),
+            }],
+            date: now - 60_000,
+            flags: Vec::new(),
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        })
+        .collect();
+    if controller
+        .store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 10_000 + count as u32,
+                    highest_modseq: Some("1".to_string()),
+                }),
+                reset: false,
+                headers,
+                ..ApplyChangesBatch::default()
+            },
+            now,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    for i in 0..count {
+        let key = normie_core::domain::thread_row_key(acct, &format!("st-thr-{i:03}"));
+        let due = start_due + (i as i64) * step;
+        if controller
+            .store
+            .record_action(&key, &ThreadAction::Snooze { until: due }, now, 0)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    controller.app_handle.update(|app, _| {
+        let _ = app.refresh_inbox();
+    });
+    true
+}
+
+/// Simulator selftest helper: unsnoozes/clears selftest snoozes and reconciles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_clear_snoozes() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    let now = normie_core::current_epoch_ms();
+    if let Ok(due) = controller.store.due_snoozes(i64::MAX) {
+        for d in due {
+            if d.account_id == "fake:selftest@example.com" {
+                let _ = controller
+                    .store
+                    .wake_snooze(&d.account_id, &d.thread_key, now);
+            }
+        }
+    }
+    controller.app_handle.update(|app, _| {
+        let _ = app.refresh_inbox();
     });
     true
 }

@@ -356,6 +356,14 @@ enum ReaderSelftestHost {
         normie_ios_selftest_tap_nth_notification(UInt(max(0, index)))
     }
 
+    static func scheduleSnoozes(count: Int, firstDueMs: Int64, stepMs: Int64) -> Bool {
+        normie_ios_selftest_schedule_snoozes(UInt(max(0, count)), firstDueMs, stepMs)
+    }
+
+    static func clearSnoozes() -> Bool {
+        normie_ios_selftest_clear_snoozes()
+    }
+
     static func activeRuneView() -> UIView? {
         let window = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }

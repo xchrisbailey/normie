@@ -574,6 +574,7 @@ impl NormieApp {
         if let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
         }
+        let _ = self.reconcile_scheduled_notifications();
         self.composer = None;
         self.when_picker.close();
         self.resolver.reset();
@@ -734,6 +735,7 @@ impl NormieApp {
         if let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
         }
+        let _ = self.reconcile_scheduled_notifications();
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.key_help_open = false;

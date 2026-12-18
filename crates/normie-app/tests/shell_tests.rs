@@ -2,12 +2,14 @@
 use normie_app::app::NormieApp;
 #[cfg(target_os = "macos")]
 use normie_app::app::{NormieApp, app_spec};
+use normie_app::shell::{
+    MAX_IOS_SCHEDULED_NOTIFICATIONS, NOTIFY_QUIET_MS, RecordingBadgeSink,
+    RecordingNotificationSink, RecordingScheduledNotificationSink, ScheduledNotificationKind,
+    unread_badge_count,
+};
 #[cfg(target_os = "macos")]
 use normie_app::shell::{
     MemoryLoginItemBackend, RecordingTraySink, build_tray_icon, format_tray_title,
-};
-use normie_app::shell::{
-    NOTIFY_QUIET_MS, RecordingBadgeSink, RecordingNotificationSink, unread_badge_count,
 };
 #[cfg(target_os = "macos")]
 use normie_app::ui::settings::SettingsTab;
@@ -683,4 +685,260 @@ fn tray_events_reopen_window_refresh_menu_and_background_scheduler_runs_while_wi
     assert!(!app.window_hidden);
 
     rt.block_on(sched_handle.stop());
+}
+
+#[test]
+fn scheduled_notification_reconciliation_caps_at_64_nearest_and_tracks_diffs() {
+    use normie_app::shell::reconcile_scheduled_notifications;
+    use normie_core::domain::ThreadAction;
+
+    assert_eq!(MAX_IOS_SCHEDULED_NOTIFICATIONS, 64);
+
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:cap64@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "cap64@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["cap64@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let base_ms = normie_core::current_epoch_ms() + 600_000;
+
+    // Seed 45 snoozes + 35 reminders = 80 active future items with staggered due times.
+    // Even indices -> Snooze, odd indices (or >= 45) -> Reminder.
+    let mut keys = Vec::new();
+    for i in 0..80u32 {
+        let tid = format!("t-{i:03}");
+        let key = seed_inbox_thread(
+            &store,
+            acct,
+            100 + i,
+            &tid,
+            if i < 45 {
+                "sender@example.com"
+            } else {
+                "cap64@example.com"
+            },
+            &format!("Alert {i:03}"),
+            false,
+        );
+        keys.push((i, key));
+    }
+
+    for (i, key) in &keys {
+        let due_ms = base_ms + i64::from(*i) * 60_000;
+        if *i < 45 {
+            store
+                .record_action(key, &ThreadAction::Snooze { until: due_ms }, base_ms, 0)
+                .unwrap();
+        } else {
+            let msg_id = format!("<m-{}@example.com>", 100 + i);
+            store.upsert_reminder(acct, &msg_id, due_ms).unwrap();
+        }
+    }
+
+    let sink = RecordingScheduledNotificationSink::default();
+    let desired = reconcile_scheduled_notifications(&store, base_ms - 1_000, &sink).unwrap();
+    assert_eq!(desired.len(), 64);
+
+    let pending = sink.pending();
+    assert_eq!(pending.len(), 64);
+    assert_eq!(pending.first().unwrap().due_at_ms, base_ms);
+    assert_eq!(pending.last().unwrap().due_at_ms, base_ms + 63 * 60_000);
+    assert!(
+        pending
+            .iter()
+            .filter(|n| n.kind == ScheduledNotificationKind::Snooze)
+            .count()
+            == 45
+    );
+    assert!(
+        pending
+            .iter()
+            .filter(|n| n.kind == ScheduledNotificationKind::Reminder)
+            .count()
+            == 19
+    );
+
+    // Reconciling again with no changes produces an empty diff.
+    reconcile_scheduled_notifications(&store, base_ms - 1_000, &sink).unwrap();
+    let noop_diff = sink.last_diff().unwrap();
+    assert!(noop_diff.remove_ids.is_empty());
+    assert!(noop_diff.upsert.is_empty());
+
+    // Add a new Snooze nearer than all 64 (base_ms - 500): it must enter top-64 and evict #63.
+    let evicted_id = pending[63].id.clone();
+    let urgent_key = seed_inbox_thread(
+        &store,
+        acct,
+        999,
+        "t-urgent",
+        "boss@example.com",
+        "Urgent Wake",
+        true,
+    );
+    store
+        .record_action(
+            &urgent_key,
+            &ThreadAction::Snooze {
+                until: base_ms - 500,
+            },
+            base_ms,
+            0,
+        )
+        .unwrap();
+
+    reconcile_scheduled_notifications(&store, base_ms - 1_000, &sink).unwrap();
+    let diff = sink.last_diff().unwrap();
+    assert_eq!(diff.remove_ids, vec![evicted_id.clone()]);
+    assert_eq!(diff.upsert.len(), 1);
+    assert_eq!(diff.upsert[0].due_at_ms, base_ms - 500);
+    assert_eq!(
+        diff.upsert[0].thread_key.as_deref(),
+        Some(urgent_key.as_str())
+    );
+
+    let updated = sink.pending();
+    assert_eq!(updated.len(), 64);
+    assert_eq!(updated[0].due_at_ms, base_ms - 500);
+    assert!(!updated.iter().any(|n| n.id == evicted_id));
+}
+
+#[test]
+fn triage_mutations_outbox_reminder_undo_and_sync_reconcile_scheduled_notifications() {
+    use normie_core::domain::Account;
+    use normie_sync::sync_engine::AccountSyncStatus;
+
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:triage@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "triage@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["triage@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let key_snooze = seed_inbox_thread(
+        &store,
+        acct,
+        1,
+        "t-snz",
+        "ada@example.com",
+        "Snooze Me",
+        true,
+    );
+    let key_sent = seed_inbox_thread(
+        &store,
+        acct,
+        2,
+        "t-sent",
+        "triage@example.com",
+        "Sent Follow-up",
+        false,
+    );
+
+    let sched_sink = Arc::new(RecordingScheduledNotificationSink::default());
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::System)
+        .unwrap()
+        .with_accounts(vec![Account {
+            id: acct.to_string(),
+            kind: AccountKind::Gmail,
+            email: "triage@example.com".to_string(),
+            status: normie_core::domain::AccountStatus::Connected,
+            identities: Vec::new(),
+        }])
+        .with_scheduled_notification_sink(sched_sink.clone());
+
+    let future_base = normie_core::current_epoch_ms() + 120_000;
+
+    // 1. Snooze -> schedules Snooze notification with thread_key payload.
+    assert!(app.snooze_thread(&key_snooze, future_base + 10_000, None));
+    let pending = sched_sink.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ScheduledNotificationKind::Snooze);
+    assert_eq!(pending[0].thread_key.as_deref(), Some(key_snooze.as_str()));
+
+    // 2. Undo snooze -> removes Snooze notification.
+    assert!(app.undo_last(None));
+    assert!(sched_sink.pending().is_empty());
+
+    // 3. Re-snooze then unsnooze_selected -> schedules then removes.
+    assert!(app.snooze_thread(&key_snooze, future_base + 15_000, None));
+    assert_eq!(sched_sink.pending().len(), 1);
+    assert!(app.open_split("snoozed", None));
+    assert!(app.unsnooze_selected(None));
+    assert!(sched_sink.pending().is_empty());
+
+    // 4. set_thread_reminder -> schedules Reminder notification with thread_key payload.
+    assert!(app.set_thread_reminder(
+        acct,
+        "t-sent",
+        "<m-2@example.com>",
+        future_base + 20_000,
+        None,
+    ));
+    let pending = sched_sink.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ScheduledNotificationKind::Reminder);
+    assert_eq!(pending[0].thread_key.as_deref(), Some(key_sent.as_str()));
+
+    // 5. Enqueue Outbox send with remind_at via Composer -> schedules Outbox Reminder; undo_outbox_send removes it.
+    app.open_compose_new(None);
+    {
+        let c = app.composer_mut();
+        c.to.input = rune::TextEdit::new("grace@example.com");
+        c.subject = rune::TextEdit::new("Outbox With Reminder");
+        c.body = rune::TextEdit::new("Ping soon");
+        c.remind_at = Some(future_base + 5_000);
+    }
+    assert!(app.send_composer_at(Some(future_base + 1_000), None));
+    assert_eq!(sched_sink.pending().len(), 2);
+    assert!(
+        sched_sink
+            .pending()
+            .iter()
+            .any(|n| n.body == "Outbox With Reminder" && n.due_at_ms == future_base + 5_000)
+    );
+    assert!(app.undo_outbox_send(None, None));
+    assert_eq!(sched_sink.pending().len(), 1);
+
+    // 6. Firing the reminder (via Store + on_reminder_fired) and completing sync reconciles it out.
+    store.fire_reminders(future_base + 25_000).unwrap();
+    app.on_reminder_fired(acct, "t-sent");
+    assert!(sched_sink.pending().is_empty());
+
+    // 7. Direct SQLite snooze followed by sync completion (Idle) reconciles into sink.
+    store
+        .record_action(
+            &key_snooze,
+            &normie_core::domain::ThreadAction::Snooze {
+                until: future_base + 30_000,
+            },
+            future_base,
+            0,
+        )
+        .unwrap();
+    app.set_sync_status(acct, AccountSyncStatus::Idle);
+    assert_eq!(sched_sink.pending().len(), 1);
 }

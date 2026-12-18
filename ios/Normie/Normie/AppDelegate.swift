@@ -88,6 +88,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
 
         ReaderWebViewBridge.registerWithRust()
+        ScheduledNotificationBridge.registerWithRust()
         normie_ios_set_outbox_background_task_handler { active in
             OutboxBackgroundTaskCoordinator.shared.setActive(active)
         }
@@ -177,6 +178,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             if let toFree {
                 normie_ios_bg_refresh_cancel_free(toFree)
             }
+            ScheduledNotificationBridge.shared.flush()
             finish(ok)
         }
     }
