@@ -12,11 +12,16 @@ mod shell;
 mod triage;
 
 pub use accounts::{AccountTaskEvent, MailCheck, MailCheckOutcome, ServerSearchCallback};
+pub use composer::has_pending_immediate_outbox_items;
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
 pub use inbox::{PULL_REFRESH_THRESHOLD, PullRefreshState};
 pub use triage::{ReplayRequester, SyncRequester, UndoEntry};
+
+/// Callback invoked when the 5-second Undo Send (`Outbox`) background grace period starts (`true`)
+/// or completes/cancels (`false`).
+pub type OutboxBgTaskHandler = Arc<dyn Fn(bool) + Send + Sync>;
 
 use crate::attachments::{
     AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
@@ -216,6 +221,7 @@ pub struct NormieApp {
     pub outbox_clock_ms: i64,
     pub outbox_seq: u64,
     pub outbox_notifier: Option<Arc<Notify>>,
+    pub outbox_bg_task_handler: Option<OutboxBgTaskHandler>,
     pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
     #[cfg(target_os = "macos")]
@@ -249,6 +255,12 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.handle_key(ev, Some(tx))
 }
 
+/// Flushes any dirty Composer draft to SQLite when Rune rests or enters background.
+pub fn on_rest(state: &mut NormieApp, _tx: &mut Tx) -> bool {
+    let _ = state.flush_composer_draft();
+    false
+}
+
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
     let pull_changed = state.poll_pull_refresh(tx);
     let outbox_changed = state.poll_outbox_clock(tx);
@@ -276,8 +288,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
         inbox_el
     };
     if let Some(composer) = &state.composer {
-        root = root.child(composer_ui::view(state, composer, palette));
-    } else if let Some(toast) = composer_ui::outbox_toast_view(state, palette) {
+        root = root.child(composer_ui::view(state, cx, composer, palette));
+    } else if let Some(toast) = composer_ui::outbox_toast_view(state, cx, palette) {
         root = root.child(toast);
     }
     if state.add_account.open {
@@ -456,6 +468,7 @@ impl NormieApp {
             outbox_clock_ms: normie_core::current_epoch_ms(),
             outbox_seq: 1,
             outbox_notifier: None,
+            outbox_bg_task_handler: None,
             attachments: AttachmentService::default(),
             app_handle: None,
             #[cfg(target_os = "macos")]
@@ -609,6 +622,13 @@ impl NormieApp {
     /// Attaches the background `Scheduler` [`Notify`] handle so `Outbox` writes wake it immediately.
     pub fn with_outbox_notifier(mut self, notifier: Arc<Notify>) -> Self {
         self.outbox_notifier = Some(notifier);
+        self
+    }
+
+    /// Attaches a platform callback invoked when an immediate Undo Send `Outbox` hold window is
+    /// active (`true`) or finished/cancelled (`false`).
+    pub fn with_outbox_bg_task_handler(mut self, handler: OutboxBgTaskHandler) -> Self {
+        self.outbox_bg_task_handler = Some(handler);
         self
     }
 

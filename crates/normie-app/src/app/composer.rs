@@ -5,6 +5,15 @@ use super::*;
 /// Coalesced Rune [`WakeKey`] used for debounced Composer draft autosave.
 const DRAFT_AUTOSAVE_WAKE: WakeKey = WakeKey::new(169);
 
+/// Returns whether any `Outbox` item is currently sending or within the short Undo Send hold window
+/// (distinguishing immediate sends from `Send Later` schedules).
+pub fn has_pending_immediate_outbox_items(items: &[OutboxItem]) -> bool {
+    items.iter().any(|item| {
+        item.state == OutboxState::Sending
+            || (item.state == OutboxState::Queued && item.send_at - item.created_at <= 60_000)
+    })
+}
+
 impl NormieApp {
     /// Returns a mutable reference to the active [`ComposerState`] when mounted.
     pub fn composer_mut(&mut self) -> &mut ComposerState {
@@ -534,6 +543,9 @@ impl NormieApp {
         self.outbox_items = self.store.list_outbox().unwrap_or_default();
         self.pending_status = self.store.pending_status().unwrap_or_default();
         self.outbox_clock_ms = normie_core::current_epoch_ms();
+        if let Some(ref handler) = self.outbox_bg_task_handler {
+            handler(has_pending_immediate_outbox_items(&self.outbox_items));
+        }
         self.version = self.version.wrapping_add(1);
     }
 

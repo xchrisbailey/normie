@@ -28,6 +28,18 @@ void normie_ios_scene_will_enter_foreground(void);
 // Reports device network reachability (`true` when offline) to the UI status indicator.
 void normie_ios_set_network_offline(bool offline);
 
+// Callback invoked by Rust when the 5-second Undo Send (`Outbox`) background
+// grace period starts (`active == true`) or completes/cancels (`active == false`).
+typedef void (*normie_ios_background_task_fn)(bool active);
+
+// Registers the Swift `UIApplication.beginBackgroundTask` bridge callback for
+// protecting the 5-second Undo Send `Outbox` window across app backgrounding.
+void normie_ios_set_outbox_background_task_handler(normie_ios_background_task_fn handler);
+
+// Notifies Rust that the OS `UIBackgroundTask` expiration handler fired so paused
+// background `Outbox` delivery can stop cleanly while keeping SQLite `Outbox` queued.
+void normie_ios_outbox_background_task_expired(void);
+
 #ifdef __cplusplus
 }
 #endif

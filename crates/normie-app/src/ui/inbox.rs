@@ -96,40 +96,47 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         .gap(if is_compact { 0.0 } else { 2.0 })
         .center_y();
     if !is_compact {
+        toolbar = toolbar
+            .child(tool_btn(
+                "tool-inbox-btn",
+                "Inbox",
+                &icons::MAIL_ICON,
+                "go.inbox",
+            ))
+            .child(tool_btn(
+                "tool-search-btn",
+                "Search",
+                &icons::SEARCH_ICON,
+                "search.open",
+            ))
+            .child(tool_btn(
+                "tool-compose-btn",
+                "Compose",
+                &icons::COMPOSE_ICON,
+                "compose.new",
+            ));
+    } else {
         toolbar = toolbar.child(tool_btn(
-            "tool-inbox-btn",
-            "Inbox",
-            &icons::MAIL_ICON,
-            "go.inbox",
-        ));
-    }
-    toolbar = toolbar
-        .child(tool_btn(
             "tool-search-btn",
             "Search",
             &icons::SEARCH_ICON,
             "search.open",
-        ))
-        .child(tool_btn(
-            "tool-compose-btn",
-            "Compose",
-            &icons::COMPOSE_ICON,
-            "compose.new",
-        ))
-        .child(
-            el().key("settings-open-btn")
-                .role("button")
-                .label("Settings")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .size(btn_size, btn_size)
-                .center()
-                .radius(if is_compact { 10.0 } else { 6.0 })
-                .on_press(|app: &mut NormieApp| {
-                    app.open_settings(SettingsTab::Appearance);
-                })
-                .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
-        );
+        ));
+    }
+    toolbar = toolbar.child(
+        el().key("settings-open-btn")
+            .role("button")
+            .label("Settings")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(btn_size, btn_size)
+            .center()
+            .radius(if is_compact { 10.0 } else { 6.0 })
+            .on_press(|app: &mut NormieApp| {
+                app.open_settings(SettingsTab::Appearance);
+            })
+            .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
+    );
 
     tools = tools
         .child(sync_badge::view(state, palette, label_style))
@@ -302,11 +309,15 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         );
         let p = *palette;
         let triage_spring = Spring::new(0.14, 0.0);
-        let list = col()
+        let mut list = col()
             .key("inbox-rows")
             .role("listbox")
             .label("Unified Inbox")
-            .w_full()
+            .w_full();
+        if is_compact {
+            list = list.pb(76.0);
+        }
+        let list = list
             .growth(GrowthSpec {
                 spring: triage_spring,
                 ..GrowthSpec::default()
@@ -591,6 +602,28 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         if let Some(more_menu) = splits::more_menu(state, cx, palette) {
             root = root.child(more_menu);
         }
+    } else {
+        let compose_fab = el()
+            .key("tool-compose-btn")
+            .role("button")
+            .label("Compose")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(52.0, 52.0)
+            .radius(26.0)
+            .center()
+            .fill(palette.accent)
+            .border(1.0, palette.line2)
+            .pin(None, None, Some(16.0 + safe_right), Some(16.0 + bottom_pad))
+            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                dispatch_command(app, "compose.new", Some(tx));
+            })
+            .child(icons::svg_icon(
+                &icons::COMPOSE_ICON,
+                22.0,
+                palette.accent_fg,
+            ));
+        root = root.child(compose_fab);
     }
     root
 }

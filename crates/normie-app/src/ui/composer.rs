@@ -3,6 +3,7 @@
 
 use crate::app::NormieApp;
 use crate::attachments::{MAX_ATTACHMENT_BYTES, format_attachment_size};
+use crate::ui::inbox::is_compact_viewport;
 use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
 use normie_core::current_epoch_ms;
@@ -15,8 +16,8 @@ use normie_core::snippets::{Snippet, filter_snippets, match_expand_at};
 use normie_core::store::Store;
 use normie_core::when::describe_when_ms;
 use rune::{
-    Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
-    text, text_input,
+    Color, Cursor, Cx, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    row, text, text_input,
 };
 
 /// Which Composer field should receive initial focus on open.
@@ -712,19 +713,28 @@ fn format_identity(from: &Address) -> String {
 
 fn header_field_row(
     label: &'static str,
+    is_compact: bool,
     palette: &ThemePalette,
     label_style: TextStyle,
     input: El,
 ) -> El {
-    row()
+    let mut r = row()
         .w_full()
-        .px(20.0)
-        .py(7.0)
-        .gap(10.0)
+        .px(if is_compact { 12.0 } else { 20.0 })
+        .py(if is_compact { 2.0 } else { 7.0 })
+        .gap(if is_compact { 8.0 } else { 10.0 })
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
-        .child(text(label).font(label_style).color(palette.fg3).w(56.0))
-        .child(input)
+        .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
+    if is_compact {
+        r = r.min_h(44.0);
+    }
+    r.child(
+        text(label)
+            .font(label_style)
+            .color(palette.fg3)
+            .w(if is_compact { 48.0 } else { 56.0 }),
+    )
+    .child(input)
 }
 
 /// Returns whether `ev` is `Cmd+Shift+H` (open `Reminder` picker in Composer).
@@ -816,6 +826,7 @@ fn address_field_control(
     label: &'static str,
     placeholder: &'static str,
     autofocus: bool,
+    is_compact: bool,
     palette: &ThemePalette,
     body_style: TextStyle,
     label_style: TextStyle,
@@ -826,6 +837,25 @@ fn address_field_control(
     let mut chips_and_input = row().grow(1.0).min_w(0.0).flex_wrap().gap(6.0).center_y();
     for (idx, chip) in field.chips.iter().enumerate() {
         let chip_label = chip.label().to_string();
+        let mut remove_btn = el()
+            .key(format!("composer-{prefix}-chip-remove-{idx}"))
+            .role("button")
+            .label(format!("Remove {}", chip.address))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(if is_compact { 6.0 } else { 2.0 })
+            .center()
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.address_field_mut(kind).remove_chip_at(idx);
+                }
+                app.mark_composer_dirty(Some(tx));
+                tx.focus(kind.input_key(), false);
+            })
+            .child(text("×").font(label_style).color(palette.fg3));
+        if is_compact {
+            remove_btn = remove_btn.min_h(32.0).min_w(28.0);
+        }
         chips_and_input = chips_and_input.child(
             row()
                 .key(format!("composer-{prefix}-chip-{idx}"))
@@ -837,31 +867,16 @@ fn address_field_control(
                 .fill(palette.well)
                 .border(1.0, palette.line2)
                 .child(text(chip_label).font(label_style).color(palette.fg))
-                .child(
-                    el().key(format!("composer-{prefix}-chip-remove-{idx}"))
-                        .role("button")
-                        .label(format!("Remove {}", chip.address))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(2.0)
-                        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                            if let Some(c) = app.composer.as_mut() {
-                                c.address_field_mut(kind).remove_chip_at(idx);
-                            }
-                            app.mark_composer_dirty(Some(tx));
-                            tx.focus(kind.input_key(), false);
-                        })
-                        .child(text("×").font(label_style).color(palette.fg3)),
-                ),
+                .child(remove_btn),
         );
     }
 
     let mut input_el = text_input(&field.input, body_style)
         .key(kind.input_key())
         .label(label)
-        .min_w(140.0)
+        .min_w(if is_compact { 88.0 } else { 140.0 })
         .grow(1.0)
-        .py(4.0)
+        .py(if is_compact { 8.0 } else { 4.0 })
         .color(palette.fg)
         .placeholder(
             if field.chips.is_empty() {
@@ -927,6 +942,7 @@ fn address_field_control(
 fn suggestions_dropdown(
     composer: &ComposerState,
     kind: AddressFieldKind,
+    is_compact: bool,
     palette: &ThemePalette,
     body_style: TextStyle,
     note_style: TextStyle,
@@ -946,7 +962,7 @@ fn suggestions_dropdown(
         .role("listbox")
         .label("Contact suggestions")
         .w_full()
-        .px(20.0)
+        .px(if is_compact { 12.0 } else { 20.0 })
         .py(4.0)
         .gap(2.0)
         .fill(palette.well)
@@ -978,6 +994,9 @@ fn suggestions_dropdown(
                 app.mark_composer_dirty(Some(tx));
                 tx.focus(kind.input_key(), false);
             });
+        if is_compact {
+            item = item.min_h(44.0);
+        }
         if let Some(name) = addr.name.as_deref().filter(|n| !n.trim().is_empty()) {
             item = item
                 .child(text(name).font(body_style).color(palette.fg))
@@ -1001,6 +1020,7 @@ fn filtered_composer_snippets<'a>(
 fn snippet_picker_view(
     state: &NormieApp,
     composer: &ComposerState,
+    is_compact: bool,
     palette: &ThemePalette,
     body_style: TextStyle,
     label_style: TextStyle,
@@ -1097,41 +1117,43 @@ fn snippet_picker_view(
         for (idx, s) in matches.iter().enumerate() {
             let is_sel = idx == selected;
             let trig = s.trigger.clone();
-            list = list.child(
-                row()
-                    .key(format!("composer-snippet-item-{trig}"))
-                    .role("option")
-                    .label(format!("{} ;{}", s.name, s.trigger))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(5.0)
-                    .justify_between()
-                    .center_y()
-                    .fill(if is_sel {
-                        palette.sel
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                        app.insert_snippet_by_trigger(&trig, Some(tx));
-                    })
-                    .child(text(&s.name).font(label_style).color(palette.fg))
-                    .child(
-                        text(format!(";{}", s.trigger))
-                            .font(mono_style)
-                            .color(palette.fg3),
-                    ),
-            );
+            let mut item = row()
+                .key(format!("composer-snippet-item-{trig}"))
+                .role("option")
+                .label(format!("{} ;{}", s.name, s.trigger))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(5.0)
+                .justify_between()
+                .center_y()
+                .fill(if is_sel {
+                    palette.sel
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                    app.insert_snippet_by_trigger(&trig, Some(tx));
+                })
+                .child(text(&s.name).font(label_style).color(palette.fg))
+                .child(
+                    text(format!(";{}", s.trigger))
+                        .font(mono_style)
+                        .color(palette.fg3),
+                );
+            if is_compact {
+                item = item.min_h(44.0);
+            }
+            list = list.child(item);
         }
     }
 
     col()
         .key("composer-snippet-picker")
         .w_full()
-        .px(20.0)
+        .px(if is_compact { 12.0 } else { 20.0 })
         .py(10.0)
         .gap(8.0)
         .fill(palette.well)
@@ -1198,7 +1220,12 @@ fn handle_composer_preview_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) 
 }
 
 /// Renders the pure Rune `TextEdit` Composer modal overlay.
-pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette) -> El {
+pub fn view(
+    state: &NormieApp,
+    cx: &Cx<NormieApp>,
+    composer: &ComposerState,
+    palette: &ThemePalette,
+) -> El {
     let base_size = f32::from(state.appearance.size);
     let title_style = TextStyle::new((base_size + 2.0).min(17.0), 600.0).family(Family::Sans);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
@@ -1207,40 +1234,100 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
 
+    let is_compact = is_compact_viewport(cx);
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let row_px = if is_compact { 12.0 } else { 20.0 };
+
     let identities = available_identities(&state.accounts);
     let identities_count = identities.len();
     let from_text = format_identity(&composer.from);
 
-    let header = row()
-        .key("composer-header")
-        .w_full()
-        .h(44.0)
-        .px(20.0)
-        .center_y()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
-        .child(text(&composer.title).font(title_style).color(palette.fg))
-        .child(
-            el().key("composer-close-btn")
-                .role("button")
-                .label("Close Composer")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(palette.well)
-                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                    app.close_composer(Some(tx));
-                })
-                .child(text("Esc").font(mono_style).color(palette.fg2)),
-        );
+    let header = if is_compact {
+        row()
+            .key("composer-header")
+            .w_full()
+            .min_h(52.0)
+            .px(10.0)
+            .py(4.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
+            .child(
+                el().key("composer-close-btn")
+                    .role("button")
+                    .label("Cancel")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .min_h(44.0)
+                    .min_w(44.0)
+                    .px(10.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(palette.well)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.close_composer(Some(tx));
+                    })
+                    .child(text("Cancel").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                text(&composer.title)
+                    .font(title_style)
+                    .color(palette.fg)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                el().key("composer-send-btn")
+                    .role("button")
+                    .label("Send")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .min_h(44.0)
+                    .min_w(56.0)
+                    .px(14.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(palette.accent)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.send_composer(Some(tx));
+                    })
+                    .child(text("Send").font(bold_style).color(palette.accent_fg)),
+            )
+    } else {
+        row()
+            .key("composer-header")
+            .w_full()
+            .h(44.0)
+            .px(20.0)
+            .center_y()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
+            .child(text(&composer.title).font(title_style).color(palette.fg))
+            .child(
+                el().key("composer-close-btn")
+                    .role("button")
+                    .label("Close Composer")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(palette.well)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.close_composer(Some(tx));
+                    })
+                    .child(text("Esc").font(mono_style).color(palette.fg2)),
+            )
+    };
 
-    let mut from_control = el()
+    let mut from_control = row()
         .key("composer-from-btn")
         .grow(1.0)
         .min_w(0.0)
         .py(4.0)
+        .center_y()
         .child(
             text(if identities_count > 1 {
                 format!("{from_text} ▾")
@@ -1248,8 +1335,13 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 from_text
             })
             .font(body_style)
-            .color(palette.fg),
+            .color(palette.fg)
+            .min_w(0.0)
+            .truncate(),
         );
+    if is_compact {
+        from_control = from_control.min_h(44.0);
+    }
     if identities_count > 1 {
         from_control = from_control
             .role("button")
@@ -1270,6 +1362,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         "To",
         "Recipients",
         composer.initial_focus == ComposerFocus::To,
+        is_compact,
         palette,
         body_style,
         label_style,
@@ -1282,35 +1375,42 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .center_y()
         .child(to_input);
     if !composer.show_copies {
-        to_row_inner = to_row_inner.child(
-            el().key("composer-copies-btn")
-                .role("button")
-                .label("Cc Bcc")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(3.0)
-                .radius(4.0)
-                .fill(palette.well)
-                .on_press(|app: &mut NormieApp| {
-                    if let Some(c) = app.composer.as_mut() {
-                        c.show_copies = true;
-                    }
-                })
-                .child(text("Cc Bcc").font(mono_style).color(palette.fg2)),
-        );
+        let mut copies_btn = el()
+            .key("composer-copies-btn")
+            .role("button")
+            .label("Cc Bcc")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(8.0)
+            .py(3.0)
+            .radius(4.0)
+            .center()
+            .fill(palette.well)
+            .on_press(|app: &mut NormieApp| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.show_copies = true;
+                }
+            })
+            .child(text("Cc Bcc").font(mono_style).color(palette.fg2));
+        if is_compact {
+            copies_btn = copies_btn.min_h(44.0).min_w(44.0);
+        }
+        to_row_inner = to_row_inner.child(copies_btn);
     }
 
-    let mut fields =
-        col()
-            .w_full()
-            .child(header_field_row("From", palette, label_style, from_control));
+    let mut fields = col().w_full().child(header_field_row(
+        "From",
+        is_compact,
+        palette,
+        label_style,
+        from_control,
+    ));
 
     if composer.identity_picker_open && identities_count > 1 {
         let mut picker = col()
             .key("composer-identity-picker")
             .w_full()
-            .px(20.0)
+            .px(row_px)
             .py(6.0)
             .gap(4.0)
             .fill(palette.well)
@@ -1318,50 +1418,57 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         for (idx, (_, addr)) in identities.iter().enumerate() {
             let active = idx == composer.identity_index;
             let label = format_identity(addr);
-            picker = picker.child(
-                el().key(format!("composer-identity-option-{idx}"))
-                    .role("button")
-                    .label(label.clone())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(if active {
-                        palette.sel
+            let mut opt = row()
+                .key(format!("composer-identity-option-{idx}"))
+                .role("button")
+                .label(label.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if active {
+                    palette.sel
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                    let accounts = app.accounts.clone();
+                    if let Some(c) = app.composer.as_mut() {
+                        c.select_identity(idx, &accounts);
+                    }
+                    app.mark_composer_dirty(Some(tx));
+                })
+                .child(
+                    text(if active {
+                        format!("✓ {label}")
                     } else {
-                        Color::TRANSPARENT
+                        label
                     })
-                    .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                        let accounts = app.accounts.clone();
-                        if let Some(c) = app.composer.as_mut() {
-                            c.select_identity(idx, &accounts);
-                        }
-                        app.mark_composer_dirty(Some(tx));
-                    })
-                    .child(
-                        text(if active {
-                            format!("✓ {label}")
-                        } else {
-                            label
-                        })
-                        .font(label_style)
-                        .color(if active {
-                            palette.fg
-                        } else {
-                            palette.fg2
-                        }),
-                    ),
-            );
+                    .font(label_style)
+                    .color(if active { palette.fg } else { palette.fg2 }),
+                );
+            if is_compact {
+                opt = opt.min_h(44.0);
+            }
+            picker = picker.child(opt);
         }
         fields = fields.child(picker);
     }
 
-    fields = fields.child(header_field_row("To", palette, label_style, to_row_inner));
+    fields = fields.child(header_field_row(
+        "To",
+        is_compact,
+        palette,
+        label_style,
+        to_row_inner,
+    ));
     if let Some(drop) = suggestions_dropdown(
         composer,
         AddressFieldKind::To,
+        is_compact,
         palette,
         body_style,
         note_style,
@@ -1377,14 +1484,22 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             "Cc",
             "Cc recipients",
             false,
+            is_compact,
             palette,
             body_style,
             label_style,
         );
-        fields = fields.child(header_field_row("Cc", palette, label_style, cc_input));
+        fields = fields.child(header_field_row(
+            "Cc",
+            is_compact,
+            palette,
+            label_style,
+            cc_input,
+        ));
         if let Some(drop) = suggestions_dropdown(
             composer,
             AddressFieldKind::Cc,
+            is_compact,
             palette,
             body_style,
             note_style,
@@ -1399,14 +1514,22 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             "Bcc",
             "Bcc recipients",
             false,
+            is_compact,
             palette,
             body_style,
             label_style,
         );
-        fields = fields.child(header_field_row("Bcc", palette, label_style, bcc_input));
+        fields = fields.child(header_field_row(
+            "Bcc",
+            is_compact,
+            palette,
+            label_style,
+            bcc_input,
+        ));
         if let Some(drop) = suggestions_dropdown(
             composer,
             AddressFieldKind::Bcc,
+            is_compact,
             palette,
             body_style,
             note_style,
@@ -1420,7 +1543,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .label("Subject")
         .grow(1.0)
         .min_w(0.0)
-        .py(4.0)
+        .py(if is_compact { 8.0 } else { 4.0 })
         .color(palette.fg)
         .placeholder("Subject", palette.fg3)
         .caret(palette.accent, palette.sel)
@@ -1439,6 +1562,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         });
     fields = fields.child(header_field_row(
         "Subject",
+        is_compact,
         palette,
         label_style,
         subject_input,
@@ -1448,9 +1572,16 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .key("composer-body")
         .label("Message body")
         .w_full()
-        .min_h(220.0)
+        .min_h(if is_compact { 120.0 } else { 220.0 })
         .color(palette.fg)
-        .placeholder("Write in Markdown (;trigger ⇥ for snippets)", palette.fg3)
+        .placeholder(
+            if is_compact {
+                "Write in Markdown"
+            } else {
+                "Write in Markdown (;trigger ⇥ for snippets)"
+            },
+            palette.fg3,
+        )
         .caret(palette.accent, palette.sel)
         .return_inserts_newline(true)
         .on_edit(|app: &mut NormieApp| &mut app.composer_mut().body)
@@ -1489,14 +1620,23 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         body_input = body_input.autofocus();
     }
 
-    let body_wrap = col()
-        .key("composer-body-scroll")
-        .w_full()
-        .h(260.0)
-        .px(20.0)
-        .py(12.0)
-        .scroll(ScrollSpec::default())
-        .child(body_input);
+    let body_wrap = if is_compact {
+        col()
+            .key("composer-body-scroll")
+            .w_full()
+            .px(row_px)
+            .py(10.0)
+            .child(body_input)
+    } else {
+        col()
+            .key("composer-body-scroll")
+            .w_full()
+            .h(260.0)
+            .px(20.0)
+            .py(12.0)
+            .scroll(ScrollSpec::default())
+            .child(body_input)
+    };
 
     let attachments_strip = if composer.attachments.is_empty() && !composer.drop_hover {
         None
@@ -1504,7 +1644,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         let mut strip = row()
             .key("composer-attachments")
             .w_full()
-            .px(20.0)
+            .px(row_px)
             .py(8.0)
             .gap(8.0)
             .flex_wrap()
@@ -1515,6 +1655,23 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                 .size_bytes
                 .unwrap_or_else(|| ((att.content_base64.len() * 3) / 4) as u64);
             let size_label = format_attachment_size(size_bytes);
+            let mut remove_att_btn = el()
+                .key(format!("composer-attachment-remove-{idx}"))
+                .role("button")
+                .label(format!("Remove {}", att.filename))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(if is_compact { 8.0 } else { 4.0 })
+                .py(1.0)
+                .center()
+                .radius(4.0)
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                    app.remove_composer_attachment(idx, Some(tx));
+                })
+                .child(text("×").font(label_style).color(palette.fg2));
+            if is_compact {
+                remove_att_btn = remove_att_btn.min_h(36.0).min_w(36.0);
+            }
             strip = strip.child(
                 row()
                     .key(format!("composer-attachment-{idx}"))
@@ -1527,20 +1684,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
                     .border(1.0, palette.line)
                     .child(text(&att.filename).font(label_style).color(palette.fg))
                     .child(text(size_label).font(mono_style).color(palette.fg3))
-                    .child(
-                        el().key(format!("composer-attachment-remove-{idx}"))
-                            .role("button")
-                            .label(format!("Remove {}", att.filename))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(4.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                                app.remove_composer_attachment(idx, Some(tx));
-                            })
-                            .child(text("×").font(label_style).color(palette.fg2)),
-                    ),
+                    .child(remove_att_btn),
             );
         }
         if composer.drop_hover {
@@ -1554,122 +1698,247 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         Some(strip)
     };
 
-    let status_el = if let Some(err) = &composer.error {
-        text(err)
-            .key("composer-error")
+    let reminder_strip = composer.remind_at.map(|remind_at| {
+        let when_label = describe_when_ms(remind_at, composer.remind_shown_at, true);
+        let mut clear_btn = el()
+            .key("composer-reminder-clear-btn")
+            .role("button")
+            .label("Remove the Reminder")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(6.0)
+            .py(2.0)
+            .center()
+            .radius(4.0)
+            .on_press(|app: &mut NormieApp| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.remind_at = None;
+                }
+                app.version = app.version.wrapping_add(1);
+            })
+            .child(text("×").font(bold_style).color(palette.fg3));
+        if is_compact {
+            clear_btn = clear_btn.min_h(44.0).min_w(44.0);
+        }
+        row()
+            .key("composer-reminder-line")
             .w_full()
-            .font(label_style)
-            .color(palette.ansi[1])
-            .wrap()
-    } else {
-        text("Markdown · ;snippet ⇥ · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft")
-            .w_full()
-            .font(mono_style)
-            .color(palette.fg3)
-            .wrap()
-    };
+            .px(row_px)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+            .fill(palette.well)
+            .child(
+                text(format!(
+                    "⏰ Back in the Inbox {when_label} if nobody replies"
+                ))
+                .font(label_style)
+                .color(palette.fg2)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(clear_btn)
+    });
 
     let footer_btn = |key: &'static str, a11y_label: &'static str, active: bool| {
-        el().key(key)
+        let mut b = el()
+            .key(key)
             .role("button")
             .label(a11y_label)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .px(10.0)
-            .py(5.0)
+            .px(if is_compact { 8.0 } else { 10.0 })
+            .py(if is_compact { 8.0 } else { 5.0 })
+            .center()
             .radius(6.0)
             .fill(if active { palette.sel } else { palette.well })
-            .border(1.0, if active { palette.accent } else { palette.line })
+            .border(1.0, if active { palette.accent } else { palette.line });
+        if is_compact {
+            b = b.min_h(44.0);
+        }
+        b
     };
 
-    let footer_actions = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    footer_btn("composer-attach-btn", "Attach", false)
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            app.pick_composer_attachments(Some(tx));
-                        })
-                        .child(text("Attach").font(label_style).color(palette.fg2)),
-                )
-                .child(
-                    footer_btn(
-                        "composer-snippets-btn",
-                        "Snippets",
-                        composer.snippet_picker_open,
-                    )
+    let footer = if is_compact {
+        let actions = row()
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .center_y()
+            .child(
+                footer_btn("composer-attach-btn", "Attach", false)
                     .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                        if let Some(c) = app.composer.as_mut() {
-                            c.snippet_picker_open = !c.snippet_picker_open;
-                            c.snippet_query.clear();
-                            c.snippet_selected = 0;
-                            if c.snippet_picker_open {
-                                tx.focus("composer-snippet-search", false);
-                            } else {
-                                tx.focus("composer-body", false);
-                            }
-                        }
+                        app.pick_composer_attachments(Some(tx));
                     })
-                    .child(text("Snippets").font(label_style).color(palette.fg2)),
-                ),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    footer_btn("composer-discard-btn", "Discard", false)
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            app.discard_composer(Some(tx));
-                        })
-                        .child(text("Discard").font(label_style).color(palette.fg2)),
+                    .child(text("Attach").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                footer_btn(
+                    "composer-snippets-btn",
+                    "Snippets",
+                    composer.snippet_picker_open,
                 )
-                .child(
-                    footer_btn("composer-remind-btn", "Reminder…", false)
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                    if let Some(c) = app.composer.as_mut() {
+                        c.snippet_picker_open = !c.snippet_picker_open;
+                        c.snippet_query.clear();
+                        c.snippet_selected = 0;
+                        if c.snippet_picker_open {
+                            tx.focus("composer-snippet-search", false);
+                        } else {
+                            tx.focus("composer-body", false);
+                        }
+                    }
+                })
+                .child(text("Snippets").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                footer_btn("composer-remind-btn", "Reminder…", false)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.open_composer_reminder(Some(tx));
+                    })
+                    .child(text("Remind").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                footer_btn("composer-send-later-btn", "Send Later…", false)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.open_composer_send_later(Some(tx));
+                    })
+                    .child(text("Later").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                footer_btn("composer-discard-btn", "Discard", false)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.discard_composer(Some(tx));
+                    })
+                    .child(text("Discard").font(label_style).color(palette.fg2)),
+            );
+        let mut f = col()
+            .key("composer-footer")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+            .child(actions);
+        if let Some(err) = &composer.error {
+            f = f.child(
+                text(err)
+                    .key("composer-error")
+                    .w_full()
+                    .font(label_style)
+                    .color(palette.ansi[1])
+                    .wrap(),
+            );
+        }
+        f
+    } else {
+        let status_el = if let Some(err) = &composer.error {
+            text(err)
+                .key("composer-error")
+                .w_full()
+                .font(label_style)
+                .color(palette.ansi[1])
+                .wrap()
+        } else {
+            text("Markdown · ;snippet ⇥ · ⌘↩ Send · ⌘⇧↩ Send Later · ⌘⇧H Reminder · ⌘⇧A Attach · Esc Draft")
+                .w_full()
+                .font(mono_style)
+                .color(palette.fg3)
+                .wrap()
+        };
+        let footer_actions = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        footer_btn("composer-attach-btn", "Attach", false)
+                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                                app.pick_composer_attachments(Some(tx));
+                            })
+                            .child(text("Attach").font(label_style).color(palette.fg2)),
+                    )
+                    .child(
+                        footer_btn(
+                            "composer-snippets-btn",
+                            "Snippets",
+                            composer.snippet_picker_open,
+                        )
                         .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            app.open_composer_reminder(Some(tx));
+                            if let Some(c) = app.composer.as_mut() {
+                                c.snippet_picker_open = !c.snippet_picker_open;
+                                c.snippet_query.clear();
+                                c.snippet_selected = 0;
+                                if c.snippet_picker_open {
+                                    tx.focus("composer-snippet-search", false);
+                                } else {
+                                    tx.focus("composer-body", false);
+                                }
+                            }
                         })
-                        .child(text("Reminder…").font(label_style).color(palette.fg2)),
-                )
-                .child(
-                    footer_btn("composer-send-later-btn", "Send Later…", false)
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            app.open_composer_send_later(Some(tx));
-                        })
-                        .child(text("Send Later…").font(label_style).color(palette.fg2)),
-                )
-                .child(
-                    el().key("composer-send-btn")
-                        .role("button")
-                        .label("Send")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(14.0)
-                        .py(5.0)
-                        .radius(6.0)
-                        .fill(palette.accent)
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            app.send_composer(Some(tx));
-                        })
-                        .child(text("Send").font(bold_style).color(palette.accent_fg)),
-                ),
-        );
+                        .child(text("Snippets").font(label_style).color(palette.fg2)),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        footer_btn("composer-discard-btn", "Discard", false)
+                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                                app.discard_composer(Some(tx));
+                            })
+                            .child(text("Discard").font(label_style).color(palette.fg2)),
+                    )
+                    .child(
+                        footer_btn("composer-remind-btn", "Reminder…", false)
+                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                                app.open_composer_reminder(Some(tx));
+                            })
+                            .child(text("Reminder…").font(label_style).color(palette.fg2)),
+                    )
+                    .child(
+                        footer_btn("composer-send-later-btn", "Send Later…", false)
+                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                                app.open_composer_send_later(Some(tx));
+                            })
+                            .child(text("Send Later…").font(label_style).color(palette.fg2)),
+                    )
+                    .child(
+                        el().key("composer-send-btn")
+                            .role("button")
+                            .label("Send")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(14.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(palette.accent)
+                            .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                                app.send_composer(Some(tx));
+                            })
+                            .child(text("Send").font(bold_style).color(palette.accent_fg)),
+                    ),
+            );
 
-    let footer = col()
-        .key("composer-footer")
-        .w_full()
-        .px(20.0)
-        .py(10.0)
-        .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
-        .child(footer_actions)
-        .child(status_el);
+        col()
+            .key("composer-footer")
+            .w_full()
+            .px(20.0)
+            .py(10.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+            .child(footer_actions)
+            .child(status_el)
+    };
 
     let border_color = if composer.drop_hover {
         palette.accent
@@ -1683,6 +1952,7 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
         .label("Compose")
         .w_full()
         .max_w(modal_w)
+        .max_h_full()
         .radius(12.0)
         .fill(palette.paper)
         .border(if composer.drop_hover { 2.0 } else { 1.0 }, border_color)
@@ -1699,74 +1969,89 @@ pub fn view(state: &NormieApp, composer: &ComposerState, palette: &ThemePalette)
             app.close_composer(Some(tx));
         })
         .on_key_preview(handle_composer_preview_key)
-        .child(header)
-        .child(fields)
-        .child(body_wrap);
-    if let Some(remind_at) = composer.remind_at {
-        let when_label = describe_when_ms(remind_at, composer.remind_shown_at, true);
-        let reminder_line = row()
-            .key("composer-reminder-line")
-            .w_full()
-            .px(20.0)
-            .py(8.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
-            .fill(palette.well)
-            .child(
-                text(format!(
-                    "⏰ Back in the Inbox {when_label} if nobody replies"
-                ))
-                .font(label_style)
-                .color(palette.fg2),
-            )
-            .child(
-                el().key("composer-reminder-clear-btn")
-                    .role("button")
-                    .label("Remove the Reminder")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .on_press(|app: &mut NormieApp| {
-                        if let Some(c) = app.composer.as_mut() {
-                            c.remind_at = None;
-                        }
-                        app.version = app.version.wrapping_add(1);
-                    })
-                    .child(text("×").font(bold_style).color(palette.fg3)),
-            );
-        dialog = dialog.child(reminder_line);
-    }
-    if let Some(strip) = attachments_strip {
-        dialog = dialog.child(strip);
-    }
-    if composer.snippet_picker_open {
-        dialog = dialog.child(snippet_picker_view(
-            state,
-            composer,
-            palette,
-            body_style,
-            label_style,
-            mono_style,
-        ));
-    }
-    let dialog = dialog.child(footer);
+        .child(header);
 
-    el().key("composer-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .px(24.0)
-        .py(24.0)
-        .center()
-        .fill(palette.scrim)
-        .child(dialog)
+    if is_compact {
+        let avail_h = (cx.window_size().1 - safe_top - bottom_pad - 12.0).max(200.0);
+        let footer_est_h = if composer.error.is_some() { 92.0 } else { 62.0 };
+        let middle_max_h = (avail_h - 54.0 - footer_est_h).max(110.0);
+        let mut middle = col()
+            .key("composer-scroll-body")
+            .w_full()
+            .max_h(middle_max_h)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(fields)
+            .child(body_wrap);
+        if let Some(rem) = reminder_strip {
+            middle = middle.child(rem);
+        }
+        if let Some(strip) = attachments_strip {
+            middle = middle.child(strip);
+        }
+        if composer.snippet_picker_open {
+            middle = middle.child(snippet_picker_view(
+                state,
+                composer,
+                is_compact,
+                palette,
+                body_style,
+                label_style,
+                mono_style,
+            ));
+        }
+        dialog = dialog.child(middle).child(footer);
+
+        el().key("composer-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(safe_top + 6.0)
+            .pb(bottom_pad + 6.0)
+            .pl(safe_left + 8.0)
+            .pr(safe_right + 8.0)
+            .center()
+            .fill(palette.scrim)
+            .child(dialog)
+    } else {
+        dialog = dialog.child(fields).child(body_wrap);
+        if let Some(rem) = reminder_strip {
+            dialog = dialog.child(rem);
+        }
+        if let Some(strip) = attachments_strip {
+            dialog = dialog.child(strip);
+        }
+        if composer.snippet_picker_open {
+            dialog = dialog.child(snippet_picker_view(
+                state,
+                composer,
+                is_compact,
+                palette,
+                body_style,
+                label_style,
+                mono_style,
+            ));
+        }
+        dialog = dialog.child(footer);
+
+        el().key("composer-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .px(24.0)
+            .py(24.0)
+            .center()
+            .fill(palette.scrim)
+            .child(dialog)
+    }
 }
 
 /// Renders the bottom `Outbox` undo-send toast/banner when messages are queued or failed.
-pub fn outbox_toast_view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
+pub fn outbox_toast_view(
+    state: &NormieApp,
+    cx: &Cx<NormieApp>,
+    palette: &ThemePalette,
+) -> Option<El> {
     let item = state.outbox_items.first()?;
+    let is_compact = is_compact_viewport(cx);
+    let [_, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
     let base_size = f32::from(state.appearance.size);
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 2.0).max(10.0), 500.0).family(Family::Mono);
@@ -1774,43 +2059,71 @@ pub fn outbox_toast_view(state: &NormieApp, palette: &ThemePalette) -> Option<El
     let summary = outbox_status_text(item, state.outbox_clock_ms);
     let item_id = item.id;
 
+    let mut summary_text = text(summary.clone()).font(label_style).color(palette.fg);
+    if is_compact {
+        summary_text = summary_text.grow(1.0).min_w(0.0).wrap();
+    }
+
     let mut toast = row()
         .key("outbox-toast")
         .role("status")
-        .label(summary.clone())
-        .px(14.0)
-        .py(9.0)
-        .gap(12.0)
+        .label(summary)
+        .px(if is_compact { 12.0 } else { 14.0 })
+        .py(if is_compact { 8.0 } else { 9.0 })
+        .gap(if is_compact { 8.0 } else { 12.0 })
         .center_y()
         .radius(8.0)
         .fill(palette.paper)
         .border(1.0, palette.line2)
-        .child(text(summary).font(label_style).color(palette.fg));
+        .child(summary_text);
 
     if item.state != OutboxState::Sending {
-        toast = toast.child(
-            el().key("outbox-undo-btn")
-                .role("button")
-                .label("Undo Send")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(palette.sel)
-                .border(1.0, palette.accent)
-                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                    app.undo_outbox_send(Some(item_id), Some(tx));
-                })
-                .child(text("Undo · ⌘Z").font(mono_style).color(palette.accent)),
-        );
+        let mut undo_btn = el()
+            .key("outbox-undo-btn")
+            .role("button")
+            .label("Undo Send")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(10.0)
+            .py(if is_compact { 8.0 } else { 4.0 })
+            .center()
+            .radius(5.0)
+            .fill(palette.sel)
+            .border(1.0, palette.accent)
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                app.undo_outbox_send(Some(item_id), Some(tx));
+            })
+            .child(
+                text(if is_compact { "Undo" } else { "Undo · ⌘Z" })
+                    .font(mono_style)
+                    .color(palette.accent),
+            );
+        if is_compact {
+            undo_btn = undo_btn.min_h(44.0).min_w(44.0);
+        }
+        toast = toast.child(undo_btn);
     }
 
-    Some(
+    let wrap = if is_compact {
+        let right_clearance = if state.reader.is_none() {
+            78.0 + safe_right
+        } else {
+            12.0 + safe_right
+        };
+        el().key("outbox-toast-wrap")
+            .pin(
+                Some(12.0 + safe_left),
+                None,
+                Some(right_clearance),
+                Some(12.0 + bottom_pad),
+            )
+            .child(toast)
+    } else {
         el().key("outbox-toast-wrap")
             .pin(None, Some(20.0), Some(16.0), None)
-            .child(toast),
-    )
+            .child(toast)
+    };
+    Some(wrap)
 }
 
 /// Computes the human-readable `Outbox` toast label for `item` at `now_ms`.

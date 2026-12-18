@@ -8,6 +8,7 @@ use normie_sync::accounts::{AccountSetupError, AccountVerifier, PasswordAccountS
 use normie_sync::imap_provider::{ImapAuth, ImapConfig, ImapProvider};
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::provider::AsyncMailProvider;
+use normie_sync::smtp::{BuiltMessage, SmtpError, SmtpSender};
 use rune::{Env, Key, KeyEvent, Mods};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -396,4 +397,274 @@ fn real_mode_onboards_icloud_account_and_persists_credential_under_settings_ui()
     );
 
     controller.pause_foreground_sync();
+}
+
+#[test]
+fn backgrounding_flushes_dirty_composer_draft_and_syncs_to_server_drafts() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    let tmp = TempIosDir::new("normie-ios-draft-bg");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard generic IMAP account.
+    rt.try_click("onboarding-add-imap").unwrap();
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    rt.wheel(
+        body_rect[0] + body_rect[2] * 0.5,
+        body_rect[1] + body_rect[3] * 0.5,
+        280.0,
+    );
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -560.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -200.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && !s.accounts.is_empty()
+    }));
+
+    // Wait for initial sync to finish and enter IDLE (mailboxes discovered).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cmds = sync_rt.block_on(imap.recorded_commands());
+        if cmds.iter().any(|c| c.contains("IDLE")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for IDLE");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Open Composer and type a draft WITHOUT waiting for the 800ms debounce.
+    rt.try_click("tool-compose-btn").unwrap();
+    clear_and_type(&mut rt, "composer-to", "grace@example.com");
+    clear_and_type(&mut rt, "composer-subject", "Suspended Draft");
+    clear_and_type(&mut rt, "composer-body", "Persist on pause");
+    assert!(rt.state.store.list_drafts().unwrap().is_empty());
+
+    // Simulate iOS background entry: flush_composer_draft via on_rest + pause_foreground_sync.
+    let _ = rt.update_if(normie_app::app::on_rest);
+    controller.pause_foreground_sync();
+    rt.frame(1.0 / 60.0);
+
+    let drafts = rt.state.store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].subject, "Suspended Draft");
+
+    // Draft should have been synced to the server Drafts mailbox before IDLE stopped.
+    let cmds = sync_rt.block_on(imap.recorded_commands());
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("APPEND") && c.contains("Drafts")),
+        "expected APPEND to Drafts on background pause, got {cmds:?}"
+    );
+}
+
+#[derive(Default)]
+struct RecordingSmtpSender {
+    sent: std::sync::Mutex<Vec<BuiltMessage>>,
+}
+
+#[async_trait::async_trait]
+impl SmtpSender for RecordingSmtpSender {
+    async fn send(&self, message: &BuiltMessage) -> Result<(), SmtpError> {
+        self.sent.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn undo_send_survives_backgrounding_with_begin_background_task_and_delivers_markdown_html() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    let tmp = TempIosDir::new("normie-ios-undo-bg");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let bg_events: Arc<std::sync::Mutex<Vec<bool>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone())
+        .with_outbox_bg_task_handler(Arc::new(move |active| {
+            bg_events_cb.lock().unwrap().push(active);
+        }));
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard IMAP account.
+    rt.try_click("onboarding-add-imap").unwrap();
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    rt.wheel(
+        body_rect[0] + body_rect[2] * 0.5,
+        body_rect[1] + body_rect[3] * 0.5,
+        280.0,
+    );
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -560.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -200.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && !s.accounts.is_empty()
+    }));
+
+    let acct_id = "imap:ada@example.com@127.0.0.1";
+    let smtp = Arc::new(RecordingSmtpSender::default());
+    controller
+        .smtp_router()
+        .expect("smtp_router")
+        .insert(acct_id, Arc::clone(&smtp) as Arc<dyn SmtpSender>);
+
+    // 1. Compose and Send, then Undo -> bg task turns true then false, nothing delivered.
+    rt.try_click("tool-compose-btn").unwrap();
+    clear_and_type(&mut rt, "composer-to", "grace@example.com");
+    clear_and_type(&mut rt, "composer-subject", "Cancel Me");
+    clear_and_type(&mut rt, "composer-body", "Will undo");
+    rt.try_click("composer-send-btn").unwrap();
+    assert_eq!(bg_events.lock().unwrap().last().copied(), Some(true));
+    assert_eq!(rt.state.outbox_items.len(), 1);
+    assert_eq!(
+        rt.state.outbox_items[0].send_at - rt.state.outbox_items[0].created_at,
+        5_000
+    );
+
+    rt.try_click("outbox-undo-btn").unwrap();
+    assert_eq!(bg_events.lock().unwrap().last().copied(), Some(false));
+    assert!(rt.state.store.list_outbox().unwrap().is_empty());
+    assert!(smtp.sent.lock().unwrap().is_empty());
+
+    // 2. Tap Send again and immediately enter background (pause_foreground_sync).
+    // Speed up hold window slightly after verifying the 5s default above.
+    rt.state.undo_send_ms = 600;
+    rt.try_click("composer-body").unwrap();
+    clear_and_type(&mut rt, "composer-body", "Hello **Background**");
+    rt.try_click("composer-send-btn").unwrap();
+    assert_eq!(bg_events.lock().unwrap().last().copied(), Some(true));
+
+    controller.pause_foreground_sync();
+    rt.frame(1.0 / 60.0);
+    assert!(controller.is_paused());
+    assert_eq!(controller.active_sync_count(), 0);
+    assert_eq!(
+        bg_events.lock().unwrap().last().copied(),
+        Some(true),
+        "beginBackgroundTask must remain active while Undo Send Outbox is in flight"
+    );
+    assert!(
+        smtp.sent.lock().unwrap().is_empty(),
+        "must not deliver before Undo Send window elapses"
+    );
+
+    // Wait while still paused in background: Outbox delivers Markdown->HTML and ends background task.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if !smtp.sent.lock().unwrap().is_empty()
+            && bg_events.lock().unwrap().last().copied() == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background Outbox delivery (sent={}, bg_events={:?})",
+            smtp.sent.lock().unwrap().len(),
+            bg_events.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let sent = smtp.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let raw_str = String::from_utf8_lossy(&sent[0].raw).replace("=\r\n", "");
+    assert!(
+        raw_str.contains("<strong>Background</strong>"),
+        "expected Markdown -> HTML <strong>Background</strong> in MIME, got:\n{raw_str}"
+    );
+    assert!(rt.state.store.list_outbox().unwrap().is_empty());
+    drop(sent);
+
+    // 3. Resume foreground, queue another Send, background, then simulate OS expirationHandler.
+    controller.resume_foreground_sync();
+    rt.frame(1.0 / 60.0);
+    rt.state.undo_send_ms = 5_000;
+    rt.try_click("tool-compose-btn").unwrap();
+    clear_and_type(&mut rt, "composer-to", "grace@example.com");
+    clear_and_type(&mut rt, "composer-subject", "Expire Test");
+    clear_and_type(&mut rt, "composer-body", "Queued on expire");
+    rt.try_click("composer-send-btn").unwrap();
+    controller.pause_foreground_sync();
+    controller.handle_outbox_background_task_expired();
+    assert_eq!(rt.state.store.list_outbox().unwrap().len(), 1);
 }
