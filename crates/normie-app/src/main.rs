@@ -278,6 +278,7 @@ mod desktop {
         });
 
         let startup_records = startup_accounts.records.clone();
+        let attachment_staging_dir = user_data_dir.join("composer-attachments");
 
         app.init(move || {
             let mut normie = NormieApp::with_config(
@@ -292,6 +293,7 @@ mod desktop {
             .expect("failed to load Unified Inbox from SQLite")
             .with_accounts(startup_accounts.accounts)
             .with_accounts_path(accounts_file_path(&user_data_dir))
+            .with_attachment_staging_dir(attachment_staging_dir)
             .with_account_records(startup_records)
             .with_sign_in_errors(startup_accounts.sign_in_errors)
             .with_credential_store(cred_store)

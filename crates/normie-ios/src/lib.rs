@@ -590,6 +590,7 @@ pub fn bootstrap_app_with_controller(
     });
     let init_handle = handle.clone();
     let accounts_path = accounts_file_path(user_data_dir);
+    let attachment_staging_dir = user_data_dir.join("composer-attachments");
     let bg_task_bridge = Arc::new(OutboxBgTaskBridge::new(config.outbox_bg_task_handler));
     let outbox_bg_handler = bg_task_bridge.as_normie_handler();
 
@@ -632,6 +633,7 @@ pub fn bootstrap_app_with_controller(
             .expect("failed to load Unified Inbox from SQLite")
             .with_accounts(accounts)
             .with_accounts_path(accounts_path)
+            .with_attachment_staging_dir(attachment_staging_dir)
             .with_credential_store(cred_store)
             .with_outbox_bg_task_handler(outbox_bg_handler)
             .with_app_handle(init_handle)
@@ -761,6 +763,7 @@ pub fn bootstrap_app_with_controller(
         .with_sync_runtime(sync_rt)
         .with_server_searcher(server_searcher)
         .with_attachment_fetcher(attachment_fetcher)
+        .with_attachment_staging_dir(attachment_staging_dir)
         .with_outbox_notifier(outbox_notifier)
         .with_outbox_bg_task_handler(outbox_bg_handler)
         .with_replay_requester(replay_requester)
