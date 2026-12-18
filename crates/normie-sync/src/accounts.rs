@@ -1039,6 +1039,15 @@ impl AccountManager {
         res
     }
 
+    /// Returns the number of currently active live sync handles.
+    pub fn active_sync_count(&self) -> usize {
+        self.inner
+            .sync_handles
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
+    }
+
     /// Stops any active background sync task for `account_id`.
     pub async fn stop_sync(&self, account_id: &str) {
         if let Ok(mut guard) = self.inner.engines.lock() {

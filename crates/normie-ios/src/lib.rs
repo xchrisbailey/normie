@@ -1,22 +1,39 @@
-//! iOS entry crate exporting Normie's C FFI view factory for Swift/UIKit hosting.
+//! iOS entry crate exporting Normie's C FFI view factory and scene/network lifecycle hooks
+//! for Swift/UIKit hosting.
 
-use normie_app::app::{NormieApp, app_spec};
+pub mod keychain;
+
+use crate::keychain::IosKeychainCredentialStore;
+use normie_app::app::{NormieApp, ServerSearchCallback, app_spec};
+use normie_app::attachments::RawMessageFetcher;
 use normie_app::commands::color_scheme_of;
-use normie_app::credentials::RuneCredentialStore;
+use normie_app::credentials::{StartupAccounts, load_startup_accounts};
 use normie_core::config::load_settings_or_default;
 use normie_core::credentials::CredentialStore;
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::paths::{PathError, PathInputs, resolve_db_path, resolve_user_data_dir_for};
-use normie_core::safe_storage::accounts_file_path;
+use normie_core::safe_storage::{AccountRecord, accounts_file_path};
 use normie_core::store::Store;
+use normie_sync::accounts::{AccountManager, AccountManagerError, AccountVerifier};
 use normie_sync::provider::{FakeMailProvider, MailProvider};
-use rune::App;
+use normie_sync::runtime::build_default_sync_runtime;
+use normie_sync::scheduler::{
+    MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
+};
+use normie_sync::sync_engine::{AccountSyncStatus, SyncEngineConfig};
+use rune::{App, AppHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
+const BACKGROUND_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 static INJECTED_USER_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static INJECTED_USE_FAKE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CONTROLLER: Mutex<Option<Arc<IosSyncController>>> = Mutex::new(None);
 
 /// Errors returned while bootstrapping Normie's iOS runtime.
 #[derive(Debug, Error)]
@@ -27,6 +44,167 @@ pub enum IosBootstrapError {
     Io(#[from] std::io::Error),
     #[error("failed to open or seed SQLite store: {0}")]
     Store(#[from] normie_core::store::StoreError),
+    #[error("failed to initialize AccountManager: {0}")]
+    AccountManager(#[from] AccountManagerError),
+}
+
+/// Configuration for [`bootstrap_app_with_controller`].
+#[derive(Clone, Default)]
+pub struct IosBootstrapConfig {
+    pub user_data_dir: PathBuf,
+    pub use_fake: bool,
+    pub cred_store: Option<Arc<dyn CredentialStore>>,
+    pub account_verifier: Option<Arc<dyn AccountVerifier>>,
+    pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+impl IosBootstrapConfig {
+    /// Creates a real-mode iOS bootstrap configuration rooted at `user_data_dir`.
+    pub fn new(user_data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            user_data_dir: user_data_dir.into(),
+            use_fake: false,
+            cred_store: None,
+            account_verifier: None,
+            sync_runtime: None,
+        }
+    }
+
+    pub fn with_use_fake(mut self, use_fake: bool) -> Self {
+        self.use_fake = use_fake;
+        self
+    }
+
+    pub fn with_credential_store(mut self, cred_store: Arc<dyn CredentialStore>) -> Self {
+        self.cred_store = Some(cred_store);
+        self
+    }
+
+    pub fn with_account_verifier(mut self, verifier: Arc<dyn AccountVerifier>) -> Self {
+        self.account_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_sync_runtime(mut self, runtime: Arc<tokio::runtime::Runtime>) -> Self {
+        self.sync_runtime = Some(runtime);
+        self
+    }
+}
+
+/// Controls foreground IMAP `IDLE` + `CONDSTORE` sync and background pause/resume on iOS.
+pub struct IosSyncController {
+    use_fake: bool,
+    store: Store,
+    account_manager: Option<AccountManager>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
+    app_handle: AppHandle<NormieApp>,
+    smtp_router: Option<Arc<MapSmtpRouter>>,
+    scheduler_handle: Mutex<Option<SchedulerHandle>>,
+    paused: AtomicBool,
+}
+
+impl IosSyncController {
+    /// Returns whether foreground sync is currently paused (backgrounded).
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of active live `SyncEngine` tasks.
+    pub fn active_sync_count(&self) -> usize {
+        self.account_manager
+            .as_ref()
+            .map_or(0, AccountManager::active_sync_count)
+    }
+
+    /// Returns the attached [`AccountManager`], if running in real-account mode.
+    pub fn account_manager(&self) -> Option<&AccountManager> {
+        self.account_manager.as_ref()
+    }
+
+    /// Returns the shared Tokio sync runtime, if running in real-account mode.
+    pub fn runtime(&self) -> Option<&Arc<tokio::runtime::Runtime>> {
+        self.runtime.as_ref()
+    }
+
+    /// Pauses live foreground IMAP `IDLE` connections and stops background scheduler timers when
+    /// the app enters the background (`sceneDidEnterBackground`).
+    pub fn pause_foreground_sync(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        if self.use_fake {
+            return;
+        }
+        let sched = self
+            .scheduler_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(rt) = &self.runtime {
+            if let Some(handle) = sched {
+                rt.block_on(async {
+                    let _ = tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, handle.stop()).await;
+                });
+            }
+            if let Some(mgr) = &self.account_manager {
+                rt.block_on(async {
+                    let _ =
+                        tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, mgr.stop_all_syncs()).await;
+                });
+            }
+        }
+        self.app_handle.update(|app, _| {
+            for status in app.sync_states.values_mut() {
+                if matches!(status, AccountSyncStatus::Syncing) {
+                    *status = AccountSyncStatus::Idle;
+                }
+            }
+            app.version = app.version.wrapping_add(1);
+        });
+    }
+
+    /// Resumes live foreground IMAP `IDLE` + `CONDSTORE` sync and the scheduler when the app
+    /// returns to the foreground (`sceneWillEnterForeground`).
+    pub fn resume_foreground_sync(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        if self.use_fake {
+            return;
+        }
+        let (Some(rt), Some(mgr)) = (&self.runtime, &self.account_manager) else {
+            return;
+        };
+        let records = mgr.list_records();
+        start_sync_for_records(rt, mgr, &records, &self.app_handle);
+
+        let mut sched_guard = self
+            .scheduler_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sched_guard.is_none()
+            && let Some(router) = &self.smtp_router
+        {
+            let sched = spawn_scheduler(&self.store, Arc::clone(router), mgr, &self.app_handle, rt);
+            let notifier = sched.notifier();
+            *sched_guard = Some(sched);
+            self.app_handle.update(move |app, _| {
+                app.outbox_notifier = Some(notifier);
+            });
+        }
+        drop(sched_guard);
+
+        self.app_handle.update(|app, _| {
+            let _ = app.refresh_inbox();
+        });
+    }
+
+    /// Updates offline reachability status on [`NormieApp`] and triggers a sync check when online.
+    pub fn set_network_offline(&self, offline: bool) {
+        self.app_handle.update(move |app, _| {
+            let was_offline = app.network_offline;
+            app.set_network_offline(offline);
+            if was_offline && !offline {
+                app.check_for_new_mail();
+            }
+        });
+    }
 }
 
 fn placeholder_init() -> NormieApp {
@@ -41,6 +219,20 @@ pub fn set_user_data_dir(path: PathBuf) {
     *slot = Some(path);
 }
 
+/// Configures whether [`normie_ios_create_view`] / [`bootstrap_app`] launches in fake-data mode.
+pub fn set_use_fake(use_fake: bool) {
+    INJECTED_USE_FAKE.store(use_fake, Ordering::SeqCst);
+}
+
+/// Returns `true` if fake-data mode was requested via [`set_use_fake`], `--fake`, or `NORMIE_PROVIDER=fake`.
+pub fn is_fake_mode_requested() -> bool {
+    INJECTED_USE_FAKE.load(Ordering::SeqCst)
+        || std::env::args().any(|a| a == "--fake")
+        || std::env::var("NORMIE_PROVIDER")
+            .map(|v| v == "fake")
+            .unwrap_or(false)
+}
+
 /// Returns the injected iOS user-data directory, or falls back to
 /// `<HOME>/Library/Application Support/normie`.
 pub fn resolve_ios_user_data_dir() -> Result<PathBuf, PathError> {
@@ -51,16 +243,81 @@ pub fn resolve_ios_user_data_dir() -> Result<PathBuf, PathError> {
     if let Some(dir) = injected {
         return Ok(dir);
     }
-    let inputs = PathInputs::from_env(true);
+    let inputs = PathInputs::from_env(is_fake_mode_requested());
     resolve_user_data_dir_for(&inputs, "ios")
 }
 
-/// Bootstraps Normie's fake-seeded [`App<NormieApp>`] inside `user_data_dir`.
-pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstrapError> {
+fn start_sync_for_records(
+    rt: &tokio::runtime::Runtime,
+    mgr: &AccountManager,
+    records: &[AccountRecord],
+    app_handle: &AppHandle<NormieApp>,
+) {
+    for rec in records {
+        let acct = rec.to_account();
+        if acct.status != AccountStatus::Connected || acct.kind == AccountKind::Fake {
+            continue;
+        }
+        let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
+        if !acct.identities.is_empty() {
+            eng_cfg.identities = acct.identities.into_iter().map(|i| i.address).collect();
+        }
+        let observer = NormieApp::sync_observer_for_app(app_handle.clone());
+        let _ = rt.block_on(mgr.start_sync_for_record(rec, eng_cfg, observer, None));
+    }
+}
+
+fn spawn_scheduler(
+    store: &Store,
+    smtp_router: Arc<MapSmtpRouter>,
+    mgr: &AccountManager,
+    app_handle: &AppHandle<NormieApp>,
+    rt: &tokio::runtime::Runtime,
+) -> SchedulerHandle {
+    let _guard = rt.enter();
+    let sched_app_handle = app_handle.clone();
+    let mgr_replay = mgr.clone();
+    let scheduler = Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default())
+        .with_event_callback(Arc::new(move |ev| {
+            sched_app_handle.update(move |app, _| match ev {
+                SchedulerEvent::SnoozeWoke { .. } | SchedulerEvent::ReminderFired { .. } => {
+                    let _ = app.refresh_inbox();
+                    app.pending_status = app.store.pending_status().unwrap_or_default();
+                }
+                SchedulerEvent::OutboxSent { .. }
+                | SchedulerEvent::OutboxRetrying { .. }
+                | SchedulerEvent::OutboxFailed { .. } => {
+                    app.refresh_outbox();
+                }
+            });
+        }))
+        .with_replay_callback(Arc::new(move |account_id| {
+            mgr_replay.trigger_replay(account_id);
+        }))
+        .with_sent_appender(Arc::new(mgr.clone()));
+    Arc::new(scheduler).spawn()
+}
+
+fn default_ios_credential_store() -> Arc<dyn CredentialStore> {
+    #[cfg(target_vendor = "apple")]
+    {
+        Arc::new(IosKeychainCredentialStore::system())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        Arc::new(normie_core::credentials::InMemoryCredentialStore::new())
+    }
+}
+
+/// Bootstraps Normie's iOS [`App<NormieApp>`] and returns its [`IosSyncController`] seam.
+pub fn bootstrap_app_with_controller(
+    config: IosBootstrapConfig,
+) -> Result<(App<NormieApp>, Arc<IosSyncController>), IosBootstrapError> {
+    let user_data_dir = &config.user_data_dir;
     std::fs::create_dir_all(user_data_dir)?;
     let inputs = PathInputs {
         normie_user_data: Some(user_data_dir.to_path_buf()),
-        use_fake: true,
+        use_fake: config.use_fake,
         ..PathInputs::default()
     };
     let db_path = resolve_db_path(user_data_dir, &inputs);
@@ -70,21 +327,7 @@ pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstra
     let keymap_path = user_data_dir.join("keymap.json");
     let user_themes_dir = user_data_dir.join("themes");
     let settings = load_settings_or_default(&settings_path);
-
     let store = Store::open(&db_path)?;
-    seed_fake_store_if_empty(&store, FakeSeedOptions::default())?;
-
-    let providers: Vec<Box<dyn MailProvider>> = vec![Box::new(
-        FakeMailProvider::gmail("me@example.com").with_account_id("fake:me@example.com"),
-    )];
-    let accounts = vec![Account {
-        id: "fake:me@example.com".to_string(),
-        kind: AccountKind::Fake,
-        email: "me@example.com".to_string(),
-        status: AccountStatus::Connected,
-        identities: Vec::new(),
-    }];
-    let cred_store: Arc<dyn CredentialStore> = Arc::new(RuneCredentialStore::memory());
 
     let app = App::new(app_spec(placeholder_init));
     let handle = app.handle();
@@ -97,10 +340,135 @@ pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstra
     let init_handle = handle.clone();
     let accounts_path = accounts_file_path(user_data_dir);
 
-    Ok(app.init(move || {
+    if config.use_fake {
+        seed_fake_store_if_empty(&store, FakeSeedOptions::default())?;
+        let providers: Vec<Box<dyn MailProvider>> = vec![Box::new(
+            FakeMailProvider::gmail("me@example.com").with_account_id("fake:me@example.com"),
+        )];
+        let accounts = vec![Account {
+            id: "fake:me@example.com".to_string(),
+            kind: AccountKind::Fake,
+            email: "me@example.com".to_string(),
+            status: AccountStatus::Connected,
+            identities: Vec::new(),
+        }];
+        let cred_store = config
+            .cred_store
+            .unwrap_or_else(|| Arc::new(normie_core::credentials::InMemoryCredentialStore::new()));
+        let controller = Arc::new(IosSyncController {
+            use_fake: true,
+            store: store.clone(),
+            account_manager: None,
+            runtime: None,
+            app_handle: handle,
+            smtp_router: None,
+            scheduler_handle: Mutex::new(None),
+            paused: AtomicBool::new(false),
+        });
+        let configured = app.init(move || {
+            let mut normie = NormieApp::with_config(
+                store,
+                providers,
+                settings.appearance,
+                settings.color_mode,
+                settings.theme,
+                Some(settings_path),
+                user_themes_dir,
+            )
+            .expect("failed to load Unified Inbox from SQLite")
+            .with_accounts(accounts)
+            .with_accounts_path(accounts_path)
+            .with_credential_store(cred_store)
+            .with_app_handle(init_handle)
+            .with_keymap_path(keymap_path.clone())
+            .with_splits_path(splits_path)
+            .with_snippets_path(snippets_path);
+            normie.reload_keymap_from_path(&keymap_path);
+            normie
+        });
+        return Ok((configured, controller));
+    }
+
+    let cred_store = config
+        .cred_store
+        .unwrap_or_else(default_ios_credential_store);
+    let startup_accounts: StartupAccounts =
+        load_startup_accounts(user_data_dir, cred_store.as_ref());
+    let mgr = AccountManager::new(user_data_dir, Arc::clone(&cred_store), store.clone())?;
+    let sync_rt = match config.sync_runtime {
+        Some(rt) => rt,
+        None => Arc::new(build_default_sync_runtime()?),
+    };
+    let smtp_router = Arc::new(MapSmtpRouter::new());
+    mgr.set_smtp_router(Arc::clone(&smtp_router));
+
+    start_sync_for_records(&sync_rt, &mgr, &startup_accounts.records, &handle);
+    let sched_handle = spawn_scheduler(&store, Arc::clone(&smtp_router), &mgr, &handle, &sync_rt);
+    let outbox_notifier = sched_handle.notifier();
+
+    let server_searcher: ServerSearchCallback = {
+        let rt_handle = sync_rt.handle().clone();
+        let mgr_search = mgr.clone();
+        let app_handle = handle.clone();
+        Arc::new(move |query, account_filter, generation| {
+            let mgr_search = mgr_search.clone();
+            let app_handle = app_handle.clone();
+            rt_handle.spawn(async move {
+                let result = mgr_search
+                    .search_server(&query, account_filter.as_deref())
+                    .await;
+                app_handle.update(move |app, _| {
+                    app.finish_server_search(generation, result);
+                });
+            });
+        })
+    };
+    let attachment_fetcher: RawMessageFetcher = {
+        let rt_handle = sync_rt.handle().clone();
+        let mgr_fetch = mgr.clone();
+        Arc::new(move |account_id, mailbox, uid| {
+            let mgr_fetch = mgr_fetch.clone();
+            let account_id = account_id.to_string();
+            let mailbox = mailbox.to_string();
+            rt_handle.block_on(async move {
+                mgr_fetch
+                    .fetch_message_raw(&account_id, &mailbox, uid)
+                    .await
+            })
+        })
+    };
+    let replay_requester = {
+        let mgr_req = mgr.clone();
+        Arc::new(move |account_id: &str| mgr_req.trigger_replay(account_id))
+            as Arc<dyn Fn(&str) + Send + Sync>
+    };
+    let drafts_requester = {
+        let mgr_req = mgr.clone();
+        Arc::new(move |account_id: &str| mgr_req.trigger_drafts(account_id))
+            as Arc<dyn Fn(&str) + Send + Sync>
+    };
+    let sync_requester = {
+        let mgr_req = mgr.clone();
+        Arc::new(move || mgr_req.trigger_sync_all()) as normie_app::app::SyncRequester
+    };
+
+    let controller = Arc::new(IosSyncController {
+        use_fake: false,
+        store: store.clone(),
+        account_manager: Some(mgr.clone()),
+        runtime: Some(Arc::clone(&sync_rt)),
+        app_handle: handle,
+        smtp_router: Some(smtp_router),
+        scheduler_handle: Mutex::new(Some(sched_handle)),
+        paused: AtomicBool::new(false),
+    });
+
+    let verifier_override = config.account_verifier;
+    let startup_records = startup_accounts.records.clone();
+    let configured = app.init(move || {
         let mut normie = NormieApp::with_config(
             store,
-            providers,
+            Vec::new(),
             settings.appearance,
             settings.color_mode,
             settings.theme,
@@ -108,16 +476,58 @@ pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstra
             user_themes_dir,
         )
         .expect("failed to load Unified Inbox from SQLite")
-        .with_accounts(accounts)
+        .with_accounts(startup_accounts.accounts)
         .with_accounts_path(accounts_path)
+        .with_account_records(startup_records)
+        .with_sign_in_errors(startup_accounts.sign_in_errors)
         .with_credential_store(cred_store)
+        .with_account_manager(mgr)
+        .with_sync_runtime(sync_rt)
+        .with_server_searcher(server_searcher)
+        .with_attachment_fetcher(attachment_fetcher)
+        .with_outbox_notifier(outbox_notifier)
+        .with_replay_requester(replay_requester)
+        .with_drafts_requester(drafts_requester)
+        .with_sync_requester(sync_requester)
         .with_app_handle(init_handle)
         .with_keymap_path(keymap_path.clone())
         .with_splits_path(splits_path)
         .with_snippets_path(snippets_path);
+        if let Some(verifier) = verifier_override {
+            normie = normie.with_account_verifier(verifier);
+        }
         normie.reload_keymap_from_path(&keymap_path);
         normie
-    }))
+    });
+
+    Ok((configured, controller))
+}
+
+/// Bootstraps Normie's fake-seeded [`App<NormieApp>`] inside `user_data_dir` (Simulator/demo mode).
+pub fn bootstrap_fake_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstrapError> {
+    let (app, _controller) =
+        bootstrap_app_with_controller(IosBootstrapConfig::new(user_data_dir).with_use_fake(true))?;
+    Ok(app)
+}
+
+/// Bootstraps Normie's [`App<NormieApp>`] inside `user_data_dir`, honoring [`is_fake_mode_requested`].
+pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstrapError> {
+    let use_fake = is_fake_mode_requested();
+    let (app, controller) = bootstrap_app_with_controller(
+        IosBootstrapConfig::new(user_data_dir).with_use_fake(use_fake),
+    )?;
+    *ACTIVE_CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controller);
+    Ok(app)
+}
+
+/// Returns the active [`IosSyncController`] installed by [`bootstrap_app`] / [`normie_ios_create_view`].
+pub fn active_controller() -> Option<Arc<IosSyncController>> {
+    ACTIVE_CONTROLLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Sets Normie's iOS user-data directory from a UTF-8 C string before view creation.
@@ -140,6 +550,14 @@ pub unsafe extern "C" fn normie_ios_set_user_data_dir(path_utf8: *const std::ffi
     }
 }
 
+/// Configures fake-data mode before [`normie_ios_create_view`] runs (e.g. when `--fake` is passed).
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_set_use_fake(use_fake: bool) {
+    set_use_fake(use_fake);
+}
+
 /// Creates the root Normie `RuneView *` (`UIView *`, +1 retained) on the UIKit main thread.
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
@@ -149,4 +567,34 @@ pub extern "C" fn normie_ios_create_view() -> *mut std::ffi::c_void {
         resolve_ios_user_data_dir().expect("failed to resolve iOS user-data directory");
     let app = bootstrap_app(&user_data_dir).expect("failed to bootstrap Normie iOS app");
     rune::ios::view_app(app)
+}
+
+/// Pauses live IMAP `IDLE` sync when the scene enters the background.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_scene_did_enter_background() {
+    if let Some(controller) = active_controller() {
+        controller.pause_foreground_sync();
+    }
+}
+
+/// Resumes live IMAP `IDLE` + `CONDSTORE` sync when the scene enters the foreground.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_scene_will_enter_foreground() {
+    if let Some(controller) = active_controller() {
+        controller.resume_foreground_sync();
+    }
+}
+
+/// Updates network reachability (`offline == true` when `NWPathMonitor` reports unsatisfied).
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_set_network_offline(offline: bool) {
+    if let Some(controller) = active_controller() {
+        controller.set_network_offline(offline);
+    }
 }

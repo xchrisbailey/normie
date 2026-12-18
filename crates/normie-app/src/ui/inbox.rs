@@ -2,6 +2,7 @@
 
 use crate::app::NormieApp;
 use crate::commands::dispatch_command;
+use crate::ui::add_account::AddAccountMode;
 use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
 #[cfg(target_os = "macos")]
@@ -34,6 +35,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     .max(safe_top);
 
     let count = state.rows.len();
+    let btn_size = if is_compact { 44.0 } else { 28.0 };
     let tool_btn = |key: &'static str,
                     a11y_label: &'static str,
                     svg: &'static rune::Icon,
@@ -43,7 +45,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .label(a11y_label)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .size(28.0, 28.0)
+            .size(btn_size, btn_size)
             .center()
             .radius(6.0)
             .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
@@ -52,53 +54,56 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .child(icons::svg_icon(svg, 18.0, palette.fg3))
     };
 
-    let mut tools = row().gap(6.0).center_y();
+    let mut tools = row().gap(if is_compact { 4.0 } else { 6.0 }).center_y();
     #[cfg(target_os = "macos")]
     if let Some(badge) = update_badge::view(state, palette) {
         tools = tools.child(badge);
     }
+    let mut toolbar = row()
+        .key("inbox-toolbar")
+        .role("toolbar")
+        .label("App")
+        .gap(if is_compact { 0.0 } else { 2.0 })
+        .center_y();
+    if !is_compact {
+        toolbar = toolbar.child(tool_btn(
+            "tool-inbox-btn",
+            "Inbox",
+            &icons::MAIL_ICON,
+            "go.inbox",
+        ));
+    }
+    toolbar = toolbar
+        .child(tool_btn(
+            "tool-search-btn",
+            "Search",
+            &icons::SEARCH_ICON,
+            "search.open",
+        ))
+        .child(tool_btn(
+            "tool-compose-btn",
+            "Compose",
+            &icons::COMPOSE_ICON,
+            "compose.new",
+        ))
+        .child(
+            el().key("settings-open-btn")
+                .role("button")
+                .label("Settings")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(btn_size, btn_size)
+                .center()
+                .radius(6.0)
+                .on_press(|app: &mut NormieApp| {
+                    app.open_settings(SettingsTab::Appearance);
+                })
+                .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
+        );
+
     tools = tools
         .child(sync_badge::view(state, palette, label_style))
-        .child(
-            row()
-                .key("inbox-toolbar")
-                .role("toolbar")
-                .label("App")
-                .gap(2.0)
-                .center_y()
-                .child(tool_btn(
-                    "tool-inbox-btn",
-                    "Inbox",
-                    &icons::MAIL_ICON,
-                    "go.inbox",
-                ))
-                .child(tool_btn(
-                    "tool-search-btn",
-                    "Search",
-                    &icons::SEARCH_ICON,
-                    "search.open",
-                ))
-                .child(tool_btn(
-                    "tool-compose-btn",
-                    "Compose",
-                    &icons::COMPOSE_ICON,
-                    "compose.new",
-                ))
-                .child(
-                    el().key("settings-open-btn")
-                        .role("button")
-                        .label("Settings")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(6.0)
-                        .on_press(|app: &mut NormieApp| {
-                            app.open_settings(SettingsTab::Appearance);
-                        })
-                        .child(icons::svg_icon(&icons::SETTINGS_ICON, 18.0, palette.fg3)),
-                ),
-        );
+        .child(toolbar);
 
     // Full-width macOS drag band above/around the centered zen header row so traffic lights
     // sit in the empty top band rather than colliding with Split tabs on narrow windows.
@@ -115,15 +120,79 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                 .key("top-bar-inner")
                 .w_full()
                 .max_w(col_w)
-                .h(36.0)
-                .gap(12.0)
+                .h(if is_compact { 44.0 } else { 36.0 })
+                .gap(if is_compact { 6.0 } else { 12.0 })
                 .center_y()
                 .justify_between()
                 .child(splits::tab_bar(state, cx, palette))
                 .child(tools),
         );
 
-    let content = if count == 0 {
+    let content = if count == 0 && state.accounts.is_empty() {
+        let mut actions = col().w_full().max_w(320.0).gap(10.0);
+        actions = actions
+            .child(
+                el().key("onboarding-add-icloud")
+                    .role("button")
+                    .label("Add iCloud Account")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(44.0)
+                    .px(16.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(palette.accent)
+                    .on_press(|app: &mut NormieApp| {
+                        app.open_add_account(AddAccountMode::Icloud);
+                    })
+                    .child(
+                        text("Add iCloud Account")
+                            .font(bold_style)
+                            .color(palette.accent_fg),
+                    ),
+            )
+            .child(
+                el().key("onboarding-add-imap")
+                    .role("button")
+                    .label("Add IMAP / SMTP Account")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(44.0)
+                    .px(16.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(palette.paper)
+                    .border(1.0, palette.line2)
+                    .on_press(|app: &mut NormieApp| {
+                        app.open_add_account(AddAccountMode::Imap);
+                    })
+                    .child(
+                        text("Add IMAP / SMTP Account")
+                            .font(bold_style)
+                            .color(palette.fg),
+                    ),
+            );
+        col()
+            .key("inbox-empty")
+            .w_full()
+            .max_w(col_w)
+            .grow(1.0)
+            .center()
+            .gap(12.0)
+            .child(icons::svg_icon(&icons::MAIL_ICON, 44.0, palette.fg3))
+            .child(text("Welcome to Normie").font(bold_style).color(palette.fg))
+            .child(
+                text("Add an iCloud or generic IMAP/SMTP Account to start syncing.")
+                    .font(label_style)
+                    .color(palette.fg3)
+                    .wrap(),
+            )
+            .child(actions)
+    } else if count == 0 {
         col()
             .key("inbox-empty")
             .w_full()

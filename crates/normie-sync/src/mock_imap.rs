@@ -837,6 +837,7 @@ async fn handle_connection(
                                 return Ok(());
                             }
                             if idle_line.trim().eq_ignore_ascii_case("DONE") {
+                                state.lock().await.recorded_commands.push("DONE".to_string());
                                 writer.write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes()).await?;
                                 break;
                             }

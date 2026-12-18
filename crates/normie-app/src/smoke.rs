@@ -2207,6 +2207,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_account_onboarding_and_removal_smoke()?;
     verify_desktop_shell_smoke()?;
     verify_mobile_inbox_smoke()?;
+    verify_mobile_accounts_and_sync_smoke()?;
 
     Ok(())
 }
@@ -2700,6 +2701,134 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         return Err(format!(
             "unexpected layout overflow warnings at 393x852: {warnings:?}"
         ));
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Account onboarding (`>= 44pt` touch targets, `safe_area` / `keyboard_inset`
+/// clearance), Settings -> Accounts layout without overflow, and Offline/Sync status indicators.
+pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile account smoke store: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile account smoke NormieApp")
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    for key in [
+        "onboarding-add-icloud",
+        "onboarding-add-imap",
+        "settings-open-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 || rect[2] < 44.0 {
+            return Err(format!(
+                "mobile touch target {key} smaller than 44pt: {rect:?}"
+            ));
+        }
+    }
+
+    // Open iCloud onboarding and verify keyboard inset clearance.
+    rt.try_click("onboarding-add-icloud")
+        .map_err(|e| format!("click onboarding-add-icloud: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "add-account-mode-icloud",
+        "add-account-mode-imap",
+        "add-account-email",
+        "add-account-password",
+        "add-account-cancel",
+        "add-account-submit",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!("modal control {key} height {} < 44pt", rect[3]));
+        }
+        if rect[1] < safe_area[0] || rect[1] + rect[3] > 852.0 - 310.0 {
+            return Err(format!(
+                "modal control {key} rect {rect:?} obscured by safe area / keyboard inset"
+            ));
+        }
+    }
+
+    // Switch to generic IMAP mode with keyboard open and check submit remains above keyboard.
+    rt.try_click("add-account-mode-imap")
+        .map_err(|e| format!("switch to IMAP mode: {e}"))?;
+    let (submit_rect, _) = rt
+        .presented("add-account-submit")
+        .ok_or_else(|| "missing add-account-submit in IMAP mode".to_string())?;
+    if submit_rect[1] + submit_rect[3] > 852.0 - 310.0 {
+        return Err(format!(
+            "IMAP submit rect {submit_rect:?} obscured by 310pt keyboard inset"
+        ));
+    }
+    rt.try_click("add-account-cancel")
+        .map_err(|e| format!("close Add Account modal: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Open Settings -> Accounts and verify >= 44pt targets and zero overflow warnings.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open Settings on mobile: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts tab on mobile: {e}"))?;
+    for key in [
+        "settings-close-btn",
+        "settings-tab-accounts",
+        "settings-add-icloud",
+        "settings-add-imap",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!("settings control {key} height {} < 44pt", rect[3]));
+        }
+    }
+    let settings_warnings: Vec<_> = rt.overflow_warnings();
+    if !settings_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile Settings -> Accounts: {settings_warnings:?}"
+        ));
+    }
+    rt.try_click("settings-close-btn")
+        .map_err(|e| format!("close Settings on mobile: {e}"))?;
+
+    // Verify Offline and Synced indicators.
+    rt.state.set_network_offline(true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Offline")
+    {
+        return Err("mobile sync-badge did not report Sync status: Offline".to_string());
+    }
+    rt.state.set_network_offline(false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Synced")
+    {
+        return Err("mobile sync-badge did not recover to Sync status: Synced".to_string());
     }
 
     Ok(())
