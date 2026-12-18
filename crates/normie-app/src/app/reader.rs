@@ -5,6 +5,8 @@ use super::*;
 impl NormieApp {
     /// Opens `row` in the Reader (works both for Inbox rows and archived/server Search results).
     pub fn open_thread_row(&mut self, row: ThreadRow, tx: Option<&mut Tx>) -> bool {
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         if let Some(pos) = self.rows.iter().position(|r| r.key == row.key) {
             self.selected = pos;
             self.prefetcher

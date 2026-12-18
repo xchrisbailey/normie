@@ -448,7 +448,7 @@ impl NormieApp {
     }
 
     /// Applies the chosen `at_ms` timestamp for the active `WhenPickerMode`.
-    pub fn pick_when_picker(&mut self, at_ms: i64, tx: Option<&mut Tx>) -> bool {
+    pub fn pick_when_picker(&mut self, at_ms: i64, mut tx: Option<&mut Tx>) -> bool {
         if !self.when_picker.open {
             return false;
         }
@@ -456,7 +456,12 @@ impl NormieApp {
         self.when_picker.close();
         self.resolver.reset();
         match mode {
-            WhenPickerMode::Snooze { thread_key } => self.snooze_thread(&thread_key, at_ms, tx),
+            WhenPickerMode::Snooze { thread_key } => {
+                if let Some(tx_ref) = tx.as_deref_mut() {
+                    tx_ref.haptic(rune::Haptic::Notify(rune::HapticOutcome::Success));
+                }
+                self.snooze_thread(&thread_key, at_ms, tx)
+            }
             WhenPickerMode::SendLater => self.send_composer_at(Some(at_ms), tx),
             WhenPickerMode::Reminder => {
                 if let Some(c) = self.composer.as_mut() {

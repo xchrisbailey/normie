@@ -1,6 +1,6 @@
 //! Virtualized `Unified Inbox` view.
 
-use crate::app::NormieApp;
+use crate::app::{NormieApp, SWIPE_LEFT_TRAY_W};
 use crate::commands::dispatch_command;
 use crate::ui::add_account::AddAccountMode;
 use crate::ui::settings::SettingsTab;
@@ -10,8 +10,8 @@ use crate::ui::update_badge;
 use crate::ui::{icons, splits, sync_badge};
 use normie_core::when::describe_when_ms;
 use rune::{
-    Color, Cursor, Curve, Cx, Drag, Easing, El, Family, GrowthSpec, Phase, ScrollSpec, Spring,
-    TextStyle, Transition, Tx, col, el, row, text,
+    Color, Cursor, Curve, Cx, Drag, Easing, El, Family, GrowthSpec, Haptic, HapticOutcome, Phase,
+    ScrollSpec, Spring, TextStyle, Transition, Tx, col, el, row, text,
 };
 
 const SPLIT_SWIPE_THRESHOLD: f32 = 56.0;
@@ -455,14 +455,14 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                                     .truncate(),
                             );
 
-                        col()
+                        let swipe_active = st.row_swipe.is_active_for(&r.key);
+                        let swipe_dir_right = st.row_swipe.dx >= 0.0;
+                        let row_key_drag = r.key.clone();
+                        let row_key_press = r.key.clone();
+                        let action_fg = if p.is_dark { p.ground } else { p.paper };
+
+                        let mut fg_row = col()
                             .key(format!("inner-{}-{}", r.account_id, r.thread_key))
-                            .fold_glide(triage_spring)
-                            .transition(Transition::opacity())
-                            .transition_motion(
-                                Curve::tween(0.10, Easing::EASE_OUT),
-                                Curve::tween(0.09, Easing::EASE_OUT),
-                            )
                             .w_full()
                             .h(row_height)
                             .px(12.0)
@@ -471,12 +471,130 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                             .justify_center()
                             .radius(8.0)
                             .cursor(Cursor::Pointer)
-                            .fill(if is_sel { p.sel } else { Color::TRANSPARENT })
+                            .fill(if is_sel { p.sel } else { p.ground })
+                            .claims_drag_axis(true)
+                            .touch_drag_axis(true)
+                            .on_drag(
+                                move |app: &mut NormieApp, d: &mut Drag, tx: &mut Tx| match d.phase
+                                {
+                                    Phase::Down => {
+                                        d.data = app.row_swipe.resting_dx(&row_key_drag);
+                                    }
+                                    Phase::Move => {
+                                        app.begin_or_update_row_swipe(
+                                            &row_key_drag,
+                                            d.data + d.dx,
+                                            d.w,
+                                            tx,
+                                        );
+                                    }
+                                    Phase::Up => {
+                                        app.finish_row_swipe(
+                                            &row_key_drag,
+                                            d.data + d.dx,
+                                            d.w,
+                                            d.cancelled(),
+                                            tx,
+                                        );
+                                    }
+                                },
+                            )
                             .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                                if app.row_swipe.is_revealed_for(&row_key_press) {
+                                    app.reset_row_swipe();
+                                    return;
+                                }
+                                app.reset_row_swipe();
                                 app.open_thread_at(i, Some(tx));
                             })
                             .child(top_line)
-                            .child(bottom_line)
+                            .child(bottom_line);
+                        if swipe_active {
+                            fg_row = fg_row.live_offset(&st.row_swipe.offset);
+                        }
+
+                        let mut slot = el()
+                            .fold_glide(triage_spring)
+                            .transition(Transition::opacity())
+                            .transition_motion(
+                                Curve::tween(0.10, Easing::EASE_OUT),
+                                Curve::tween(0.09, Easing::EASE_OUT),
+                            )
+                            .w_full()
+                            .h(row_height)
+                            .clip_rounded(8.0);
+
+                        if swipe_active {
+                            if swipe_dir_right {
+                                slot = slot.child(
+                                    row()
+                                        .key(format!(
+                                            "swipe-done-bg-{}-{}",
+                                            r.account_id, r.thread_key
+                                        ))
+                                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                        .px(16.0)
+                                        .gap(8.0)
+                                        .center_y()
+                                        .fill(p.ansi[2])
+                                        .child(icons::svg_icon(&icons::DONE_ICON, 18.0, action_fg))
+                                        .child(text("Done").font(bold_style).color(action_fg)),
+                                );
+                            } else {
+                                let btn_w = (SWIPE_LEFT_TRAY_W * 0.5).floor();
+                                let snooze_key = r.key.clone();
+                                let more_key = r.key.clone();
+                                let snooze_btn = col()
+                                    .key(format!("row-snooze-{}-{}", r.account_id, r.thread_key))
+                                    .role("button")
+                                    .label("Snooze")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .w(btn_w)
+                                    .h(row_height)
+                                    .gap(2.0)
+                                    .center()
+                                    .fill(p.ansi[3])
+                                    .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                                        app.open_snooze_picker_for_key(&snooze_key, Some(tx));
+                                    })
+                                    .child(icons::svg_icon(&icons::SNOOZE_ICON, 16.0, action_fg))
+                                    .child(text("Snooze").font(label_style).color(action_fg));
+                                let more_btn = col()
+                                    .key(format!("row-more-{}-{}", r.account_id, r.thread_key))
+                                    .role("button")
+                                    .label("More actions")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .w(btn_w)
+                                    .h(row_height)
+                                    .gap(2.0)
+                                    .center()
+                                    .fill(p.well)
+                                    .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
+                                    .on_press(move |app: &mut NormieApp| {
+                                        app.open_swipe_more_menu(&more_key);
+                                    })
+                                    .child(icons::svg_icon(&icons::MORE_ICON, 16.0, p.fg))
+                                    .child(text("More").font(label_style).color(p.fg));
+
+                                slot = slot.child(
+                                    row()
+                                        .key(format!(
+                                            "swipe-actions-{}-{}",
+                                            r.account_id, r.thread_key
+                                        ))
+                                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                        .justify_end()
+                                        .center_y()
+                                        .fill(p.well)
+                                        .child(snooze_btn)
+                                        .child(more_btn),
+                                );
+                            }
+                        }
+
+                        slot.child(fg_row)
                     } else {
                         let mut row_el = row()
                             .key(format!("inner-{}-{}", r.account_id, r.thread_key))
@@ -616,6 +734,162 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         }
     }
     root
+}
+
+/// Mobile action sheet rendered when the user taps `More` on a left-swiped `Thread` row.
+pub fn swipe_more_menu(
+    state: &NormieApp,
+    cx: &Cx<NormieApp>,
+    palette: &ThemePalette,
+    thread_key: &str,
+) -> Option<El> {
+    let row_item = state.rows.iter().find(|r| r.key == thread_key)?;
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let base_size = f32::from(state.appearance.size);
+    let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
+    let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
+
+    let read_label = if row_item.unread {
+        "Mark Read"
+    } else {
+        "Mark Unread"
+    };
+    let key_label = row_item.key.clone();
+    let key_read = row_item.key.clone();
+    let key_delete = row_item.key.clone();
+
+    let action_btn =
+        |key: &'static str, title: &'static str, icon: &'static rune::Icon, color: Color| {
+            row()
+                .key(key)
+                .role("button")
+                .label(title)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_h(44.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(12.0)
+                .radius(8.0)
+                .center_y()
+                .fill(palette.well)
+                .child(icons::svg_icon(icon, 18.0, color))
+                .child(text(title).font(bold_style).color(color))
+        };
+
+    let header = col()
+        .w_full()
+        .gap(2.0)
+        .px(4.0)
+        .pb(4.0)
+        .child(
+            text(&row_item.from)
+                .font(label_style)
+                .color(palette.fg3)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(&row_item.subject)
+                .font(bold_style)
+                .color(palette.fg)
+                .min_w(0.0)
+                .truncate(),
+        );
+
+    let sheet = col()
+        .key("swipe-more-menu")
+        .role("dialog")
+        .label("Thread actions")
+        .w_full()
+        .max_w(420.0)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(14.0)
+        .fill(palette.paper)
+        .border(1.0, palette.line2)
+        .modal_tx(true, |app: &mut NormieApp, _tx| {
+            app.close_swipe_more_menu();
+        })
+        .child(header)
+        .child(
+            action_btn("swipe-more-label", "Label", &icons::TAG_ICON, palette.fg).on_press(
+                move |app: &mut NormieApp, tx: &mut Tx| {
+                    app.open_label_picker_for_key(&key_label, Some(tx));
+                },
+            ),
+        )
+        .child(
+            action_btn(
+                "swipe-more-toggle-read",
+                read_label,
+                &icons::MAIL_ICON,
+                palette.fg,
+            )
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                app.close_swipe_more_menu();
+                if app.toggle_thread_read_by_key(&key_read, Some(tx)) {
+                    tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                }
+            }),
+        )
+        .child(
+            action_btn(
+                "swipe-more-delete",
+                "Delete",
+                &icons::TRASH_ICON,
+                palette.ansi[1],
+            )
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                app.close_swipe_more_menu();
+                if app.delete_thread_by_key(&key_delete, Some(tx)) {
+                    tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                    app.push_undo_toast("Moved to Trash");
+                }
+            }),
+        )
+        .child(
+            el().key("swipe-more-cancel")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_h(44.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(8.0)
+                .center()
+                .fill(palette.ground)
+                .border(1.0, palette.line)
+                .on_press(|app: &mut NormieApp| {
+                    app.close_swipe_more_menu();
+                })
+                .child(text("Cancel").font(bold_style).color(palette.fg2)),
+        );
+
+    Some(
+        el().key("swipe-more-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(safe_top + 12.0)
+            .pb(bottom_pad + 12.0)
+            .pl(safe_left + 12.0)
+            .pr(safe_right + 12.0)
+            .justify_end()
+            .items_center()
+            .fill(Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            })
+            .on_press(|app: &mut NormieApp| {
+                app.close_swipe_more_menu();
+            })
+            .child(sheet),
+    )
 }
 
 fn needs_sign_in_banner(

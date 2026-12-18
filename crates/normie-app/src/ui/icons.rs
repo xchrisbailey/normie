@@ -112,6 +112,12 @@ pub static TAG_ICON: Icon = Icon {
     body: r#"<path d="M3.5 12.2V4.5a1 1 0 011-1h7.7l8.3 8.3a1.4 1.4 0 010 2l-6.7 6.7a1.4 1.4 0 01-2 0z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static TRASH_ICON: Icon = Icon {
+    name: "normie.trash",
+    view: 24.0,
+    body: r#"<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 12.5a1.5 1.5 0 001.5 1.5h6a1.5 1.5 0 001.5-1.5L17.5 7M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Returns the vector line icon associated with a `Split` id (`Tag` fallback for custom/account splits).
 pub fn split_icon(split_id: &str) -> &'static Icon {
     match split_id {

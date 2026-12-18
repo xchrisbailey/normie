@@ -164,29 +164,47 @@ fn slice2_horizontal_swipe_switches_splits_without_blocking_vertical_scroll_or_t
     assert_eq!(rt.state.active_split_id, "inbox");
     let _ = rt.take_haptics();
 
-    // 1. Swipe left across list area -> next Split ("important"), without opening Reader.
-    swipe_touch(&mut rt, 1, (320.0, 420.0), (140.0, 424.0), 0.1);
+    // 1. Swipe left on the top Split header area -> switches to "important", without opening Reader.
+    let (top_rect, _) = rt.presented("top-bar-inner").expect("top-bar-inner");
+    let top_y = top_rect[1] + top_rect[3] * 0.5;
+    swipe_touch(&mut rt, 1, (240.0, top_y), (80.0, top_y), 0.1);
     assert_eq!(rt.state.active_split_id, "important");
     assert!(rt.state.reader.is_none());
     assert!(rt.take_haptics().contains(&Haptic::Selection));
 
-    // 2. Swipe right across list area -> previous Split ("inbox").
-    swipe_touch(&mut rt, 2, (80.0, 420.0), (260.0, 418.0), 0.3);
+    // 2. Swipe right on top-bar-inner -> previous Split ("inbox").
+    swipe_touch(&mut rt, 2, (80.0, top_y), (260.0, top_y), 0.3);
     assert_eq!(rt.state.active_split_id, "inbox");
     assert!(rt.take_haptics().contains(&Haptic::Selection));
 
     // 3. Swipe right at leftmost Split clamps to "inbox" (no wrap to "snoozed").
-    swipe_touch(&mut rt, 3, (80.0, 420.0), (260.0, 420.0), 0.5);
+    swipe_touch(&mut rt, 3, (80.0, top_y), (260.0, top_y), 0.5);
     assert_eq!(rt.state.active_split_id, "inbox");
 
-    // 4. Swipe left on the top Split header area -> switches to "important".
-    let (top_rect, _) = rt.presented("top-bar-inner").expect("top-bar-inner");
-    let top_y = top_rect[1] + top_rect[3] * 0.5;
-    swipe_touch(&mut rt, 4, (240.0, top_y), (80.0, top_y), 0.7);
-    assert_eq!(rt.state.active_split_id, "important");
+    // 4. Swipe across an empty list area (below the single row in Newsletters) switches Splits.
+    rt.try_click("split-tab-newsletters")
+        .expect("switch to newsletters");
+    rt.frame(1.0 / 60.0);
+    let (nl_scroll, _) = rt
+        .presented("inbox-scroll")
+        .expect("inbox-scroll in newsletters");
+    let empty_y = nl_scroll[1] + nl_scroll[3] - 80.0;
+    let _ = rt.take_haptics();
+    swipe_touch(&mut rt, 4, (320.0, empty_y), (140.0, empty_y + 4.0), 0.7);
+    assert_eq!(rt.state.active_split_id, "vip");
+    assert!(rt.take_haptics().contains(&Haptic::Selection));
 
-    // 5. Swipe back to "inbox", then verify vertical swipe pans vertically without switching Splits.
-    swipe_touch(&mut rt, 5, (80.0, 420.0), (260.0, 420.0), 0.9);
+    // 5. Return to "inbox", verify row swipe wins on row `inner-*`, and vertical swipe pans without switching Splits.
+    let (strip_rect, _) = rt.presented("split-room").expect("split-room presented");
+    let strip_y = strip_rect[1] + strip_rect[3] * 0.5;
+    swipe_touch(&mut rt, 10, (60.0, strip_y), (320.0, strip_y), 0.8);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    rt.try_click("split-tab-inbox").expect("return to inbox");
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_split_id, "inbox");
     assert!(!rt.state.rows.is_empty());
 

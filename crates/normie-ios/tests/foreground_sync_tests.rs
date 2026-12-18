@@ -12,7 +12,7 @@ use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::oauth::GoogleClientConfig;
 use normie_sync::provider::AsyncMailProvider;
 use normie_sync::sync_engine::AccountSyncStatus;
-use rune::{Env, Key, KeyEvent, Mods};
+use rune::{Env, Key, KeyEvent, Mods, TouchPhase};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -404,6 +404,227 @@ fn real_mode_onboards_icloud_account_and_persists_credential_under_settings_ui()
     controller.pause_foreground_sync();
 }
 
+fn swipe_touch(
+    rt: &mut rune::Runtime<NormieApp>,
+    id: u64,
+    start: (f32, f32),
+    end: (f32, f32),
+    t0: f64,
+) {
+    rt.touch(id, TouchPhase::Started, start.0, start.1, t0);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=4 {
+        let frac = step as f32 / 4.0;
+        let x = start.0 + (end.0 - start.0) * frac;
+        let y = start.1 + (end.1 - start.1) * frac;
+        rt.touch(id, TouchPhase::Moved, x, y, t0 + 0.02 * f64::from(step));
+        rt.frame(1.0 / 60.0);
+    }
+    rt.touch(id, TouchPhase::Ended, end.0, end.1, t0 + 0.12);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn mobile_swipe_triage_replays_done_undo_snooze_and_read_to_mock_imap() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    let msg_done = b"From: Grace <grace@example.com>\r\nTo: ada@example.com\r\nSubject: Swipe Done Msg\r\nDate: Tue, 08 Dec 2026 12:00:00 +0000\r\nMessage-ID: <swipe-done@example.com>\r\n\r\nBody 1\r\n".to_vec();
+    let msg_snooze = b"From: Lin <lin@example.com>\r\nTo: ada@example.com\r\nSubject: Swipe Snooze Msg\r\nDate: Tue, 08 Dec 2026 12:05:00 +0000\r\nMessage-ID: <swipe-snooze@example.com>\r\n\r\nBody 2\r\n".to_vec();
+    sync_rt.block_on(imap.deliver_message("INBOX", msg_done, vec![], vec![], None, now_ms()));
+    sync_rt.block_on(imap.deliver_message(
+        "INBOX",
+        msg_snooze,
+        vec![],
+        vec![],
+        None,
+        now_ms() + 1000,
+    ));
+
+    let tmp = TempIosDir::new("normie-ios-swipe-replay");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard generic IMAP pointing at MockImapServer.
+    rt.try_click("onboarding-add-imap").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    let scroll_x = body_rect[0] + body_rect[2] * 0.5;
+    let scroll_y = body_rect[1] + body_rect[3] * 0.5;
+    rt.wheel(scroll_x, scroll_y, 280.0);
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -560.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -200.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open
+            && s.rows.iter().any(|r| r.subject == "Swipe Done Msg")
+            && s.rows.iter().any(|r| r.subject == "Swipe Snooze Msg")
+    }));
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Swipe right on "Swipe Done Msg" -> optimistic removal + IMAP Archive replay.
+    let done_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.subject == "Swipe Done Msg")
+        .unwrap()
+        .clone();
+    let done_inner = format!("inner-{}-{}", done_row.account_id, done_row.thread_key);
+    let (done_rect, _) = rt.presented(&done_inner).unwrap();
+    let done_y = done_rect[1] + done_rect[3] * 0.5;
+    swipe_touch(&mut rt, 1, (40.0, done_y), (220.0, done_y), 0.1);
+    assert!(!rt.state.rows.iter().any(|r| r.key == done_row.key));
+
+    let replay_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(1.0 / 60.0);
+        let inbox_msgs = sync_rt.block_on(imap.mailbox_messages("INBOX"));
+        let archive_msgs = sync_rt.block_on(imap.mailbox_messages("Archive"));
+        if inbox_msgs.len() == 1 && archive_msgs.len() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < replay_deadline,
+            "timed out waiting for Done replay to MockImapServer (inbox={}, archive={})",
+            inbox_msgs.len(),
+            archive_msgs.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Tap Undo toast -> restores in UI and replays back into INBOX on MockImapServer.
+    let undo_id = rt.state.toasts.last().expect("Done undo toast").id;
+    rt.try_click(&format!("toast-undo-{undo_id}")).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.rows.iter().any(|r| r.key == done_row.key));
+
+    let undo_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(1.0 / 60.0);
+        let inbox_msgs = sync_rt.block_on(imap.mailbox_messages("INBOX"));
+        let archive_msgs = sync_rt.block_on(imap.mailbox_messages("Archive"));
+        if inbox_msgs.len() == 2 && archive_msgs.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < undo_deadline,
+            "timed out waiting for Undo replay to MockImapServer (inbox={}, archive={})",
+            inbox_msgs.len(),
+            archive_msgs.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. Swipe left on "Swipe Snooze Msg" -> tap Snooze -> pick preset -> replays to Snoozed mailbox.
+    let snooze_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.subject == "Swipe Snooze Msg")
+        .unwrap()
+        .clone();
+    let snooze_inner = format!("inner-{}-{}", snooze_row.account_id, snooze_row.thread_key);
+    let (snooze_rect, _) = rt.presented(&snooze_inner).unwrap();
+    let snooze_y = snooze_rect[1] + snooze_rect[3] * 0.5;
+    swipe_touch(&mut rt, 2, (320.0, snooze_y), (210.0, snooze_y), 0.5);
+    rt.try_click(&format!(
+        "row-snooze-{}-{}",
+        snooze_row.account_id, snooze_row.thread_key
+    ))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("when-picker-choice-0").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.rows.iter().any(|r| r.key == snooze_row.key));
+
+    let snooze_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(1.0 / 60.0);
+        let snoozed_msgs = sync_rt.block_on(imap.mailbox_messages("Snoozed"));
+        if snoozed_msgs.len() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < snooze_deadline,
+            "timed out waiting for Snooze replay to MockImapServer"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 4. Swipe left -> More -> Mark Read on remaining message -> replays \Seen flag to MockImapServer.
+    let rem_row = rt.state.rows[0].clone();
+    assert!(rem_row.unread);
+    let rem_inner = format!("inner-{}-{}", rem_row.account_id, rem_row.thread_key);
+    let (rem_rect, _) = rt.presented(&rem_inner).unwrap();
+    let rem_y = rem_rect[1] + rem_rect[3] * 0.5;
+    swipe_touch(&mut rt, 3, (320.0, rem_y), (210.0, rem_y), 1.0);
+    rt.try_click(&format!(
+        "row-more-{}-{}",
+        rem_row.account_id, rem_row.thread_key
+    ))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    rt.try_click("swipe-more-toggle-read").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.rows[0].unread);
+
+    let read_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(1.0 / 60.0);
+        let inbox_msgs = sync_rt.block_on(imap.mailbox_messages("INBOX"));
+        if inbox_msgs
+            .iter()
+            .any(|m| m.flags.iter().any(|f| f == "\\Seen"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < read_deadline,
+            "timed out waiting for \\Seen replay to MockImapServer"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    controller.pause_foreground_sync();
+}
+
 #[test]
 fn real_mode_onboards_gmail_public_client_and_recovers_from_revoked_token() {
     let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
@@ -415,7 +636,9 @@ fn real_mode_onboards_gmail_public_client_and_recovers_from_revoked_token() {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let bodies = Arc::clone(&captured_token_bodies_c);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
