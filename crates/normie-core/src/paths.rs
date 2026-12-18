@@ -42,24 +42,29 @@ pub enum PathError {
     MissingHomeDir,
 }
 
-/// Resolves Normie's user-data directory (`~/Library/Application Support/normie` on macOS,
-/// matching Electron `app.getPath('userData')` on both case-insensitive and case-sensitive APFS).
+/// Resolves Normie's user-data directory (`~/Library/Application Support/normie` on macOS
+/// and `<sandbox>/Library/Application Support/normie` on iOS, matching Electron
+/// `app.getPath('userData')` on both case-insensitive and case-sensitive APFS).
 pub fn resolve_user_data_dir(inputs: &PathInputs) -> Result<PathBuf, PathError> {
+    resolve_user_data_dir_for(inputs, std::env::consts::OS)
+}
+
+/// Resolves Normie's user-data directory for an explicit `target_os` (`"macos"`, `"ios"`, etc.).
+pub fn resolve_user_data_dir_for(
+    inputs: &PathInputs,
+    target_os: &str,
+) -> Result<PathBuf, PathError> {
     if let Some(dir) = &inputs.normie_user_data {
         return Ok(dir.clone());
     }
     let home = inputs.home_dir.as_ref().ok_or(PathError::MissingHomeDir)?;
-    #[cfg(target_os = "macos")]
-    {
-        Ok(home.join("Library/Application Support/normie"))
+    if matches!(target_os, "macos" | "ios") {
+        return Ok(home.join("Library/Application Support/normie"));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(xdg).join("normie"));
-        }
-        Ok(home.join(".local/share/normie"))
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("normie"));
     }
+    Ok(home.join(".local/share/normie"))
 }
 
 /// Resolves the SQLite database path, honoring `NORMIE_DB` if set.

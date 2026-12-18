@@ -1,0 +1,465 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* AppDelegate.swift */; };
+		A10000020000000000000001 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000030000000000000001 /* SceneDelegate.swift */; };
+		A10000030000000000000001 /* NormieCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* NormieCore.xcframework */; };
+		A10000040000000000000001 /* RuneView in Frameworks */ = {isa = PBXBuildFile; productRef = A50000020000000000000001 /* RuneView */; };
+		A10000050000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A20000070000000000000001 /* PrivacyInfo.xcprivacy */; };
+		A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* GoogleOAuthPresenter.swift */; };
+		A10000070000000000000001 /* NormieReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* NormieReaderTests.swift */; };
+		A10000080000000000000001 /* ReaderWebViewBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B0000000000000001 /* ReaderWebViewBridge.swift */; };
+		A10000090000000000000001 /* ScheduledNotificationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* ScheduledNotificationBridge.swift */; };
+		A100000A0000000000000001 /* NormieScheduledNotificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A50000030000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A60000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A50000010000000000000001;
+			remoteInfo = Normie;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		A20000010000000000000001 /* Normie.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Normie.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000020000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		A20000030000000000000001 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		A20000040000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000050000000000000001 /* NormieCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = NormieCore.xcframework; path = Vendor/NormieCore.xcframework; sourceTree = "<group>"; };
+		A20000060000000000000001 /* Normie.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Normie.entitlements; sourceTree = "<group>"; };
+		A20000070000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		A20000080000000000000001 /* GoogleOAuthPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleOAuthPresenter.swift; sourceTree = "<group>"; };
+		A20000090000000000000001 /* NormieTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NormieTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A200000A0000000000000001 /* NormieReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NormieReaderTests.swift; sourceTree = "<group>"; };
+		A200000B0000000000000001 /* ReaderWebViewBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderWebViewBridge.swift; sourceTree = "<group>"; };
+		A200000C0000000000000001 /* ScheduledNotificationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduledNotificationBridge.swift; sourceTree = "<group>"; };
+		A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NormieScheduledNotificationTests.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A30000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000030000000000000001 /* NormieCore.xcframework in Frameworks */,
+				A10000040000000000000001 /* RuneView in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000020000000000000001 /* Normie */,
+				A40000050000000000000001 /* NormieTests */,
+				A40000040000000000000001 /* Frameworks */,
+				A40000030000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000020000000000000001 /* Normie */ = {
+			isa = PBXGroup;
+			children = (
+				A20000020000000000000001 /* AppDelegate.swift */,
+				A20000080000000000000001 /* GoogleOAuthPresenter.swift */,
+				A20000030000000000000001 /* SceneDelegate.swift */,
+				A200000B0000000000000001 /* ReaderWebViewBridge.swift */,
+				A200000C0000000000000001 /* ScheduledNotificationBridge.swift */,
+				A20000040000000000000001 /* Info.plist */,
+				A20000060000000000000001 /* Normie.entitlements */,
+				A20000070000000000000001 /* PrivacyInfo.xcprivacy */,
+			);
+			path = Normie;
+			sourceTree = "<group>";
+		};
+		A40000050000000000000001 /* NormieTests */ = {
+			isa = PBXGroup;
+			children = (
+				A200000A0000000000000001 /* NormieReaderTests.swift */,
+				A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */,
+			);
+			path = NormieTests;
+			sourceTree = "<group>";
+		};
+		A40000030000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000001 /* Normie.app */,
+				A20000090000000000000001 /* NormieTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A40000040000000000000001 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				A20000050000000000000001 /* NormieCore.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000010000000000000001 /* Normie */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000020000000000000001 /* Build configuration list for PBXNativeTarget "Normie" */;
+			buildPhases = (
+				A30000020000000000000001 /* Sources */,
+				A30000010000000000000001 /* Frameworks */,
+				A30000030000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Normie;
+			packageProductDependencies = (
+				A50000020000000000000001 /* RuneView */,
+			);
+			productName = Normie;
+			productReference = A20000010000000000000001 /* Normie.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A50000040000000000000001 /* NormieTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000030000000000000001 /* Build configuration list for PBXNativeTarget "NormieTests" */;
+			buildPhases = (
+				A30000040000000000000001 /* Sources */,
+				A30000050000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A50000050000000000000001 /* PBXTargetDependency */,
+			);
+			name = NormieTests;
+			productName = NormieTests;
+			productReference = A20000090000000000000001 /* NormieTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A60000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A50000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					A50000040000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = A50000010000000000000001;
+					};
+				};
+			};
+			buildConfigurationList = A80000010000000000000001 /* Build configuration list for PBXProject "Normie" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A40000010000000000000001;
+			packageReferences = (
+				A70000010000000000000001 /* XCLocalSwiftPackageReference "Vendor/RuneView" */,
+			);
+			productRefGroup = A40000030000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000010000000000000001 /* Normie */,
+				A50000040000000000000001 /* NormieTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A30000030000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000050000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A30000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* AppDelegate.swift in Sources */,
+				A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */,
+				A10000020000000000000001 /* SceneDelegate.swift in Sources */,
+				A10000080000000000000001 /* ReaderWebViewBridge.swift in Sources */,
+				A10000090000000000000001 /* ScheduledNotificationBridge.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A30000040000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000070000000000000001 /* NormieReaderTests.swift in Sources */,
+				A100000A0000000000000001 /* NormieScheduledNotificationTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A30000050000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A50000050000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A50000010000000000000001 /* Normie */;
+			targetProxy = A50000030000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A90000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A90000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A90000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Normie/Normie.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 5U2B7W5F39;
+				GENERATE_INFOPLIST_FILE = NO;
+				GOOGLE_OAUTH_REVERSED_CLIENT_ID = "com.googleusercontent.apps.normie-ios-placeholder";
+				INFOPLIST_FILE = Normie/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AVFoundation,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreMedia,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A90000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Normie/Normie.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 5U2B7W5F39;
+				GENERATE_INFOPLIST_FILE = NO;
+				GOOGLE_OAUTH_REVERSED_CLIENT_ID = "com.googleusercontent.apps.normie-ios-placeholder";
+				INFOPLIST_FILE = Normie/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AVFoundation,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreMedia,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					Network,
+					"-framework",
+					Security,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		A90000050000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 5U2B7W5F39;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Normie.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Normie";
+			};
+			name = Debug;
+		};
+		A90000060000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 5U2B7W5F39;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Normie.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Normie";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A80000010000000000000001 /* Build configuration list for PBXProject "Normie" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000010000000000000001 /* Debug */,
+				A90000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A80000020000000000000001 /* Build configuration list for PBXNativeTarget "Normie" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000030000000000000001 /* Debug */,
+				A90000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A80000030000000000000001 /* Build configuration list for PBXNativeTarget "NormieTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000050000000000000001 /* Debug */,
+				A90000060000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A70000010000000000000001 /* XCLocalSwiftPackageReference "Vendor/RuneView" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/RuneView;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A50000020000000000000001 /* RuneView */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A70000010000000000000001 /* XCLocalSwiftPackageReference "Vendor/RuneView" */;
+			productName = RuneView;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A60000010000000000000001 /* Project object */;
+}

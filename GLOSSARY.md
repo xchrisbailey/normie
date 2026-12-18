@@ -1,6 +1,6 @@
 # Normie
 
-A keyboard-first desktop mail client that puts Gmail, iCloud and any IMAP/SMTP server into one fast inbox.
+A fast mail client for macOS and iPhone that puts Gmail, iCloud and any IMAP/SMTP server into one inbox.
 
 ## Language
 

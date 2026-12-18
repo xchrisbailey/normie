@@ -59,6 +59,14 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -
                 a11y_label,
             )
         }
+        _ if state.network_offline => (
+            "Offline".to_string(),
+            palette.ansi[1],
+            palette.ansi[1],
+            palette.paper,
+            palette.line2,
+            "Sync status: Offline".to_string(),
+        ),
         AccountSyncStatus::Syncing => (
             "Syncing…".to_string(),
             palette.fg2,

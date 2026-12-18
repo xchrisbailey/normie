@@ -1122,3 +1122,14 @@ fn migration_22_unescapes_quoted_envelope_subjects_and_updates_fts5() {
 
     store.close().unwrap();
 }
+
+#[test]
+fn store_flush_checkpoints_wal_without_error() {
+    let db = TempDb::new("wal_flush");
+    let store = Store::open(db.path()).unwrap();
+    store
+        .upsert_account("gmail:a@example.com", AccountKind::Gmail, "a@example.com")
+        .unwrap();
+    store.flush().unwrap();
+    store.close().unwrap();
+}

@@ -5,6 +5,7 @@ pub mod mock_imap;
 pub mod mock_smtp;
 pub mod oauth;
 pub mod provider;
+pub mod runtime;
 pub mod scheduler;
 pub mod smtp;
 pub mod sync_engine;

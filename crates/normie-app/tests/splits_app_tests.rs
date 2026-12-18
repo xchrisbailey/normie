@@ -6,6 +6,7 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::splits::{SplitEntry, StringOrList, load_splits_file};
 use normie_core::store::Store;
+#[cfg(target_os = "macos")]
 use normie_core::watcher::WatchEvent;
 use rune::{App, Env, Key, KeyEvent, Mods};
 use std::path::PathBuf;
@@ -244,7 +245,10 @@ fn split_navigation_account_filter_hot_reload_and_crud_work_through_app_seam() {
         r#"[{"id":"receipts","name":"Receipts","label":"Receipts"}]"#,
     )
     .unwrap();
+    #[cfg(target_os = "macos")]
     assert!(app.apply_watch_events(&[WatchEvent::SplitsChanged], None));
+    #[cfg(not(target_os = "macos"))]
+    app.reload_splits_from_path(&tmp.splits_path);
     assert!(app.splits.iter().any(|s| s.id == "receipts"));
     // Removed active split "travel" falls back cleanly to "inbox".
     assert_eq!(app.active_split_id, "inbox");

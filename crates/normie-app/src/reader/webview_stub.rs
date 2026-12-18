@@ -18,6 +18,8 @@ impl WebViewBridge {
     pub fn scroll_page(&self, _direction: i32) {}
 
     pub fn resign_focus(&self) {}
+
+    pub fn set_scrolls_to_top(&self, _active: bool) {}
 }
 
 pub fn run_webview_selftest() -> Result<String, String> {

@@ -56,26 +56,62 @@ pub enum OAuthError {
     Io(#[from] std::io::Error),
 }
 
-/// Google Desktop OAuth2 client credentials and endpoints.
+/// Google Desktop / iOS OAuth2 client credentials and endpoints.
 #[derive(Clone)]
 pub struct GoogleClientConfig {
     pub client_id: String,
-    pub client_secret: String,
+    pub client_secret: Option<String>,
     pub auth_uri: String,
     pub token_uri: String,
     pub profile_uri: String,
+    pub redirect_scheme: Option<String>,
 }
 
 impl fmt::Debug for GoogleClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoogleClientConfig")
             .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
             .field("auth_uri", &self.auth_uri)
             .field("token_uri", &self.token_uri)
             .field("profile_uri", &self.profile_uri)
+            .field("redirect_scheme", &self.redirect_scheme)
             .finish()
     }
+}
+
+fn validate_ios_scheme(raw: &str) -> Result<String, OAuthError> {
+    let scheme = raw.trim();
+    if scheme
+        .to_ascii_lowercase()
+        .contains("normie-ios-placeholder")
+    {
+        return Err(OAuthError::Config(
+            "GOOGLE_OAUTH_REVERSED_CLIENT_ID is not configured (placeholder scheme); set it in Xcode build settings".to_string(),
+        ));
+    }
+    if scheme.is_empty()
+        || scheme.contains("$(")
+        || scheme.chars().any(char::is_whitespace)
+        || scheme.contains(':')
+        || scheme.contains('/')
+    {
+        return Err(OAuthError::Config(format!(
+            "invalid iOS Google OAuth callback URL scheme `{raw}`"
+        )));
+    }
+    Ok(scheme.to_string())
+}
+
+fn reverse_dot_segments(input: &str) -> Option<String> {
+    let parts: Vec<&str> = input.split('.').collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts.into_iter().rev().collect::<Vec<_>>().join("."))
 }
 
 #[derive(Deserialize)]
@@ -108,8 +144,7 @@ impl GoogleClientConfig {
         let client_secret = installed
             .client_secret
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| OAuthError::Config("missing `installed.client_secret`".to_string()))?;
+            .filter(|s| !s.is_empty());
 
         Ok(Self {
             client_id,
@@ -126,7 +161,88 @@ impl GoogleClientConfig {
                 .profile_uri
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_PROFILE_URI.to_string()),
+            redirect_scheme: None,
         })
+    }
+
+    /// Creates a public (secretless) iOS Google OAuth client from `client_id` and an optional
+    /// reversed-client-ID `callback_scheme`.
+    pub fn ios_public(
+        client_id: impl Into<String>,
+        callback_scheme: Option<impl Into<String>>,
+    ) -> Result<Self, OAuthError> {
+        let client_id = client_id.into().trim().to_string();
+        if client_id.is_empty()
+            || client_id.contains("$(")
+            || client_id
+                .to_ascii_lowercase()
+                .contains("normie-ios-placeholder")
+        {
+            return Err(OAuthError::Config(
+                "missing or invalid iOS Google OAuth client_id".to_string(),
+            ));
+        }
+        let redirect_scheme = match callback_scheme {
+            Some(raw) => {
+                let raw = raw.into();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    reverse_dot_segments(&client_id)
+                } else {
+                    Some(validate_ios_scheme(trimmed)?)
+                }
+            }
+            None => reverse_dot_segments(&client_id),
+        };
+        Ok(Self {
+            client_id,
+            client_secret: None,
+            auth_uri: DEFAULT_AUTH_URI.to_string(),
+            token_uri: DEFAULT_TOKEN_URI.to_string(),
+            profile_uri: DEFAULT_PROFILE_URI.to_string(),
+            redirect_scheme,
+        })
+    }
+
+    /// Creates a public iOS Google OAuth client from a reversed-client-ID custom URL scheme
+    /// (e.g. `com.googleusercontent.apps.<id>` -> `<id>.apps.googleusercontent.com`).
+    pub fn from_ios_reversed_scheme(scheme: impl Into<String>) -> Result<Self, OAuthError> {
+        let raw_scheme = scheme.into();
+        let validated = validate_ios_scheme(&raw_scheme)?;
+        let client_id = reverse_dot_segments(&validated).unwrap_or_else(|| validated.clone());
+        Ok(Self {
+            client_id,
+            client_secret: None,
+            auth_uri: DEFAULT_AUTH_URI.to_string(),
+            token_uri: DEFAULT_TOKEN_URI.to_string(),
+            profile_uri: DEFAULT_PROFILE_URI.to_string(),
+            redirect_scheme: Some(validated),
+        })
+    }
+
+    /// Overrides the custom URL callback scheme used on iOS.
+    pub fn with_redirect_scheme(mut self, scheme: impl Into<String>) -> Self {
+        self.redirect_scheme = Some(scheme.into());
+        self
+    }
+
+    /// Returns the iOS custom URL callback scheme (reversed client ID).
+    pub fn ios_callback_scheme(&self) -> Result<String, OAuthError> {
+        if let Some(ref scheme) = self.redirect_scheme {
+            return validate_ios_scheme(scheme);
+        }
+        reverse_dot_segments(&self.client_id).ok_or_else(|| {
+            OAuthError::Config(format!(
+                "cannot derive reversed-client-ID callback scheme from `{}`",
+                self.client_id
+            ))
+        })
+    }
+
+    /// Returns the iOS OAuth2 redirect URI (`<reversed-client-id>:/oauthredirect`).
+    pub fn ios_redirect_uri(&self) -> Result<String, OAuthError> {
+        let scheme = self.ios_callback_scheme()?;
+        Ok(format!("{scheme}:/oauthredirect"))
     }
 
     /// Loads Google Desktop OAuth client JSON from `path`.
@@ -268,6 +384,64 @@ pub fn generate_state() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Builds the full Google authorization URL for PKCE sign-in using any `redirect_uri`
+/// (desktop `http://127.0.0.1:<port>` loopback or iOS `<reversed-client-id>:/oauthredirect`).
+pub fn build_authorization_url(
+    client: &GoogleClientConfig,
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+    login_hint: Option<&str>,
+) -> Result<String, OAuthError> {
+    let mut url = Url::parse(&client.auth_uri)
+        .map_err(|e| OAuthError::Config(format!("invalid auth_uri `{}`: {e}", client.auth_uri)))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("client_id", &client.client_id);
+        pairs.append_pair("redirect_uri", redirect_uri);
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("scope", GMAIL_SCOPE);
+        pairs.append_pair("code_challenge", challenge);
+        pairs.append_pair("code_challenge_method", "S256");
+        pairs.append_pair("state", state);
+        pairs.append_pair("access_type", "offline");
+        pairs.append_pair("prompt", "consent");
+        if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("login_hint", hint);
+        }
+    }
+    Ok(url.to_string())
+}
+
+/// Validates an OAuth2 redirect callback URL and extracts the authorization `code`,
+/// verifying `state` matches `expected_state`.
+pub fn parse_callback_url(callback_url: &str, expected_state: &str) -> Result<String, OAuthError> {
+    let parsed = Url::parse(callback_url).map_err(|e| {
+        OAuthError::RedirectError(format!(
+            "Google sign-in returned an invalid redirect URL: {e}"
+        ))
+    })?;
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    if let Some(err) = params.get("error") {
+        return Err(OAuthError::RedirectError(format!(
+            "Google sign-in failed: {err}"
+        )));
+    }
+    let state_ok = params.get("state").map(String::as_str) == Some(expected_state);
+    if !state_ok {
+        return Err(OAuthError::RedirectError(
+            "Google sign-in returned an unexpected response".to_string(),
+        ));
+    }
+    params
+        .get("code")
+        .cloned()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| {
+            OAuthError::RedirectError("Google sign-in returned an unexpected response".to_string())
+        })
+}
+
 /// Ephemeral loopback HTTP server (`127.0.0.1:0`) receiving Google's OAuth2 redirect.
 pub struct LoopbackAuthSession {
     listener: StdTcpListener,
@@ -296,25 +470,7 @@ impl LoopbackAuthSession {
         state: &str,
         login_hint: Option<&str>,
     ) -> Result<String, OAuthError> {
-        let mut url = Url::parse(&client.auth_uri).map_err(|e| {
-            OAuthError::Config(format!("invalid auth_uri `{}`: {e}", client.auth_uri))
-        })?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("client_id", &client.client_id);
-            pairs.append_pair("redirect_uri", &self.redirect_uri());
-            pairs.append_pair("response_type", "code");
-            pairs.append_pair("scope", GMAIL_SCOPE);
-            pairs.append_pair("code_challenge", challenge);
-            pairs.append_pair("code_challenge_method", "S256");
-            pairs.append_pair("state", state);
-            pairs.append_pair("access_type", "offline");
-            pairs.append_pair("prompt", "consent");
-            if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
-                pairs.append_pair("login_hint", hint);
-            }
-        }
-        Ok(url.to_string())
+        build_authorization_url(client, &self.redirect_uri(), challenge, state, login_hint)
     }
 
     /// Waits up to `timeout` for the browser redirect on `/` and validates `state`.
@@ -355,13 +511,8 @@ impl LoopbackAuthSession {
                     continue;
                 }
 
-                let params: HashMap<String, String> = full_url.query_pairs().into_owned().collect();
-                let err_param = params.get("error").cloned();
-                let got_code = params.get("code").cloned().filter(|c| !c.is_empty());
-                let state_ok = params.get("state").map(String::as_str) == Some(expected_state.as_str());
-                let ok = err_param.is_none() && got_code.is_some() && state_ok;
-
-                let body_msg = if ok {
+                let parsed = parse_callback_url(full_url.as_str(), &expected_state);
+                let body_msg = if parsed.is_ok() {
                     "Signed in to Normie. You can close this tab."
                 } else {
                     "Sign-in did not complete. You can close this tab and try again from Normie."
@@ -376,17 +527,7 @@ impl LoopbackAuthSession {
                 let _ = writer_half.write_all(resp.as_bytes()).await;
                 let _ = writer_half.flush().await;
 
-                if let Some(code) = got_code.filter(|_| ok) {
-                    return Ok(code);
-                }
-                if let Some(err) = err_param {
-                    return Err(OAuthError::RedirectError(format!(
-                        "Google sign-in failed: {err}"
-                    )));
-                }
-                return Err(OAuthError::RedirectError(
-                    "Google sign-in returned an unexpected response".to_string(),
-                ));
+                return parsed;
             }
         })
         .await
@@ -409,10 +550,15 @@ async fn token_request(
     params: &[(&str, &str)],
     now_ms: i64,
 ) -> Result<(String, Option<String>, i64), OAuthError> {
-    let mut form: Vec<(&str, &str)> = vec![
-        ("client_id", &client.client_id),
-        ("client_secret", &client.client_secret),
-    ];
+    let mut form: Vec<(&str, &str)> = vec![("client_id", &client.client_id)];
+    if let Some(secret) = client
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        form.push(("client_secret", secret));
+    }
     form.extend_from_slice(params);
 
     let res = http

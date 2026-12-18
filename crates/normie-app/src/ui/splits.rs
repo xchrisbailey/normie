@@ -142,6 +142,104 @@ fn compute_fit(
     tabs_that_fit(&widths, room, more_w, TAB_GAP)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn split_tab_pill(
+    split: &SplitDef,
+    summary: &SplitSummary,
+    active: bool,
+    is_compact: bool,
+    palette: &ThemePalette,
+    name_style: TextStyle,
+    active_style: TextStyle,
+    count_style: TextStyle,
+) -> El {
+    let split_id = split.id.clone();
+    let a11y_label = format!(
+        "{}: {} unread, {} total",
+        split.name, summary.unread_count, summary.count
+    );
+
+    let mut tab = el()
+        .key(format!("split-tab-{}", split.id))
+        .role("tab")
+        .label(a11y_label)
+        .checked(active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .center_y()
+        .fill(if active {
+            palette.sel
+        } else if is_compact {
+            palette.well
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                palette.line2
+            } else if is_compact {
+                palette.line
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+            app.open_split(&split_id, Some(tx));
+        })
+        .child(tab_face(
+            split,
+            summary,
+            active,
+            palette,
+            name_style,
+            active_style,
+            count_style,
+        ));
+
+    if is_compact {
+        tab = tab.h(44.0).min_w(44.0).px(14.0).radius(22.0);
+    } else {
+        tab = tab.px(7.0).py(5.0).radius(6.0);
+    }
+    tab
+}
+
+/// Renders the horizontally scrollable `Split` pill strip for compact/mobile viewports.
+pub fn pill_strip(state: &NormieApp, palette: &ThemePalette) -> El {
+    let base_size = f32::from(state.appearance.size);
+    let (name_style, active_style, count_style) = tab_styles(base_size);
+    let summaries = state.split_summaries();
+
+    let mut strip = row()
+        .key("split-room")
+        .role("tablist")
+        .label("Splits")
+        .w_full()
+        .h(44.0)
+        .gap(6.0)
+        .center_y()
+        .scroll_x()
+        .always_bounce_x(true);
+
+    for split in &state.splits {
+        let sum = summaries.get(&split.id).cloned().unwrap_or_default();
+        let active = split.id == state.active_split_id;
+        strip = strip.child(split_tab_pill(
+            split,
+            &sum,
+            active,
+            true,
+            palette,
+            name_style,
+            active_style,
+            count_style,
+        ));
+    }
+
+    strip
+}
+
 /// Renders the `Split` tab bar (and `More` overflow trigger when tabs don't all fit).
 pub fn tab_bar(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -> El {
     let base_size = f32::from(state.appearance.size);
@@ -162,48 +260,16 @@ pub fn tab_bar(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette
     for split in shown {
         let sum = summaries.get(&split.id).cloned().unwrap_or_default();
         let active = split.id == state.active_split_id;
-        let split_id = split.id.clone();
-        let a11y_label = format!(
-            "{}: {} unread, {} total",
-            split.name, sum.unread_count, sum.count
-        );
-
-        bar = bar.child(
-            el().key(format!("split-tab-{}", split.id))
-                .role("tab")
-                .label(a11y_label)
-                .checked(active)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(7.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if active {
-                    palette.sel
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if active {
-                        palette.line2
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                    app.open_split(&split_id, Some(tx));
-                })
-                .child(tab_face(
-                    split,
-                    &sum,
-                    active,
-                    palette,
-                    name_style,
-                    active_style,
-                    count_style,
-                )),
-        );
+        bar = bar.child(split_tab_pill(
+            split,
+            &sum,
+            active,
+            false,
+            palette,
+            name_style,
+            active_style,
+            count_style,
+        ));
     }
 
     if !more.is_empty() {
@@ -330,7 +396,11 @@ pub fn more_menu(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) 
 }
 
 /// Renders the `Account` filter bar above the `Unified Inbox` to narrow to one `Account` or all.
-pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
+pub fn account_filter_bar(
+    state: &NormieApp,
+    palette: &ThemePalette,
+    is_compact: bool,
+) -> Option<El> {
     if state.accounts.is_empty() {
         return None;
     }
@@ -357,6 +427,10 @@ pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<E
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
 
+    if is_compact {
+        bar = bar.scroll_x().always_bounce_x(true);
+    }
+
     let all_active = state.account_filter.is_none();
     bar = bar.child(account_pill(
         "account-filter-all".to_string(),
@@ -364,6 +438,7 @@ pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<E
         total_count,
         total_unread,
         all_active,
+        is_compact,
         palette,
         label_style,
         active_style,
@@ -379,6 +454,7 @@ pub fn account_filter_bar(state: &NormieApp, palette: &ThemePalette) -> Option<E
             sum.count,
             sum.unread_count,
             active,
+            is_compact,
             palette,
             label_style,
             active_style,
@@ -397,6 +473,7 @@ fn account_pill(
     count: usize,
     unread_count: usize,
     active: bool,
+    is_compact: bool,
     palette: &ThemePalette,
     label_style: TextStyle,
     active_style: TextStyle,
@@ -411,11 +488,8 @@ fn account_pill(
         .checked(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .px(10.0)
-        .py(4.0)
         .gap(6.0)
         .center_y()
-        .radius(6.0)
         .fill(if active { palette.sel } else { palette.well })
         .border(1.0, if active { palette.line2 } else { palette.line })
         .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
@@ -426,6 +500,12 @@ fn account_pill(
                 .font(if active { active_style } else { label_style })
                 .color(if active { palette.fg } else { palette.fg2 }),
         );
+
+    if is_compact {
+        pill = pill.h(44.0).min_w(44.0).px(12.0).radius(22.0);
+    } else {
+        pill = pill.px(10.0).py(4.0).radius(6.0);
+    }
 
     if unread_count > 0 {
         pill = pill.child(

@@ -7,12 +7,14 @@ use normie_core::domain::AttachmentPayload;
 use normie_core::mime::{AttachmentContent, extract_attachment_content};
 use normie_core::store::{Store, StoreError};
 use normie_sync::provider::{MailProvider, SyncError};
+use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -79,6 +81,11 @@ pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 /// Abstraction for choosing one or more files to attach in the Composer.
 pub trait AttachmentOpenChooser: Send + Sync {
     fn choose_open_paths(&self, default_dir: Option<&Path>) -> Result<Vec<PathBuf>, String>;
+}
+
+/// Abstraction for choosing one or more photos/videos to attach in the Composer.
+pub trait AttachmentPhotoChooser: Send + Sync {
+    fn choose_photo_handles(&self) -> Result<Vec<rune::FileHandle>, String>;
 }
 
 /// Abstraction for choosing a destination path when saving an attachment.
@@ -209,7 +216,60 @@ pub fn quarantine_file(path: &Path) {
     }
 }
 
-/// Production attachment opener (`NSWorkspace` with `/usr/bin/open` fallback on macOS).
+/// C-ABI vtable registered by the Swift attachment presenter (`QLPreviewController` / `UIActivityViewController`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IosAttachmentOps {
+    pub preview_file: unsafe extern "C" fn(path_utf8: *const std::ffi::c_char) -> bool,
+    pub share_file: unsafe extern "C" fn(path_utf8: *const std::ffi::c_char) -> bool,
+}
+
+static REGISTERED_IOS_ATTACHMENT_OPS: Mutex<Option<IosAttachmentOps>> = Mutex::new(None);
+
+/// Registers Swift `QLPreviewController` / `UIActivityViewController` hooks for iOS attachments.
+pub fn register_ios_attachment_ops(ops: IosAttachmentOps) {
+    *REGISTERED_IOS_ATTACHMENT_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ops);
+}
+
+#[allow(unsafe_code)]
+fn call_ios_attachment_op(
+    path: &Path,
+    bridge_name: &str,
+    failure_target: &str,
+    select_op: fn(IosAttachmentOps) -> unsafe extern "C" fn(*const std::ffi::c_char) -> bool,
+) -> Result<(), String> {
+    let ops = *REGISTERED_IOS_ATTACHMENT_OPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ops) = ops else {
+        return Err(format!(
+            "iOS attachment {bridge_name} bridge is not registered"
+        ));
+    };
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
+        .map_err(|_| "attachment path contains interior NUL".to_string())?;
+    let op = select_op(ops);
+    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string for the duration of the call.
+    let ok = unsafe { op(c_path.as_ptr()) };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("could not open attachment {failure_target}"))
+    }
+}
+
+pub fn ios_preview_file(path: &Path) -> Result<(), String> {
+    call_ios_attachment_op(path, "preview", "preview", |ops| ops.preview_file)
+}
+
+pub fn ios_share_file(path: &Path) -> Result<(), String> {
+    call_ios_attachment_op(path, "share", "share sheet", |ops| ops.share_file)
+}
+
+/// Production attachment opener (`NSWorkspace` with `/usr/bin/open` fallback on macOS,
+/// `QLPreviewController` on iOS).
 pub struct SystemAttachmentOpener;
 
 impl AttachmentOpener for SystemAttachmentOpener {
@@ -236,7 +296,11 @@ impl AttachmentOpener for SystemAttachmentOpener {
                 Err(format!("/usr/bin/open exited with status {status}"))
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        {
+            ios_preview_file(path)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let status = Command::new("xdg-open")
                 .arg(path)
@@ -293,6 +357,15 @@ impl AttachmentOpenChooser for SystemOpenChooser {
             let _ = default_dir;
             Err("native open dialog is only supported on macOS".to_string())
         }
+    }
+}
+
+/// Production native photo-library chooser placeholder (real iOS uses Rune `Tx::pick_photos`).
+pub struct SystemPhotoChooser;
+
+impl AttachmentPhotoChooser for SystemPhotoChooser {
+    fn choose_photo_handles(&self) -> Result<Vec<rune::FileHandle>, String> {
+        Err("photo library picker requires an active Rune handler".to_string())
     }
 }
 
@@ -416,6 +489,17 @@ pub fn load_attachment_payload(path: &Path) -> Result<AttachmentPayload, String>
     })
 }
 
+/// Returns `true` when `staging_dir` exists and contains at least one staged entry to check.
+pub fn staged_attachment_cleanup_needed(staging_dir: &Path) -> bool {
+    std::fs::read_dir(staging_dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+fn default_staging_dir() -> PathBuf {
+    std::env::temp_dir().join("normie-composer-staging")
+}
+
 /// On-demand remote RFC 5322 raw-message fetcher `(account_id, mailbox, uid)`.
 pub type RawMessageFetcher =
     Arc<dyn Fn(&str, &str, u32) -> Result<Option<Vec<u8>>, SyncError> + Send + Sync>;
@@ -425,18 +509,26 @@ pub type RawMessageFetcher =
 pub struct AttachmentService {
     opener: Arc<dyn AttachmentOpener>,
     open_chooser: Arc<dyn AttachmentOpenChooser>,
+    uses_system_open_chooser: bool,
+    photo_chooser: Arc<dyn AttachmentPhotoChooser>,
+    uses_system_photo_chooser: bool,
+    use_rune_file_picker: bool,
     save_chooser: Arc<dyn AttachmentSaveChooser>,
+    uses_system_save_chooser: bool,
     remote_fetcher: Option<RawMessageFetcher>,
     temp_root: PathBuf,
+    staging_dir: PathBuf,
     default_save_dir: Option<PathBuf>,
 }
 
 impl Default for AttachmentService {
     fn default() -> Self {
-        Self::new(
+        let mut service = Self::new(
             Arc::new(SystemAttachmentOpener),
             Arc::new(SystemSaveChooser),
-        )
+        );
+        service.uses_system_save_chooser = true;
+        service
     }
 }
 
@@ -449,11 +541,43 @@ impl AttachmentService {
         Self {
             opener,
             open_chooser: Arc::new(SystemOpenChooser),
+            uses_system_open_chooser: true,
+            photo_chooser: Arc::new(SystemPhotoChooser),
+            uses_system_photo_chooser: true,
+            use_rune_file_picker: cfg!(target_os = "ios"),
             save_chooser,
+            uses_system_save_chooser: false,
             remote_fetcher: None,
             temp_root: std::env::temp_dir(),
+            staging_dir: default_staging_dir(),
             default_save_dir: default_downloads_dir(),
         }
+    }
+
+    /// Whether this service uses the default OS save chooser (as opposed to an injected test chooser).
+    pub fn uses_system_save_chooser(&self) -> bool {
+        self.uses_system_save_chooser
+    }
+
+    /// Whether this service uses the default OS open chooser (as opposed to an injected test chooser).
+    pub fn uses_system_open_chooser(&self) -> bool {
+        self.uses_system_open_chooser
+    }
+
+    /// Whether this service uses the default OS photo chooser (Rune `Tx::pick_photos` on iOS).
+    pub fn uses_system_photo_chooser(&self) -> bool {
+        self.uses_system_photo_chooser
+    }
+
+    /// Whether file picking uses Rune's asynchronous `Tx::pick_files` (default on iOS).
+    pub fn uses_rune_file_picker(&self) -> bool {
+        self.use_rune_file_picker
+    }
+
+    /// Configures whether system file picking routes through Rune `Tx::pick_files` (useful in tests).
+    pub fn with_rune_file_picker(mut self, enabled: bool) -> Self {
+        self.use_rune_file_picker = enabled;
+        self
     }
 
     /// Configures a remote [`RawMessageFetcher`] fallback used when no local [`MailProvider`]
@@ -471,6 +595,14 @@ impl AttachmentService {
     /// Overrides the file-picker chooser used when attaching files in the Composer.
     pub fn with_open_chooser(mut self, chooser: Arc<dyn AttachmentOpenChooser>) -> Self {
         self.open_chooser = chooser;
+        self.uses_system_open_chooser = false;
+        self
+    }
+
+    /// Overrides the photo-picker chooser used when attaching photos in the Composer (for tests).
+    pub fn with_photo_chooser(mut self, chooser: Arc<dyn AttachmentPhotoChooser>) -> Self {
+        self.photo_chooser = chooser;
+        self.uses_system_photo_chooser = false;
         self
     }
 
@@ -480,10 +612,182 @@ impl AttachmentService {
             .choose_open_paths(self.default_save_dir.as_deref())
     }
 
+    /// Prompts an injected photo chooser for photo [`rune::FileHandle`]s.
+    pub fn choose_photos(&self) -> Result<Vec<rune::FileHandle>, String> {
+        self.photo_chooser.choose_photo_handles()
+    }
+
     /// Overrides the temporary root directory used when opening attachments.
     pub fn with_temp_root(mut self, dir: PathBuf) -> Self {
         self.temp_root = dir;
         self
+    }
+
+    /// Overrides the durable app-managed staging directory for Composer attachments.
+    pub fn with_staging_dir(mut self, dir: PathBuf) -> Self {
+        self.staging_dir = dir;
+        self
+    }
+
+    /// Returns the app-managed staging directory for Composer attachments.
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    /// Materializes a picked [`rune::FileHandle`] (security-scoped document or temporary photo)
+    /// into the app-managed staging directory and builds an [`AttachmentPayload`].
+    pub fn stage_composer_handle(
+        &self,
+        handle: &rune::FileHandle,
+    ) -> Result<AttachmentPayload, String> {
+        let filename = safe_filename(handle.name());
+        if let Some(size) = handle.size()
+            && size as usize > MAX_ATTACHMENT_BYTES
+        {
+            return Err(format!(
+                "Attachment {filename} is {}; the limit is 25 MB.",
+                format_attachment_size(size)
+            ));
+        }
+
+        let reader = handle
+            .reader()
+            .map_err(|e| format!("Could not read {filename}: {e}"))?;
+        let mut bytes = Vec::new();
+        reader
+            .take((MAX_ATTACHMENT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Could not read {filename}: {e}"))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!("Attachment {filename} is over the 25 MB limit."));
+        }
+
+        let content_type = handle
+            .mime()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| guess_content_type(Path::new(&filename)).to_string());
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let entry_dir = self
+            .staging_dir
+            .join(format!("item-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&entry_dir)
+            .map_err(|e| format!("Could not stage {filename}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let staged_path = entry_dir.join(&filename);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let write_res = opts.open(&staged_path).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.flush()
+        });
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_dir_all(&entry_dir);
+            return Err(format!("Could not stage {filename}: {err}"));
+        }
+
+        let size_bytes = bytes.len() as u64;
+        Ok(AttachmentPayload {
+            filename,
+            content_type,
+            content_base64: STANDARD.encode(&bytes),
+            path: Some(staged_path.to_string_lossy().to_string()),
+            size_bytes: Some(size_bytes),
+        })
+    }
+
+    /// Removes a staged file created by [`Self::stage_composer_handle`] when inside `staging_dir`.
+    pub fn remove_staged_file(&self, payload: &AttachmentPayload) {
+        let Some(ref path_str) = payload.path else {
+            return;
+        };
+        let path = Path::new(path_str);
+        if !path.starts_with(&self.staging_dir) {
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent()
+            && parent != self.staging_dir
+            && parent.starts_with(&self.staging_dir)
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+
+    /// Removes staged Composer attachment files no longer referenced by `active_attachments`,
+    /// local `Drafts`, or `Outbox` items.
+    pub fn cleanup_stale_staged_files(
+        &self,
+        store: &Store,
+        active_attachments: &[AttachmentPayload],
+    ) {
+        if !staged_attachment_cleanup_needed(&self.staging_dir) {
+            return;
+        }
+
+        let mut keep = HashSet::new();
+        for att in active_attachments {
+            if let Some(ref p) = att.path {
+                keep.insert(PathBuf::from(p));
+            }
+        }
+        if let Ok(outbox) = store.list_outbox() {
+            for item in outbox {
+                for att in item.message.attachments {
+                    if let Some(ref p) = att.path {
+                        keep.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        if let Ok(drafts) = store.list_drafts() {
+            for summary in drafts {
+                if let Ok(Some(draft)) = store.get_draft(summary.id) {
+                    for att in draft.attachments {
+                        if let Some(ref p) = att.path {
+                            keep.insert(PathBuf::from(p));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Ok(entries) = std::fs::read_dir(&self.staging_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                let mut has_kept = false;
+                if let Ok(children) = std::fs::read_dir(&entry_path) {
+                    for child in children.flatten() {
+                        let child_path = child.path();
+                        if keep.contains(&child_path) {
+                            has_kept = true;
+                        } else {
+                            let _ = std::fs::remove_file(&child_path);
+                        }
+                    }
+                }
+                if !has_kept {
+                    let _ = std::fs::remove_dir_all(&entry_path);
+                }
+            } else if !keep.contains(&entry_path) {
+                let _ = std::fs::remove_file(&entry_path);
+            }
+        }
     }
 
     /// Overrides the default initial directory passed to the save chooser.
@@ -548,14 +852,11 @@ impl AttachmentService {
         extract_attachment_content(&raw, index).ok_or(AttachmentError::NotFound)
     }
 
-    /// Writes `content` to a sanitized temporary path (`0600`), marks quarantine, and opens it
-    /// in the default application (refusing risky executables).
-    pub fn open_attachment(&self, content: &AttachmentContent) -> Result<PathBuf, AttachmentError> {
+    fn write_staged_attachment(
+        &self,
+        content: &AttachmentContent,
+    ) -> Result<PathBuf, AttachmentError> {
         let name = safe_filename(&content.filename);
-        if is_risky_filename(&name) {
-            return Err(AttachmentError::RiskyFile(name));
-        }
-
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = self
             .temp_root
@@ -579,8 +880,26 @@ impl AttachmentService {
         file.write_all(&content.content)?;
         file.flush()?;
         drop(file);
-
         quarantine_file(&target);
+        Ok(target)
+    }
+
+    /// Stages `content` to a sanitized temporary file (`0600`) for system share/export sheets.
+    pub fn stage_attachment_file(
+        &self,
+        content: &AttachmentContent,
+    ) -> Result<PathBuf, AttachmentError> {
+        self.write_staged_attachment(content)
+    }
+
+    /// Writes `content` to a sanitized temporary path (`0600`), marks quarantine, and opens it
+    /// in the default application (refusing risky executables).
+    pub fn open_attachment(&self, content: &AttachmentContent) -> Result<PathBuf, AttachmentError> {
+        let name = safe_filename(&content.filename);
+        if is_risky_filename(&name) {
+            return Err(AttachmentError::RiskyFile(name));
+        }
+        let target = self.write_staged_attachment(content)?;
         self.opener
             .open_file(&target)
             .map_err(AttachmentError::Opener)?;

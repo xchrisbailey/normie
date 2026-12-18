@@ -5,6 +5,8 @@ use super::*;
 impl NormieApp {
     /// Opens `row` in the Reader (works both for Inbox rows and archived/server Search results).
     pub fn open_thread_row(&mut self, row: ThreadRow, tx: Option<&mut Tx>) -> bool {
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         if let Some(pos) = self.rows.iter().position(|r| r.key == row.key) {
             self.selected = pos;
             self.prefetcher
@@ -19,6 +21,22 @@ impl NormieApp {
                 .ok()
         };
 
+        if row.unread {
+            self.mark_thread_read_on_open(&row.key, &row.account_id);
+        }
+
+        let can_remind = self
+            .store
+            .latest_sent_message_id(&row.account_id, &row.thread_key)
+            .ok()
+            .flatten()
+            .is_some();
+        let reminder_due_at = self
+            .store
+            .reminder_due_for_thread(&row.account_id, &row.thread_key)
+            .ok()
+            .flatten();
+
         self.reader = Some(OpenReader {
             key: row.key,
             account_id: row.account_id,
@@ -28,6 +46,8 @@ impl NormieApp {
             session_allowed_messages: HashSet::new(),
             last_attachment_event: None,
             status_note: None,
+            can_remind,
+            reminder_due_at,
             render_revision: 1,
         });
         self.reader_host.clear_loaded();
@@ -46,11 +66,43 @@ impl NormieApp {
         true
     }
 
+    fn mark_thread_read_on_open(&mut self, key: &str, account_id: &str) {
+        if let Some(slot) = self.all_rows.iter_mut().find(|r| r.key == key) {
+            slot.unread = false;
+        }
+        if let Some(slot) = self.rows.iter_mut().find(|r| r.key == key) {
+            slot.unread = false;
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_tray();
+        self.sync_badge();
+
+        match self.store.record_action(
+            key,
+            &ThreadAction::Read { on: true },
+            normie_core::current_epoch_ms(),
+            DELETE_HOLD_MS,
+        ) {
+            Ok(res) => {
+                self.pending_status = self.store.pending_status().unwrap_or_default();
+                if !res.changes.is_empty()
+                    && let Some(req) = &self.replay_requester
+                {
+                    req(account_id);
+                }
+            }
+            Err(err) => {
+                eprintln!("[normie-reader] mark read on open failed for {key}: {err}");
+            }
+        }
+    }
+
     /// Closes the active Reader, returning focus cleanly to Rune's content view.
     pub fn close_reader(&mut self, tx: Option<&mut Tx>) {
         if self.reader.is_none() {
             return;
         }
+        self.reader_more_open = false;
         self.reader_host.resign_focus();
         self.reader_host.clear_loaded();
         self.reader = None;
@@ -59,6 +111,27 @@ impl NormieApp {
         if let Some(tx) = tx {
             tx.blur();
         }
+    }
+
+    /// Opens the mobile Reader `More` action sheet, hiding/resigning `WKWebView` above it.
+    pub fn open_reader_more(&mut self, _tx: Option<&mut Tx>) {
+        if self.reader.is_none() {
+            return;
+        }
+        self.reader_host.resign_focus();
+        self.reader_more_open = true;
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Dismisses the mobile Reader `More` action sheet and restores Reader focus.
+    pub fn close_reader_more(&mut self, tx: Option<&mut Tx>) {
+        if !self.reader_more_open {
+            return;
+        }
+        self.reader_more_open = false;
+        self.version = self.version.wrapping_add(1);
+        self.restore_reader_focus_if_needed(tx);
     }
 
     /// Unlocks remote images for the active `Thread` (`always == false`, `i`) or permanently for
@@ -113,6 +186,17 @@ impl NormieApp {
 
     /// Handles an attachment Open/Save click forwarded from Shadow DOM via `WKScriptMessageHandler`.
     pub fn handle_reader_attachment(&mut self, action: &str, message_id: i64, index: usize) {
+        self.handle_reader_attachment_with_tx(action, message_id, index, None);
+    }
+
+    /// Handles an attachment Open/Save click with an optional Rune [`Tx`] (used on iOS for share sheets).
+    pub fn handle_reader_attachment_with_tx(
+        &mut self,
+        action: &str,
+        message_id: i64,
+        index: usize,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(open) = self.reader.as_mut() else {
             return;
         };
@@ -151,18 +235,57 @@ impl NormieApp {
                 ),
                 Err(err) => format!("Couldn't open \"{display_name}\": {err}"),
             },
-            "save" => match self.attachments.save_attachment(&content) {
-                Ok(Some(dest)) => format!("Saved {}", dest.display()),
-                Ok(None) => {
-                    self.version = self.version.wrapping_add(1);
-                    return;
+            "save" => {
+                if cfg!(target_os = "ios") && self.attachments.uses_system_save_chooser() {
+                    match self.attachments.stage_attachment_file(&content) {
+                        Ok(staged) => {
+                            if let Some(tx) = tx {
+                                let name_for_cb = display_name.clone();
+                                tx.share(
+                                    rune::Share::new().file(&staged).title(&display_name),
+                                    "reader-webview",
+                                    move |app: &mut NormieApp, res, _| {
+                                        if let Some(open) = app.reader.as_mut() {
+                                            open.status_note = Some(match res {
+                                                Ok(Some(_)) => format!("Shared {name_for_cb}"),
+                                                Ok(None) => {
+                                                    format!("Cancelled sharing {name_for_cb}")
+                                                }
+                                                Err(err) => format!(
+                                                    "Couldn't share \"{name_for_cb}\": {err}"
+                                                ),
+                                            });
+                                            app.version = app.version.wrapping_add(1);
+                                        }
+                                    },
+                                );
+                                format!("Sharing {display_name}…")
+                            } else {
+                                match crate::attachments::ios_share_file(&staged) {
+                                    Ok(()) => format!("Shared {display_name}"),
+                                    Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                                }
+                            }
+                        }
+                        Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                    }
+                } else {
+                    match self.attachments.save_attachment(&content) {
+                        Ok(Some(dest)) => format!("Saved {}", dest.display()),
+                        Ok(None) => {
+                            self.version = self.version.wrapping_add(1);
+                            return;
+                        }
+                        Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                    }
                 }
-                Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
-            },
+            }
             _ => return,
         };
 
-        open.status_note = Some(note);
+        if let Some(open) = self.reader.as_mut() {
+            open.status_note = Some(note);
+        }
         self.version = self.version.wrapping_add(1);
     }
 

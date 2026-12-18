@@ -1,0 +1,17 @@
+module NormieCoreBinary {
+    header "normie_ios.h"
+    export *
+    link framework "UIKit"
+    link framework "UniformTypeIdentifiers"
+    link framework "PhotosUI"
+    link framework "QuartzCore"
+    link framework "Metal"
+    link framework "CoreText"
+    link framework "CoreGraphics"
+    link framework "CoreFoundation"
+    link framework "Foundation"
+    link framework "Security"
+    link framework "AVFoundation"
+    link framework "AudioToolbox"
+    link framework "Network"
+}

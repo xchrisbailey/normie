@@ -1,20 +1,30 @@
 use normie_core::credentials::{
-    AccountMigrationOutcome, CredentialStore, InMemoryCredentialStore, account_service_name,
-    load_and_migrate_accounts, migrate_electron_credentials,
+    AccountMigrationOutcome, CredentialStore, CredentialStoreError, InMemoryCredentialStore,
+    StoredCredential, account_service_name, load_and_migrate_accounts,
+    migrate_electron_credentials, reconcile_native_accounts,
 };
 use normie_core::domain::AccountKind;
 use normie_core::safe_storage::{
-    AccountRecord, ELECTRON_SAFE_STORAGE_ACCOUNT, ELECTRON_SAFE_STORAGE_ALT_SERVICE,
-    ELECTRON_SAFE_STORAGE_KEY_ACCOUNT, ELECTRON_SAFE_STORAGE_SERVICE, ElectronAccountStatus,
-    encrypt_v10, read_accounts_file, secret_file_path, secrets_dir, write_accounts_file,
+    AccountRecord, ElectronAccountStatus, read_accounts_file, write_accounts_file,
 };
+#[cfg(not(target_os = "ios"))]
+use normie_core::safe_storage::{
+    ELECTRON_SAFE_STORAGE_ACCOUNT, ELECTRON_SAFE_STORAGE_ALT_SERVICE,
+    ELECTRON_SAFE_STORAGE_KEY_ACCOUNT, ELECTRON_SAFE_STORAGE_SERVICE, encrypt_v10,
+    secret_file_path, secrets_dir,
+};
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "ios"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(not(target_os = "ios"))]
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+#[cfg(not(target_os = "ios"))]
 struct TempDir(PathBuf);
 
+#[cfg(not(target_os = "ios"))]
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -24,12 +34,14 @@ impl TempDir {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn migrates_electron_secrets_to_native_store_and_preserves_bin_files() {
     let dir = TempDir::new("normie-cred-mig");
@@ -119,6 +131,7 @@ fn migrates_electron_secrets_to_native_store_and_preserves_bin_files() {
     );
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn failed_decryption_marks_affected_account_needs_sign_in_without_crashing() {
     let dir = TempDir::new("normie-cred-fail");
@@ -207,6 +220,7 @@ fn failed_decryption_marks_affected_account_needs_sign_in_without_crashing() {
     );
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn missing_or_wrong_master_key_marks_accounts_needs_sign_in_and_skips_fake() {
     let dir = TempDir::new("normie-cred-nokey");
@@ -269,6 +283,7 @@ fn missing_or_wrong_master_key_marks_accounts_needs_sign_in_and_skips_fake() {
     assert!(report2.error_for(gmail_id).is_some());
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn migrates_electron_credentials_with_real_os_crypt_normie_key_account_and_alt_service() {
     let dir = TempDir::new("normie-key");
@@ -336,4 +351,207 @@ fn migrates_electron_credentials_with_real_os_crypt_normie_key_account_and_alt_s
             .unwrap()
             .contains("unexpected Keychain account `other-app`")
     );
+}
+
+#[cfg(target_os = "ios")]
+#[test]
+fn ios_load_and_migrate_accounts_reconciles_without_electron_fallback() {
+    let dir = std::env::temp_dir().join(format!("normie-ios-cred-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let accounts_path = dir.join("accounts.json");
+    let native_id = "gmail:native@example.com";
+    let missing_id = "icloud:missing@icloud.com@imap.mail.me.com";
+    write_accounts_file(
+        &accounts_path,
+        &[
+            AccountRecord {
+                id: native_id.to_string(),
+                kind: AccountKind::Gmail,
+                email: "native@example.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+            AccountRecord {
+                id: missing_id.to_string(),
+                kind: AccountKind::Imap,
+                email: "missing@icloud.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    let store = InMemoryCredentialStore::new();
+    store
+        .write(
+            &account_service_name(native_id),
+            native_id,
+            br#"{"accessToken":"tok","refreshToken":"ref","expiresAt":1800000000000}"#,
+        )
+        .unwrap();
+
+    let (accounts, report) = load_and_migrate_accounts(&dir, &store).unwrap();
+    assert_eq!(report.migrated_count(), 0);
+    assert_eq!(report.needs_sign_in_count(), 1);
+    assert!(report.accounts_updated);
+    assert_eq!(accounts[0].status, ElectronAccountStatus::Ok);
+    assert_eq!(accounts[1].status, ElectronAccountStatus::NeedsSignIn);
+    let persisted = read_accounts_file(&accounts_path).unwrap();
+    assert_eq!(persisted[1].status, ElectronAccountStatus::NeedsSignIn);
+
+    let mut direct = persisted;
+    direct[1].status = ElectronAccountStatus::Ok;
+    let direct_report = migrate_electron_credentials(&dir, &mut direct, &store);
+    assert_eq!(direct_report.migrated_count(), 0);
+    assert_eq!(direct_report.needs_sign_in_count(), 1);
+    assert_eq!(direct[1].status, ElectronAccountStatus::NeedsSignIn);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_native_accounts_skips_electron_fallback_and_preserves_native_credentials() {
+    let native_id = "gmail:native@example.com";
+    let missing_id = "icloud:missing@icloud.com@imap.mail.me.com";
+    let already_needs_id = "gmail:reauth@example.com";
+    let fake_id = "fake:me@example.com";
+
+    let mut accounts = vec![
+        AccountRecord {
+            id: native_id.to_string(),
+            kind: AccountKind::Gmail,
+            email: "native@example.com".to_string(),
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: None,
+        },
+        AccountRecord {
+            id: missing_id.to_string(),
+            kind: AccountKind::Imap,
+            email: "missing@icloud.com".to_string(),
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: None,
+        },
+        AccountRecord {
+            id: already_needs_id.to_string(),
+            kind: AccountKind::Gmail,
+            email: "reauth@example.com".to_string(),
+            status: ElectronAccountStatus::NeedsSignIn,
+            identities: None,
+            settings: None,
+        },
+        AccountRecord {
+            id: fake_id.to_string(),
+            kind: AccountKind::Fake,
+            email: "me@example.com".to_string(),
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: None,
+        },
+    ];
+
+    let store = InMemoryCredentialStore::new();
+    store
+        .write(
+            &account_service_name(native_id),
+            native_id,
+            br#"{"accessToken":"tok","refreshToken":"ref","expiresAt":1800000000000}"#,
+        )
+        .unwrap();
+
+    let report = reconcile_native_accounts(&mut accounts, &store);
+    assert_eq!(report.migrated_count(), 0);
+    assert_eq!(report.needs_sign_in_count(), 2);
+    assert!(report.accounts_updated);
+    assert_eq!(
+        report.entries[0].outcome,
+        AccountMigrationOutcome::AlreadyPresent
+    );
+    assert!(matches!(
+        report.entries[1].outcome,
+        AccountMigrationOutcome::NeedsSignIn { .. }
+    ));
+    assert_eq!(
+        report.entries[2].outcome,
+        AccountMigrationOutcome::AlreadyNeedsSignIn
+    );
+    assert_eq!(
+        report.entries[3].outcome,
+        AccountMigrationOutcome::SkippedFake
+    );
+    assert_eq!(accounts[0].status, ElectronAccountStatus::Ok);
+    assert_eq!(accounts[1].status, ElectronAccountStatus::NeedsSignIn);
+    assert_eq!(accounts[2].status, ElectronAccountStatus::NeedsSignIn);
+    assert_eq!(accounts[3].status, ElectronAccountStatus::Ok);
+}
+
+struct DeniedCredentialStore;
+
+impl CredentialStore for DeniedCredentialStore {
+    fn read(&self, _service: &str) -> Result<Option<StoredCredential>, CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+
+    fn write(
+        &self,
+        _service: &str,
+        _account: &str,
+        _secret: &[u8],
+    ) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+
+    fn delete(&self, _service: &str) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::Denied)
+    }
+}
+
+#[test]
+fn denied_credential_store_skips_account_without_marking_needs_sign_in() {
+    let dir = std::env::temp_dir().join(format!("normie-cred-denied-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let accounts_path = dir.join("accounts.json");
+    let acct_id = "gmail:locked@example.com";
+    write_accounts_file(
+        &accounts_path,
+        &[AccountRecord {
+            id: acct_id.to_string(),
+            kind: AccountKind::Gmail,
+            email: "locked@example.com".to_string(),
+            status: ElectronAccountStatus::Ok,
+            identities: None,
+            settings: None,
+        }],
+    )
+    .unwrap();
+
+    let denied = DeniedCredentialStore;
+    let (loaded, report) = load_and_migrate_accounts(&dir, &denied).unwrap();
+    assert!(!report.accounts_updated);
+    assert_eq!(report.needs_sign_in_count(), 0);
+    assert_eq!(
+        report.entries[0].outcome,
+        AccountMigrationOutcome::TransientlyLocked
+    );
+    assert_eq!(loaded[0].status, ElectronAccountStatus::Ok);
+
+    let persisted = read_accounts_file(&accounts_path).unwrap();
+    assert_eq!(persisted[0].status, ElectronAccountStatus::Ok);
+
+    let mut direct = persisted;
+    let direct_report = reconcile_native_accounts(&mut direct, &denied);
+    assert!(!direct_report.accounts_updated);
+    assert_eq!(direct[0].status, ElectronAccountStatus::Ok);
+    assert_eq!(
+        direct_report.entries[0].outcome,
+        AccountMigrationOutcome::TransientlyLocked
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

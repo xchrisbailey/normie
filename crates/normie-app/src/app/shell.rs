@@ -6,19 +6,57 @@ use super::*;
 impl NormieApp {
     /// Pushes a floating toast notification (status note or rollback error).
     pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) -> u64 {
-        let text = text.into();
+        self.push_toast_inner(kind, text.into(), false, None)
+    }
+
+    /// Pushes a brief floating toast with an `Undo` action button (auto-expires after 5 seconds).
+    pub fn push_undo_toast(&mut self, text: impl Into<String>) -> u64 {
+        self.push_toast_inner(
+            ToastKind::Note,
+            text.into(),
+            true,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+    }
+
+    fn push_toast_inner(
+        &mut self,
+        kind: ToastKind,
+        text: String,
+        can_undo: bool,
+        expires_at: Option<Instant>,
+    ) -> u64 {
         if kind == ToastKind::Note {
             self.toasts.retain(|t| t.kind != ToastKind::Note);
         }
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
-        self.toasts.push(ToastMessage { id, kind, text });
+        self.toasts.push(ToastMessage {
+            id,
+            kind,
+            text,
+            can_undo,
+            expires_at,
+        });
         if self.toasts.len() > 6 {
             let drain = self.toasts.len() - 6;
             self.toasts.drain(..drain);
         }
         self.version = self.version.wrapping_add(1);
         id
+    }
+
+    /// Expires any brief auto-dismissing toasts whose deadline has passed.
+    pub fn poll_toasts(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|t| t.expires_at.is_none_or(|deadline| now < deadline));
+        let changed = self.toasts.len() != before;
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// Dismisses a visible toast notification by `id`.
@@ -32,7 +70,52 @@ impl NormieApp {
         changed
     }
 
+    /// Attaches or replaces the [`BadgeSink`] and synchronizes the app icon unread badge.
+    pub fn set_badge_sink(&mut self, sink: Arc<dyn BadgeSink>) {
+        self.badge_sink = sink;
+        self.last_badge_count = None;
+        self.sync_badge();
+    }
+
+    /// Attaches or replaces the [`ScheduledNotificationSink`] and reconciles pending `Snooze` / `Reminder` alerts.
+    pub fn set_scheduled_notification_sink(&mut self, sink: Arc<dyn ScheduledNotificationSink>) {
+        self.scheduled_notification_sink = sink;
+        let _ = self.reconcile_scheduled_notifications();
+    }
+
+    /// Reconciles the 64 nearest active future `Snooze` and `Reminder` notifications from SQLite.
+    pub fn reconcile_scheduled_notifications(&self) -> usize {
+        self.reconcile_scheduled_notifications_at(normie_core::current_epoch_ms())
+    }
+
+    /// Clock-injected variant of [`NormieApp::reconcile_scheduled_notifications`] for tests.
+    pub fn reconcile_scheduled_notifications_at(&self, now_ms: i64) -> usize {
+        reconcile_scheduled_notifications(
+            &self.store,
+            now_ms,
+            self.scheduled_notification_sink.as_ref(),
+        )
+        .map(|items| items.len())
+        .unwrap_or(0)
+    }
+
+    /// Returns the unread non-snoozed `Thread` count across the `Unified Inbox`.
+    pub fn unread_badge_count(&self) -> usize {
+        unread_badge_count(&self.all_rows)
+    }
+
+    /// Synchronizes the app icon badge count whenever the unread count changes.
+    pub fn sync_badge(&mut self) {
+        let count = u32::try_from(self.unread_badge_count()).unwrap_or(u32::MAX);
+        if self.last_badge_count == Some(count) {
+            return;
+        }
+        self.last_badge_count = Some(count);
+        let _ = self.badge_sink.set_badge(count);
+    }
+
     /// Attaches or replaces the [`TraySink`] and synchronizes the live tray badge and menu.
+    #[cfg(target_os = "macos")]
     pub fn set_tray_sink(&mut self, sink: Arc<dyn TraySink>) {
         self.tray_sink = Some(sink);
         self.last_tray_snapshot = None;
@@ -40,11 +123,13 @@ impl NormieApp {
     }
 
     /// Returns the unread `Thread` count across the `Unified Inbox` shown on the menu-bar badge.
+    #[cfg(target_os = "macos")]
     pub fn tray_unread_count(&self) -> usize {
         tray_unread_count(&self.all_rows)
     }
 
     /// Synchronizes the menu-bar tray title and menu items whenever unread count or update readiness changes.
+    #[cfg(target_os = "macos")]
     pub fn sync_tray(&mut self) {
         let Some(ref sink) = self.tray_sink else {
             return;
@@ -60,6 +145,7 @@ impl NormieApp {
     }
 
     /// Forces a refresh of the menu-bar tray context menu (for example on `TrayEvent::MenuOpened`).
+    #[cfg(target_os = "macos")]
     pub fn refresh_tray_menu(&self) {
         let Some(ref sink) = self.tray_sink else {
             return;
@@ -73,6 +159,7 @@ impl NormieApp {
     pub fn on_window_closed(&mut self) {
         self.window_hidden = true;
         self.reader_host.resign_focus();
+        #[cfg(target_os = "macos")]
         if !rune::quitting()
             && let Some(ref handle) = self.app_handle
         {
@@ -84,6 +171,7 @@ impl NormieApp {
     pub fn reopen_main_window(&mut self, _tx: Option<&mut Tx>) {
         self.window_hidden = false;
         if let Some(ref handle) = self.app_handle {
+            #[cfg(target_os = "macos")]
             handle.set_dock_icon(true);
             handle.open();
         }
@@ -93,6 +181,7 @@ impl NormieApp {
     ///
     /// When `is_packaged` is `true`, if the user has not disabled launch-at-login and the system
     /// login item is not yet registered (`Disabled`), registers it while ignoring benign errors.
+    #[cfg(target_os = "macos")]
     pub fn sync_launch_at_login_on_startup(&mut self, is_packaged: bool) {
         if !is_packaged {
             return;
@@ -115,23 +204,27 @@ impl NormieApp {
     }
 
     /// Toggles launch-at-login registration through the configured [`LoginItemBackend`].
+    #[cfg(target_os = "macos")]
     pub fn toggle_launch_at_login(&mut self) -> bool {
         let target = !self.login_item_status.is_enabled();
         self.set_launch_at_login(target)
     }
 
     /// Sets launch-at-login registration to `enabled` (off the UI thread when `app_handle` is live).
+    #[cfg(target_os = "macos")]
     pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
         self.request_launch_at_login(enabled, false)
     }
 
     /// Toggles launch-at-login from a command, where no Settings row shows the outcome, so a
     /// toast announces it.
+    #[cfg(target_os = "macos")]
     pub fn toggle_launch_at_login_announced(&mut self) -> bool {
         let target = !self.login_item_status.is_enabled();
         self.request_launch_at_login(target, true)
     }
 
+    #[cfg(target_os = "macos")]
     fn request_launch_at_login(&mut self, enabled: bool, announce: bool) -> bool {
         self.login_item_note = None;
         if let Some(handle) = self.app_handle.clone() {
@@ -149,6 +242,7 @@ impl NormieApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn finish_launch_at_login(
         &mut self,
         requested: bool,
@@ -172,6 +266,7 @@ impl NormieApp {
         ok
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn apply_login_item_result(
         &mut self,
         requested: bool,
@@ -196,6 +291,7 @@ impl NormieApp {
     }
 
     /// Opens macOS System Settings -> Login Items when approval is required.
+    #[cfg(target_os = "macos")]
     pub fn open_login_item_settings(&mut self) -> bool {
         if let Some(handle) = self.app_handle.clone() {
             let backend = Arc::clone(&self.login_item_backend);
@@ -229,39 +325,17 @@ impl NormieApp {
 
     /// Clock-injected variant of [`NormieApp::on_arrived_threads`] for deterministic tests.
     pub fn on_arrived_threads_at(&mut self, arrived_keys: &[String], now_ms: i64) -> usize {
-        let mut seen = HashSet::new();
-        let mut emitted = 0usize;
         self.note_mail_check_arrivals(arrived_keys.iter().collect::<HashSet<_>>().len());
-        for key in arrived_keys {
-            if !seen.insert(key.as_str()) {
-                continue;
-            }
-            if let Some(&last_ms) = self.recent_notifications.get(key)
-                && now_ms.saturating_sub(last_ms) < NOTIFY_QUIET_MS
-            {
-                continue;
-            }
-            let row = self
-                .all_rows
-                .iter()
-                .find(|r| r.key == *key)
-                .cloned()
-                .or_else(|| {
-                    parse_thread_key(key)
-                        .and_then(|(acct, tkey)| self.store.thread_row(&acct, &tkey).ok().flatten())
-                });
-            let Some(row) = row else {
-                continue;
-            };
-            if !self.splits.iter().any(|s| s.notify && s.matches(&row)) {
-                continue;
-            }
-            let payload = build_notification_payload(&row);
-            if self.notification_sink.post(&payload) {
-                self.recent_notifications.insert(key.clone(), now_ms);
-                emitted += 1;
-            }
-        }
+        let emitted = notify_arrived_threads(
+            &self.store,
+            &self.splits,
+            Some(&self.all_rows),
+            arrived_keys,
+            &mut self.recent_notifications,
+            now_ms,
+            self.notification_sink.as_ref(),
+        );
+        self.sync_badge();
         emitted
     }
 
@@ -272,6 +346,9 @@ impl NormieApp {
         self.composer = None;
         self.close_overlays(tx.as_deref_mut());
 
+        if !self.all_rows.iter().any(|r| r.key == thread_key) {
+            let _ = self.refresh_inbox();
+        }
         let row = self
             .all_rows
             .iter()
@@ -292,6 +369,7 @@ impl NormieApp {
     }
 
     /// Handles a [`rune::TrayEvent`] delivered from the menu-bar icon.
+    #[cfg(target_os = "macos")]
     pub fn handle_tray_event(&mut self, event: rune::TrayEvent, tx: Option<&mut Tx>) {
         match event {
             rune::TrayEvent::Activate { .. } => {
@@ -324,6 +402,7 @@ impl NormieApp {
     }
 
     /// Applies an [`UpdateState`] transition to UI state and updates the quiet status note.
+    #[cfg(target_os = "macos")]
     pub fn apply_update_state(&mut self, next: UpdateState, explicit: bool) {
         let current_version = self.updater.config().current_version.clone();
         self.update_note = match &next {
@@ -343,6 +422,7 @@ impl NormieApp {
     }
 
     /// Triggers an update check (async via `AppHandle` in GUI runs, synchronous in headless/test runs).
+    #[cfg(target_os = "macos")]
     pub fn check_for_updates(&mut self, _tx: Option<&mut Tx>) {
         if matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
             let current_version = self.updater.config().current_version.clone();
@@ -376,6 +456,7 @@ impl NormieApp {
     }
 
     /// Installs and relaunches when ready, or opens the browser download URL on `ManualDownload`.
+    #[cfg(target_os = "macos")]
     pub fn install_or_download_update(&mut self, tx: Option<&mut Tx>) -> bool {
         match self.update_state.clone() {
             UpdateState::ReadyToRestart { .. } => match self.updater.install_and_relaunch() {
@@ -523,6 +604,7 @@ impl NormieApp {
 
     /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
     /// Returns `true` if UI-visible state changed.
+    #[cfg(target_os = "macos")]
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
         let mut changed = false;
         let mut appearance_or_theme_changed = false;

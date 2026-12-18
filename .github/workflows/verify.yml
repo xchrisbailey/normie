@@ -20,10 +20,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: aarch64-apple-ios-sim
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check --target aarch64-apple-ios-sim -p normie-core -p normie-sync
+      - run: cargo check --target aarch64-apple-ios-sim -p normie-app --lib
+      - run: cargo check --target aarch64-apple-ios-sim -p normie-ios
       - run: cargo test --workspace
       - run: cargo run -p normie-app -- --smoke
       - run: cargo run --release -p normie-bench -- --smoke
+      - run: ./scripts/ios-build-xcframework.sh --target sim --debug
+      - run: xcodebuild build -project ios/Normie/Normie.xcodeproj -scheme Normie -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO

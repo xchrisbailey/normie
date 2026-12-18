@@ -54,6 +54,47 @@ pub struct DraftSyncOutcome {
     pub deleted: usize,
 }
 
+/// Summary returned by [`SyncEngine::sync_inbox_delta`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InboxDeltaOutcome {
+    pub new_mail: usize,
+    pub arrived_threads: Vec<String>,
+    pub canceled: bool,
+}
+
+async fn wait_cancelled(cancel: &watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    let mut rx = cancel.clone();
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn run_cancellable<T>(
+    cancel: Option<&watch::Receiver<bool>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(cancel) = cancel else {
+        return Some(fut.await);
+    };
+    if *cancel.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => None,
+        res = fut => Some(res),
+    }
+}
+
+fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
+    cancel.is_some_and(|c| *c.borrow())
+}
+
 /// Callback invoked when an `Account`'s sync status changes.
 pub type StatusCallback = Arc<dyn Fn(&str, AccountSyncStatus) + Send + Sync>;
 /// Callback invoked when synced changes alter the `Unified Inbox`.
@@ -218,21 +259,33 @@ impl SyncEngine {
         }
     }
 
-    async fn ensure_mailbox(&self, path: &str) -> Result<(), SyncError> {
+    async fn ensure_mailbox_cancellable(
+        &self,
+        path: &str,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<bool, SyncError> {
+        if is_canceled(cancel) {
+            return Ok(false);
+        }
         let exists = {
             let meta = self.state.lock().await;
             meta.mailboxes.iter().any(|m| m.path == path)
         };
         if exists {
-            return Ok(());
+            return Ok(true);
         }
-        let (mut boxes, caps) = {
+        let Some(res) = run_cancellable(cancel, async {
             let mut prov = self.provider.lock().await;
             prov.create_mailbox(path).await?;
             let boxes = prov.list_mailboxes().await?;
             let caps = prov.caps();
-            (boxes, caps)
+            Ok::<_, SyncError>((boxes, caps))
+        })
+        .await
+        else {
+            return Ok(false);
         };
+        let (mut boxes, caps) = res?;
         if !caps.labels {
             if path.eq_ignore_ascii_case("Archive")
                 && !boxes.iter().any(|m| m.role == Some(MailboxRole::Archive))
@@ -250,7 +303,7 @@ impl SyncEngine {
             .set_mailboxes(&self.cfg.account_id, &boxes)
             .map_err(|e| SyncError::Other(e.to_string()))?;
         self.state.lock().await.mailboxes = boxes;
-        Ok(())
+        Ok(true)
     }
 
     /// Replays queued `pending_changes` to `MailProvider` using the current wall clock.
@@ -261,9 +314,23 @@ impl SyncEngine {
     /// Replays queued `pending_changes` ready at `now_ms`, retrying transient failures and rolling
     /// back permanently rejected edits (`attempts >= MAX_REJECTIONS`).
     pub async fn replay_at(&self, now_ms: i64) -> Result<ReplayOutcome, SyncError> {
+        let (outcome, _) = self.replay_at_inner(now_ms, None).await?;
+        Ok(outcome)
+    }
+
+    async fn replay_at_inner(
+        &self,
+        now_ms: i64,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<(ReplayOutcome, bool), SyncError> {
         let mut outcome = ReplayOutcome::default();
+        let mut canceled = false;
 
         loop {
+            if is_canceled(cancel) {
+                canceled = true;
+                break;
+            }
             let pending = self
                 .store
                 .pending_changes(&self.cfg.account_id, now_ms)
@@ -274,18 +341,34 @@ impl SyncEngine {
 
             let mut replay_again = false;
             for change in pending {
+                if is_canceled(cancel) {
+                    canceled = true;
+                    break;
+                }
                 let res: Result<Option<ChangeResult>, SyncError> =
                     if let Some(dest) = change.edit.move_to.as_deref() {
-                        match self.ensure_mailbox(dest).await {
-                            Ok(()) => {
-                                let mut prov = self.provider.lock().await;
-                                prov.move_messages(&change.mailbox, &change.uids, dest)
-                                    .await
-                                    .map(|moved_uids| {
-                                        Some(ChangeResult {
-                                            moved_uids: Some(moved_uids),
+                        match self.ensure_mailbox_cancellable(dest, cancel).await {
+                            Ok(false) => {
+                                canceled = true;
+                                break;
+                            }
+                            Ok(true) => {
+                                let Some(move_res) = run_cancellable(cancel, async {
+                                    let mut prov = self.provider.lock().await;
+                                    prov.move_messages(&change.mailbox, &change.uids, dest)
+                                        .await
+                                        .map(|moved_uids| {
+                                            Some(ChangeResult {
+                                                moved_uids: Some(moved_uids),
+                                            })
                                         })
-                                    })
+                                })
+                                .await
+                                else {
+                                    canceled = true;
+                                    break;
+                                };
+                                move_res
                             }
                             Err(err) => Err(err),
                         }
@@ -293,21 +376,39 @@ impl SyncEngine {
                         let mut ensure_err = None;
                         if let Some(labels) = change.edit.add_labels.as_deref() {
                             for label in labels {
-                                if !label.starts_with('\\')
-                                    && let Err(err) = self.ensure_mailbox(label).await
-                                {
-                                    ensure_err = Some(err);
-                                    break;
+                                if !label.starts_with('\\') {
+                                    match self.ensure_mailbox_cancellable(label, cancel).await {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            canceled = true;
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            ensure_err = Some(err);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        if canceled {
+                            break;
                         }
                         if let Some(err) = ensure_err {
                             Err(err)
                         } else {
-                            let mut prov = self.provider.lock().await;
-                            prov.edit(&change.mailbox, &change.uids, &change.edit)
-                                .await
-                                .map(|()| None)
+                            let Some(edit_res) = run_cancellable(cancel, async {
+                                let mut prov = self.provider.lock().await;
+                                prov.edit(&change.mailbox, &change.uids, &change.edit)
+                                    .await
+                                    .map(|()| None)
+                            })
+                            .await
+                            else {
+                                canceled = true;
+                                break;
+                            };
+                            edit_res
                         }
                     };
 
@@ -358,7 +459,7 @@ impl SyncEngine {
                 }
             }
 
-            if outcome.had_transient_failure || outcome.had_rejection || !replay_again {
+            if canceled || outcome.had_transient_failure || outcome.had_rejection || !replay_again {
                 break;
             }
         }
@@ -368,7 +469,7 @@ impl SyncEngine {
             .next_send_at(&self.cfg.account_id)
             .map_err(|e| SyncError::Other(e.to_string()))?;
         self.emit_pending_changed();
-        Ok(outcome)
+        Ok((outcome, canceled))
     }
 
     /// Returns the mailboxes kept in sync for this `Account`.
@@ -490,15 +591,25 @@ impl SyncEngine {
     /// Connects the provider, records the `Account`, identities, and mailboxes in SQLite,
     /// and selects the primary mailbox (`All Mail` on Gmail, `Inbox` elsewhere).
     pub async fn start(&self) -> Result<(), SyncError> {
+        let _ = self.start_inner(None).await?;
+        Ok(())
+    }
+
+    async fn start_inner(&self, cancel: Option<&watch::Receiver<bool>>) -> Result<bool, SyncError> {
         self.emit_status(AccountSyncStatus::Syncing);
-        let result: Result<(), SyncError> = async {
-            let (caps, boxes) = {
+        let result: Result<bool, SyncError> = async {
+            let Some(conn_res) = run_cancellable(cancel, async {
                 let mut prov = self.provider.lock().await;
                 prov.connect().await?;
                 let caps = prov.caps();
                 let boxes = prov.list_mailboxes().await?;
-                (caps, boxes)
+                Ok::<_, SyncError>((caps, boxes))
+            })
+            .await
+            else {
+                return Ok(true);
             };
+            let (caps, boxes) = conn_res?;
 
             self.store
                 .upsert_account(&self.cfg.account_id, self.cfg.kind, &self.cfg.email)
@@ -543,14 +654,14 @@ impl SyncEngine {
             meta.primary = Some(primary);
             meta.inbox = inbox;
             meta.started = true;
-            Ok(())
+            Ok(false)
         }
         .await;
 
         match result {
-            Ok(()) => {
+            Ok(canceled) => {
                 self.emit_status(AccountSyncStatus::Idle);
-                Ok(())
+                Ok(canceled)
             }
             Err(err) => {
                 self.emit_status(AccountSyncStatus::Error(err.to_string()));
@@ -583,6 +694,95 @@ impl SyncEngine {
                 Err(err)
             }
         }
+    }
+
+    /// Runs an Inbox-first, header-only, cancellation-aware one-shot refresh pass:
+    /// 1. Connects/discovers mailboxes if not yet started.
+    /// 2. Replays queued `pending_changes`.
+    /// 3. Syncs Inbox headers (`CONDSTORE` / UID delta) without syncing secondary Labels or bodies.
+    ///
+    /// Stops promptly when `cancel` becomes `true`, preserving any partial progress already
+    /// committed to SQLite and resetting `started` if a network command was aborted mid-stream.
+    pub async fn sync_inbox_delta(
+        &self,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<InboxDeltaOutcome, SyncError> {
+        if *cancel.borrow() {
+            return Ok(InboxDeltaOutcome {
+                canceled: true,
+                ..Default::default()
+            });
+        }
+        if !self.state.lock().await.started {
+            let canceled = self.start_inner(Some(cancel)).await?;
+            if canceled {
+                return Ok(InboxDeltaOutcome {
+                    canceled: true,
+                    ..Default::default()
+                });
+            }
+        }
+
+        self.emit_status(AccountSyncStatus::Syncing);
+        let res: Result<InboxDeltaOutcome, SyncError> = async {
+            let (replay_out, replay_canceled) = self
+                .replay_at_inner(current_epoch_ms(), Some(cancel))
+                .await?;
+            if replay_canceled || *cancel.borrow() {
+                if replay_canceled {
+                    self.state.lock().await.started = false;
+                }
+                return Ok(InboxDeltaOutcome {
+                    canceled: true,
+                    ..Default::default()
+                });
+            }
+            if replay_out.had_transient_failure {
+                return Err(SyncError::Other(
+                    "transient error while replaying pending changes".to_string(),
+                ));
+            }
+
+            let primary_path = {
+                let meta = self.state.lock().await;
+                meta.primary
+                    .as_ref()
+                    .or(meta.inbox.as_ref())
+                    .map(|m| m.path.clone())
+            };
+            let Some(mailbox) = primary_path else {
+                return Ok(InboxDeltaOutcome::default());
+            };
+            let (new_mail, arrived_threads, headers_canceled) =
+                self.sync_headers_inner(&mailbox, Some(cancel)).await?;
+            if headers_canceled {
+                self.state.lock().await.started = false;
+            }
+            Ok(InboxDeltaOutcome {
+                new_mail,
+                arrived_threads,
+                canceled: headers_canceled,
+            })
+        }
+        .await;
+
+        match res {
+            Ok(outcome) => {
+                self.emit_status(AccountSyncStatus::Idle);
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Closes the underlying provider connection (bounded briefly so canceled sessions drop cleanly).
+    pub async fn close(&self) {
+        self.state.lock().await.started = false;
+        let mut prov = self.provider.lock().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), prov.close()).await;
     }
 
     async fn ensure_started(&self) -> Result<(), SyncError> {
@@ -675,13 +875,25 @@ impl SyncEngine {
     }
 
     async fn sync_headers(&self, mailbox: &str) -> Result<usize, SyncError> {
+        let (new_mail, _, _) = self.sync_headers_inner(mailbox, None).await?;
+        Ok(new_mail)
+    }
+
+    async fn sync_headers_inner(
+        &self,
+        mailbox: &str,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<(usize, Vec<String>, bool), SyncError> {
+        if is_canceled(cancel) {
+            return Ok((0, Vec::new(), true));
+        }
         let window_start = self.window_start_ms();
         let since = self
             .store
             .mailbox_state(&self.cfg.account_id, mailbox)
             .map_err(|e| SyncError::Other(e.to_string()))?;
 
-        let (cs, caps, server_uids_for_diff) = {
+        let Some(net_res) = run_cancellable(cancel, async {
             let mut prov = self.provider.lock().await;
             let caps = prov.caps();
             let cs = prov
@@ -692,8 +904,13 @@ impl SyncEngine {
             } else {
                 None
             };
-            (cs, caps, server_uids)
+            Ok::<_, SyncError>((cs, caps, server_uids))
+        })
+        .await
+        else {
+            return Ok((0, Vec::new(), true));
         };
+        let (cs, caps, server_uids_for_diff) = net_res?;
 
         let inbox_path = {
             let meta = self.state.lock().await;
@@ -785,12 +1002,12 @@ impl SyncEngine {
             self.emit_inbox_changed();
         }
         if !arrived_threads.is_empty() {
-            (self.observer.on_arrived_threads)(arrived_threads);
+            (self.observer.on_arrived_threads)(arrived_threads.clone());
         }
         if any_replay_needed {
             self.emit_pending_changed();
         }
-        Ok(new_mail)
+        Ok((new_mail, arrived_threads, false))
     }
 
     async fn sync_bodies(&self, mailbox: &str) -> Result<(), SyncError> {
@@ -842,7 +1059,7 @@ impl SyncEngine {
         }
     }
 
-    async fn reconnect(&self, cancel: &watch::Receiver<bool>) {
+    async fn reconnect(&self, cancel: &watch::Receiver<bool>) -> bool {
         let mut attempt = 0u32;
         while !*cancel.borrow() {
             let res = {
@@ -851,9 +1068,13 @@ impl SyncEngine {
                 prov.connect().await
             };
             match res {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(err) => {
+                    let sign_in_required = err.is_sign_in_required();
                     self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                    if sign_in_required {
+                        return false;
+                    }
                     let shift = attempt.min(6);
                     attempt = attempt.saturating_add(1);
                     let delay = self
@@ -865,11 +1086,13 @@ impl SyncEngine {
                 }
             }
         }
+        false
     }
 
     /// Spawns the background Tokio sync + `IDLE` + replay watch loop for this `Account`.
     pub fn spawn_live(self: Arc<Self>) -> SyncEngineHandle {
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let task_stop_tx = stop_tx.clone();
         let wake = Arc::new(Notify::new());
         let wake_replay = Arc::new(Notify::new());
         let wake_drafts = Arc::new(Notify::new());
@@ -888,9 +1111,19 @@ impl SyncEngine {
                 if started {
                     break;
                 }
-                if engine.start().await.is_ok() {
-                    let _ = engine.sync_once().await;
-                    break;
+                match engine.start().await {
+                    Ok(()) => {
+                        if let Err(err) = engine.sync_once().await
+                            && err.is_sign_in_required()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(err) if err.is_sign_in_required() => {
+                        return;
+                    }
+                    Err(_) => {}
                 }
                 tokio::select! {
                     res = stop_rx.changed() => {
@@ -927,9 +1160,15 @@ impl SyncEngine {
                     if *idle_cancel.borrow() {
                         break;
                     }
-                    if res.is_ok() {
-                        attempt = 0;
-                        continue;
+                    match res {
+                        Ok(()) => {
+                            attempt = 0;
+                            continue;
+                        }
+                        Err(err) if err.is_sign_in_required() => {
+                            break;
+                        }
+                        Err(_) => {}
                     }
                     let shift = attempt.min(6);
                     attempt = attempt.saturating_add(1);
@@ -1003,33 +1242,39 @@ impl SyncEngine {
                         // Debounce bursts of IDLE notifications into one sync pass.
                         tokio::time::sleep(engine.cfg.debounce).await;
                         while ev_rx.try_recv().is_ok() {}
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                     _ = wake_loop.notified() => {
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                     _ = wake_replay_loop.notified() => {
-                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
+                        if !run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await {
+                            let _ = task_stop_tx.send(true);
+                            break;
+                        }
                     }
                     _ = wake_drafts_loop.notified() => {
                         drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.draft_debounce);
                     }
                     _ = sleep_until_drafts => {
                         drafts_deadline = None;
-                        if engine.sync_drafts().await.is_err() && !*stop_rx.borrow() {
-                            engine.reconnect(&stop_rx).await;
+                        if let Err(err) = engine.sync_drafts().await
+                            && !*stop_rx.borrow()
+                        {
+                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
                             if engine.sync_drafts().await.is_err() {
                                 drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.backoff_base);
                             }
@@ -1037,12 +1282,14 @@ impl SyncEngine {
                     }
                     _ = sleep_until_replay => {
                         replay_deadline = None;
-                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
+                        if !run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await {
+                            let _ = task_stop_tx.send(true);
+                            break;
+                        }
                     }
                     _ = poll_interval.tick() => {
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if !sync_once_with_reconnect(&engine, &stop_rx, &task_stop_tx).await {
+                            break;
                         }
                         let _ = engine.sync_drafts().await;
                         if replay_deadline.is_none() {
@@ -1067,12 +1314,32 @@ impl SyncEngine {
     }
 }
 
+async fn sync_once_with_reconnect(
+    engine: &SyncEngine,
+    stop_rx: &watch::Receiver<bool>,
+    task_stop_tx: &watch::Sender<bool>,
+) -> bool {
+    if let Err(err) = engine.sync_once().await {
+        if err.is_sign_in_required() || !engine.reconnect(stop_rx).await {
+            let _ = task_stop_tx.send(true);
+            return false;
+        }
+        if let Err(err2) = engine.sync_once().await
+            && err2.is_sign_in_required()
+        {
+            let _ = task_stop_tx.send(true);
+            return false;
+        }
+    }
+    true
+}
+
 async fn run_replay_step(
     engine: &SyncEngine,
     stop_rx: &watch::Receiver<bool>,
     replay_failures: &mut u32,
     replay_deadline: &mut Option<tokio::time::Instant>,
-) {
+) -> bool {
     match engine.replay().await {
         Ok(out) if !out.had_transient_failure && !out.had_rejection => {
             *replay_failures = 0;
@@ -1080,10 +1347,11 @@ async fn run_replay_step(
                 let wait_ms = (send_at - current_epoch_ms()).max(0) as u64;
                 tokio::time::Instant::now() + Duration::from_millis(wait_ms)
             });
+            true
         }
         Ok(out) => {
-            if out.had_transient_failure && !*stop_rx.borrow() {
-                engine.reconnect(stop_rx).await;
+            if out.had_transient_failure && !*stop_rx.borrow() && !engine.reconnect(stop_rx).await {
+                return false;
             }
             let has_pending = engine
                 .store
@@ -1106,10 +1374,14 @@ async fn run_replay_step(
                     tokio::time::Instant::now() + Duration::from_millis(wait_ms)
                 });
             }
+            true
         }
-        Err(_) => {
-            if !*stop_rx.borrow() {
-                engine.reconnect(stop_rx).await;
+        Err(err) => {
+            if err.is_sign_in_required() {
+                return false;
+            }
+            if !*stop_rx.borrow() && !engine.reconnect(stop_rx).await {
+                return false;
             }
             let shift = (*replay_failures).min(6);
             *replay_failures = replay_failures.saturating_add(1);
@@ -1119,6 +1391,7 @@ async fn run_replay_step(
                 .saturating_mul(1u32 << shift)
                 .min(Duration::from_secs(60));
             *replay_deadline = Some(tokio::time::Instant::now() + delay);
+            true
         }
     }
 }

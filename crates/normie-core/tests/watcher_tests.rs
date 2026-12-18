@@ -1,3 +1,5 @@
+#![cfg(not(target_os = "ios"))]
+
 use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

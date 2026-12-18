@@ -1,46 +1,65 @@
 //! Chromium/Electron macOS `safeStorage` v10 decryption and `accounts.json` / `secrets/` helpers.
 
 use crate::domain::{Account, AccountId, AccountKind, AccountStatus, Identity};
+#[cfg(not(target_os = "ios"))]
 use aes::Aes128;
+#[cfg(not(target_os = "ios"))]
 use base64::Engine as _;
+#[cfg(not(target_os = "ios"))]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(not(target_os = "ios"))]
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+#[cfg(not(target_os = "ios"))]
 use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "ios"))]
 use sha1::Sha1;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+#[cfg(not(target_os = "ios"))]
 use zeroize::Zeroizing;
 
+#[cfg(not(target_os = "ios"))]
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
+#[cfg(not(target_os = "ios"))]
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 
 /// macOS `login.keychain-db` service name used by Electron `safeStorage` for Normie.
+#[cfg(not(target_os = "ios"))]
 pub const ELECTRON_SAFE_STORAGE_SERVICE: &str = "normie Safe Storage";
 /// Packaged-product variant of the macOS `safeStorage` service name.
+#[cfg(not(target_os = "ios"))]
 pub const ELECTRON_SAFE_STORAGE_ALT_SERVICE: &str = "Normie Safe Storage";
 /// Legacy/short macOS `login.keychain-db` account name for Normie `safeStorage`.
+#[cfg(not(target_os = "ios"))]
 pub const ELECTRON_SAFE_STORAGE_ACCOUNT: &str = "normie";
 /// Standard Chromium/Electron `os_crypt` macOS Keychain account name (`<app> Key`).
+#[cfg(not(target_os = "ios"))]
 pub const ELECTRON_SAFE_STORAGE_KEY_ACCOUNT: &str = "normie Key";
 
 /// Returns whether `account` matches Electron's `os_crypt` Keychain account name on macOS
 /// (`"normie Key"`, `"Normie Key"`, or `"normie"`).
+#[cfg(not(target_os = "ios"))]
 pub fn is_valid_electron_safe_storage_account(account: &str) -> bool {
     let trimmed = account.trim();
     trimmed.eq_ignore_ascii_case(ELECTRON_SAFE_STORAGE_KEY_ACCOUNT)
         || trimmed.eq_ignore_ascii_case(ELECTRON_SAFE_STORAGE_ACCOUNT)
 }
 /// Ciphertext version prefix produced by Chromium/Electron `os_crypt` on macOS.
+#[cfg(not(target_os = "ios"))]
 pub const V10_PREFIX: &[u8] = b"v10";
 /// Fixed PBKDF2 salt used by Chromium `os_crypt` on macOS.
+#[cfg(not(target_os = "ios"))]
 pub const V10_SALT: &[u8] = b"saltysalt";
 /// Fixed PBKDF2 iteration count used by Chromium `os_crypt` on macOS.
+#[cfg(not(target_os = "ios"))]
 pub const V10_ITERATIONS: u32 = 1003;
 /// Fixed AES-128-CBC IV (`0x20` * 16) used by Chromium `os_crypt` on macOS.
+#[cfg(not(target_os = "ios"))]
 pub const V10_IV: [u8; 16] = [0x20; 16];
 /// Derived AES-128 key length in bytes.
+#[cfg(not(target_os = "ios"))]
 pub const V10_KEY_LEN: usize = 16;
 
 /// Errors returned while decrypting Electron `safeStorage` blobs or reading `accounts.json`.
@@ -169,6 +188,7 @@ impl fmt::Debug for AccountSecretPayload {
 }
 
 /// Derives the 16-byte AES-128 key from the Keychain password using `PBKDF2-HMAC-SHA1`.
+#[cfg(not(target_os = "ios"))]
 pub fn derive_v10_key(password: &[u8]) -> Zeroizing<[u8; V10_KEY_LEN]> {
     let mut key = Zeroizing::new([0u8; V10_KEY_LEN]);
     pbkdf2_hmac::<Sha1>(password, V10_SALT, V10_ITERATIONS, &mut *key);
@@ -176,6 +196,7 @@ pub fn derive_v10_key(password: &[u8]) -> Zeroizing<[u8; V10_KEY_LEN]> {
 }
 
 /// Encrypts `plaintext` in Electron/Chromium `v10` format (`"v10" || AES-128-CBC-PKCS7(plaintext)`).
+#[cfg(not(target_os = "ios"))]
 pub fn encrypt_v10(password: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let key = derive_v10_key(password);
     let block_size = 16;
@@ -193,6 +214,7 @@ pub fn encrypt_v10(password: &[u8], plaintext: &[u8]) -> Vec<u8> {
 }
 
 /// Decrypts an Electron/Chromium `v10` ciphertext blob into plaintext bytes.
+#[cfg(not(target_os = "ios"))]
 pub fn decrypt_v10(
     password: &[u8],
     ciphertext: &[u8],
@@ -214,6 +236,7 @@ pub fn decrypt_v10(
 }
 
 /// Decrypts an Electron/Chromium `v10` ciphertext blob into a UTF-8 string.
+#[cfg(not(target_os = "ios"))]
 pub fn decrypt_v10_string(
     password: &[u8],
     ciphertext: &[u8],
@@ -227,11 +250,13 @@ pub fn decrypt_v10_string(
 }
 
 /// Resolves `<user_data_dir>/secrets`.
+#[cfg(not(target_os = "ios"))]
 pub fn secrets_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("secrets")
 }
 
 /// Resolves `<secrets_dir>/<base64url(account_id)>.bin` without padding.
+#[cfg(not(target_os = "ios"))]
 pub fn secret_file_path(secrets_dir: &Path, account_id: &str) -> PathBuf {
     let encoded = URL_SAFE_NO_PAD.encode(account_id.as_bytes());
     secrets_dir.join(format!("{encoded}.bin"))

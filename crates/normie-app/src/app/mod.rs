@@ -11,24 +11,42 @@ mod reader;
 mod shell;
 mod triage;
 
-pub use accounts::{AccountTaskEvent, MailCheck, MailCheckOutcome, ServerSearchCallback};
+use accounts::PendingExternalOAuth;
+pub use accounts::{
+    AccountTaskEvent, ExternalOAuthStarter, MailCheck, MailCheckOutcome, ServerSearchCallback,
+};
+pub use composer::has_pending_immediate_outbox_items;
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
-pub use triage::{ReplayRequester, SyncRequester, UndoEntry};
+pub use inbox::{PULL_REFRESH_THRESHOLD, PullRefreshState};
+pub use triage::{
+    ReplayRequester, RowSwipeState, SWIPE_DONE_THRESHOLD, SWIPE_LEFT_TRAY_W,
+    SWIPE_REVEAL_THRESHOLD, SWIPE_SNOOZE_FULL_THRESHOLD, SyncRequester, UndoEntry,
+};
+
+/// Callback invoked when the 5-second Undo Send (`Outbox`) background grace period starts (`true`)
+/// or completes/cancels (`false`).
+pub type OutboxBgTaskHandler = Arc<dyn Fn(bool) + Send + Sync>;
 
 use crate::attachments::{
     AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
     load_attachment_payload, safe_filename,
 };
+#[cfg(target_os = "macos")]
+use crate::commands::sync_native_menu;
 use crate::commands::{
-    active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
-    token_of_key_event,
+    active_context as resolve_active_context, color_scheme_of, dispatch_command, token_of_key_event,
 };
 use crate::reader::{OpenReader, ReaderHost};
 use crate::shell::{
-    LoginItemBackend, NOTIFY_QUIET_MS, NotificationSink, RuneLoginItemBackend,
-    RuneNotificationSink, TraySink, build_notification_payload, build_tray_menu, format_tray_title,
+    BadgeSink, NoopScheduledNotificationSink, NotificationSink, RuneBadgeSink,
+    RuneNotificationSink, ScheduledNotificationSink, notify_arrived_threads,
+    reconcile_scheduled_notifications, unread_badge_count,
+};
+#[cfg(target_os = "macos")]
+use crate::shell::{
+    LoginItemBackend, RuneLoginItemBackend, TraySink, build_tray_menu, format_tray_title,
     tray_unread_count,
 };
 use crate::ui::add_account::{AddAccountMode, AddAccountState};
@@ -43,15 +61,16 @@ use crate::ui::{
     inbox as inbox_ui, key_help, reader as reader_ui, toasts,
     when_picker::{self, WhenPickerMode, WhenPickerState},
 };
+#[cfg(target_os = "macos")]
 use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
 use normie_core::config::{
     Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
-    Account, AccountId, AccountKind, AccountStatus, Address, DraftSummary, Identity, OutboxItem,
-    OutboxState, PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
-    parse_thread_key,
+    Account, AccountId, AccountKind, AccountStatus, Address, AttachmentPayload, DraftSummary,
+    Identity, OutboxItem, OutboxState, PendingStatus, ThreadAction, ThreadRow, generate_message_id,
+    parse_addresses, parse_thread_key,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
@@ -74,19 +93,21 @@ use normie_core::store::{DELETE_HOLD_MS, Store, StoreError};
 use normie_core::themes::{
     ActiveTheme, DEFAULT_THEME, ThemeChoice, ThemeList, ThemeStore, ThemeType,
 };
+#[cfg(target_os = "macos")]
 use normie_core::watcher::WatchEvent;
 use normie_sync::accounts::{
     AccountManager, AccountSetupError, AccountVerifier, LiveAccountVerifier, account_id_for_gmail,
     account_id_for_password, validate_password_account,
 };
 use normie_sync::oauth::{
-    GoogleClientConfig, LoopbackAuthSession, exchange_code, fetch_gmail_address, generate_pkce,
-    generate_state,
+    GoogleClientConfig, LoopbackAuthSession, build_authorization_url, exchange_code,
+    fetch_gmail_address, generate_pkce, generate_state, parse_callback_url,
 };
 use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
     AccountSyncStatus, ChangeRollbackNotice, SyncEngineConfig, SyncObserver,
 };
+#[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx, WakeKey};
 use serde_json::Value;
@@ -139,9 +160,12 @@ pub struct NormieApp {
     pub account_manager: Option<AccountManager>,
     pub account_verifier: Arc<dyn AccountVerifier>,
     pub google_client_override: Option<GoogleClientConfig>,
+    pub external_oauth_starter: Option<ExternalOAuthStarter>,
+    pending_external_oauth: Option<PendingExternalOAuth>,
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
     pub sync_states: BTreeMap<AccountId, AccountSyncStatus>,
+    pub network_offline: bool,
     pub pending_status: PendingStatus,
     pub toasts: Vec<ToastMessage>,
     pub next_toast_id: u64,
@@ -149,6 +173,8 @@ pub struct NormieApp {
     pub replay_requester: Option<ReplayRequester>,
     pub sync_requester: Option<SyncRequester>,
     pub mail_check: MailCheck,
+    pub pull_refresh: PullRefreshState,
+    pub row_swipe: RowSwipeState,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub add_account: AddAccountState,
     pub removing_account_id: Option<AccountId>,
@@ -196,6 +222,7 @@ pub struct NormieApp {
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
+    pub reader_more_open: bool,
     pub composer: Option<ComposerState>,
     pub when_picker: WhenPickerState,
     pub drafts: Vec<DraftSummary>,
@@ -206,20 +233,33 @@ pub struct NormieApp {
     pub outbox_clock_ms: i64,
     pub outbox_seq: u64,
     pub outbox_notifier: Option<Arc<Notify>>,
+    pub outbox_bg_task_handler: Option<OutboxBgTaskHandler>,
     pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    #[cfg(target_os = "macos")]
     pub tray_sink: Option<Arc<dyn TraySink>>,
+    #[cfg(target_os = "macos")]
     last_tray_snapshot: Option<(usize, bool)>,
     pub notification_sink: Arc<dyn NotificationSink>,
+    pub badge_sink: Arc<dyn BadgeSink>,
+    pub scheduled_notification_sink: Arc<dyn ScheduledNotificationSink>,
+    last_badge_count: Option<u32>,
     recent_notifications: HashMap<String, i64>,
+    #[cfg(target_os = "macos")]
     pub login_item_backend: Arc<dyn LoginItemBackend>,
+    #[cfg(target_os = "macos")]
     pub login_item_status: LoginItemStatus,
+    #[cfg(target_os = "macos")]
     pub login_item_note: Option<String>,
     pub launch_at_login: Option<bool>,
     pub window_hidden: bool,
+    #[cfg(target_os = "macos")]
     pub updater: Updater,
+    #[cfg(target_os = "macos")]
     pub update_state: UpdateState,
+    #[cfg(target_os = "macos")]
     pub update_note: Option<String>,
+    #[cfg(target_os = "macos")]
     pub update_history: Vec<UpdateState>,
     pub last_opened_url: Option<String>,
     started_at: Instant,
@@ -230,11 +270,27 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.handle_key(ev, Some(tx))
 }
 
+/// Flushes any dirty Composer draft to SQLite when Rune rests or enters background.
+pub fn on_rest(state: &mut NormieApp, _tx: &mut Tx) -> bool {
+    let _ = state.flush_composer_draft();
+    false
+}
+
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
+    let pull_changed = state.poll_pull_refresh(tx);
     let outbox_changed = state.poll_outbox_clock(tx);
     let draft_changed = state.poll_draft_autosave(tx);
     let mail_check_changed = state.poll_mail_check(tx);
-    outbox_changed || draft_changed || mail_check_changed
+    let toast_changed = state.poll_toasts();
+    let reader_attach_ready = state.reader.is_some()
+        && !state.has_modal_overlay()
+        && state.reader_host.needs_window_attach_sync();
+    pull_changed
+        || outbox_changed
+        || draft_changed
+        || mail_check_changed
+        || toast_changed
+        || reader_attach_ready
 }
 
 /// Top-level view builder passed to [`AppSpec`].
@@ -244,32 +300,38 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let palette = state.active_palette(system_dark);
     let titlebar_inset = cx.titlebar_inset();
     if state.settings_open {
-        return settings::view(state, palette, system_dark, titlebar_inset);
+        return settings::view(state, cx, palette, system_dark, titlebar_inset);
     }
     let mut root = if let Some(open) = &state.reader {
-        reader_ui::view(state, open, palette, titlebar_inset)
+        reader_ui::view(state, cx, open, palette, titlebar_inset)
     } else {
         let mut inbox_el = inbox_ui::view(state, cx, palette);
-        if let Some(toast_el) = toasts::view(state, palette) {
+        if let Some(toast_el) = toasts::view(state, cx, palette) {
             inbox_el = inbox_el.child(toast_el);
         }
         inbox_el
     };
     if let Some(composer) = &state.composer {
-        root = root.child(composer_ui::view(state, composer, palette));
-    } else if let Some(toast) = composer_ui::outbox_toast_view(state, palette) {
+        root = root.child(composer_ui::view(state, cx, composer, palette));
+    } else if let Some(toast) = composer_ui::outbox_toast_view(state, cx, palette) {
         root = root.child(toast);
     }
-    if state.when_picker.open {
-        root = root.child(when_picker::view(state, palette));
+    if state.add_account.open {
+        root = root.child(crate::ui::add_account::view(state, cx, palette));
+    } else if state.when_picker.open {
+        root = root.child(when_picker::view(state, cx, palette));
     } else if state.palette.open {
         root = root.child(palette::view(state, palette));
     } else if state.label_picker.open {
-        root = root.child(label_picker::view(state, palette));
+        root = root.child(label_picker::view(state, cx, palette));
     } else if state.search.open {
-        root = root.child(search::view(state, palette));
+        root = root.child(search::view(state, cx, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
+    } else if let Some(more_key) = state.row_swipe.more_menu_key.as_deref()
+        && let Some(menu) = inbox_ui::swipe_more_menu(state, cx, palette, more_key)
+    {
+        root = root.child(menu);
     }
     root
 }
@@ -344,7 +406,9 @@ impl NormieApp {
         let merged = merge_keymap(DEFAULT_ACTIONS, None);
         let resolver = KeyResolver::new(&merged.actions, 1000);
         let parsed_splits = parse_splits_value(None, &[]);
+        #[cfg(target_os = "macos")]
         let login_item_backend: Arc<dyn LoginItemBackend> = Arc::new(RuneLoginItemBackend);
+        #[cfg(target_os = "macos")]
         let login_item_status = login_item_backend.status();
         let launch_at_login = settings_path
             .as_ref()
@@ -363,9 +427,12 @@ impl NormieApp {
             account_manager: None,
             account_verifier: Arc::new(LiveAccountVerifier::default()),
             google_client_override: None,
+            external_oauth_starter: None,
+            pending_external_oauth: None,
             sync_runtime: None,
             sign_in_errors: BTreeMap::new(),
             sync_states: BTreeMap::new(),
+            network_offline: false,
             pending_status,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -373,6 +440,8 @@ impl NormieApp {
             replay_requester: None,
             sync_requester: None,
             mail_check: MailCheck::Idle,
+            pull_refresh: PullRefreshState::default(),
+            row_swipe: RowSwipeState::default(),
             credential_store: None,
             add_account: AddAccountState::default(),
             removing_account_id: None,
@@ -420,6 +489,7 @@ impl NormieApp {
             last_command: None,
             reader: None,
             reader_host: ReaderHost::new(),
+            reader_more_open: false,
             composer: None,
             when_picker: WhenPickerState::default(),
             drafts,
@@ -430,20 +500,33 @@ impl NormieApp {
             outbox_clock_ms: normie_core::current_epoch_ms(),
             outbox_seq: 1,
             outbox_notifier: None,
+            outbox_bg_task_handler: None,
             attachments: AttachmentService::default(),
             app_handle: None,
+            #[cfg(target_os = "macos")]
             tray_sink: None,
+            #[cfg(target_os = "macos")]
             last_tray_snapshot: None,
             notification_sink: Arc::new(RuneNotificationSink),
+            badge_sink: Arc::new(RuneBadgeSink),
+            scheduled_notification_sink: Arc::new(NoopScheduledNotificationSink),
+            last_badge_count: None,
             recent_notifications: HashMap::new(),
+            #[cfg(target_os = "macos")]
             login_item_backend,
+            #[cfg(target_os = "macos")]
             login_item_status,
+            #[cfg(target_os = "macos")]
             login_item_note: None,
             launch_at_login,
             window_hidden: false,
+            #[cfg(target_os = "macos")]
             updater: Updater::new(UpdaterConfig::from_env()),
+            #[cfg(target_os = "macos")]
             update_state: UpdateState::Idle,
+            #[cfg(target_os = "macos")]
             update_note: None,
+            #[cfg(target_os = "macos")]
             update_history: Vec::new(),
             last_opened_url: None,
             started_at: Instant::now(),
@@ -486,9 +569,16 @@ impl NormieApp {
         self
     }
 
-    /// Overrides the Google Desktop OAuth client configuration (for tests).
+    /// Overrides the Google Desktop / iOS OAuth client configuration (for tests or iOS bundle injection).
     pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
         self.google_client_override = Some(client);
+        self
+    }
+
+    /// Installs a native external OAuth presenter (e.g. iOS `ASWebAuthenticationSession`)
+    /// instead of desktop `LoopbackAuthSession`.
+    pub fn with_external_oauth_starter(mut self, starter: ExternalOAuthStarter) -> Self {
+        self.external_oauth_starter = Some(starter);
         self
     }
 
@@ -577,6 +667,13 @@ impl NormieApp {
         self
     }
 
+    /// Attaches a platform callback invoked when an immediate Undo Send `Outbox` hold window is
+    /// active (`true`) or finished/cancelled (`false`).
+    pub fn with_outbox_bg_task_handler(mut self, handler: OutboxBgTaskHandler) -> Self {
+        self.outbox_bg_task_handler = Some(handler);
+        self
+    }
+
     /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
     pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
         let existing_fetcher = self.attachments.remote_fetcher().cloned();
@@ -592,6 +689,13 @@ impl NormieApp {
     /// Attaches an on-demand [`RawMessageFetcher`] used when `providers` is empty (live IMAP/Gmail).
     pub fn with_attachment_fetcher(mut self, fetcher: RawMessageFetcher) -> Self {
         self.attachments = self.attachments.with_remote_fetcher(fetcher);
+        self
+    }
+
+    /// Configures the durable staging directory for Composer attachments and removes stale files.
+    pub fn with_attachment_staging_dir(mut self, dir: PathBuf) -> Self {
+        self.attachments = self.attachments.with_staging_dir(dir);
+        self.cleanup_stale_composer_attachments();
         self
     }
 
@@ -627,6 +731,7 @@ impl NormieApp {
     }
 
     /// Attaches a [`TraySink`] and pushes the current unread badge and menu snapshot.
+    #[cfg(target_os = "macos")]
     pub fn with_tray_sink(mut self, sink: Arc<dyn TraySink>) -> Self {
         self.set_tray_sink(sink);
         self
@@ -638,7 +743,23 @@ impl NormieApp {
         self
     }
 
+    /// Attaches a [`BadgeSink`] and pushes the current unread badge count.
+    pub fn with_badge_sink(mut self, sink: Arc<dyn BadgeSink>) -> Self {
+        self.set_badge_sink(sink);
+        self
+    }
+
+    /// Attaches a [`ScheduledNotificationSink`] and immediately reconciles future `Snooze`s and `Reminder`s.
+    pub fn with_scheduled_notification_sink(
+        mut self,
+        sink: Arc<dyn ScheduledNotificationSink>,
+    ) -> Self {
+        self.set_scheduled_notification_sink(sink);
+        self
+    }
+
     /// Overrides the [`LoginItemBackend`] and refreshes [`Self::login_item_status`].
+    #[cfg(target_os = "macos")]
     pub fn with_login_item_backend(mut self, backend: Arc<dyn LoginItemBackend>) -> Self {
         self.login_item_status = backend.status();
         self.login_item_backend = backend;
@@ -653,13 +774,14 @@ impl NormieApp {
     }
 
     /// Overrides the self-updater engine (used in tests and smoke harnesses).
+    #[cfg(target_os = "macos")]
     pub fn with_updater(mut self, updater: Updater) -> Self {
         self.update_state = updater.state();
         self.updater = updater;
         self
     }
 
-    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, or `WhenPicker`) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, `WhenPicker`, mobile Reader `More` sheet, or mobile swipe `More` menu) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
         self.palette.open
             || self.label_picker.open
@@ -669,6 +791,8 @@ impl NormieApp {
             || self.add_account.open
             || self.composer.is_some()
             || self.when_picker.open
+            || self.reader_more_open
+            || self.row_swipe.more_menu_key.is_some()
     }
 
     /// Active keyboard/command context (`Reader` when a `Thread` is open, else `List`).
@@ -682,6 +806,7 @@ impl NormieApp {
         self.actions = merged.actions;
         self.keymap_problems = merged.problems;
         self.resolver.set_actions(&self.actions);
+        #[cfg(target_os = "macos")]
         sync_native_menu(self);
     }
 
@@ -691,6 +816,7 @@ impl NormieApp {
         self.actions = merged.actions;
         self.keymap_problems = merged.problems;
         self.resolver.set_actions(&self.actions);
+        #[cfg(target_os = "macos")]
         sync_native_menu(self);
     }
 
@@ -711,19 +837,20 @@ impl NormieApp {
 
     /// Routes keyboard events uniformly through Settings/overlay dismissal and the central command registry.
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
-        if self.settings_open {
-            if self.add_account.open {
-                if !ev.mods.cmd
-                    && !ev.mods.ctrl
-                    && !ev.mods.alt
-                    && matches!(ev.key, Key::Escape)
-                    && !self.add_account.busy
-                {
-                    self.add_account.close();
-                    return true;
-                }
-                return false;
+        if self.add_account.open {
+            if !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Escape)
+                && !self.add_account.busy
+            {
+                self.add_account.close();
+                return true;
             }
+            return false;
+        }
+
+        if self.settings_open {
             if ev.mods.cmd
                 && !ev.mods.ctrl
                 && !ev.mods.alt
@@ -746,6 +873,22 @@ impl NormieApp {
         if self.when_picker.open {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
                 self.close_when_picker(tx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.reader_more_open {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_reader_more(tx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.row_swipe.more_menu_key.is_some() {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_swipe_more_menu();
                 return true;
             }
             return false;

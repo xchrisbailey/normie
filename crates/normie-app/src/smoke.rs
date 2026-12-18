@@ -1,48 +1,73 @@
 //! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
 //! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
-use crate::app::{NormieApp, app_spec};
+use crate::app::{MailCheck, MailCheckOutcome, NormieApp, app_spec};
 use crate::attachments::{
     AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
 };
-use crate::commands::{configure_app_menus, dispatch_command};
+#[cfg(target_os = "macos")]
+use crate::commands::configure_app_menus;
+use crate::commands::dispatch_command;
 use crate::credentials::RuneCredentialStore;
-use crate::shell::{
-    MemoryLoginItemBackend, RecordingNotificationSink, RecordingTraySink, build_tray_icon,
-};
+use crate::shell::RecordingNotificationSink;
+#[cfg(target_os = "macos")]
+use crate::shell::{MemoryLoginItemBackend, RecordingTraySink, build_tray_icon};
 use crate::ui::palette;
+#[cfg(target_os = "macos")]
 use crate::updater::{
     CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
     sha256_file_hex,
 };
 use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
-use normie_core::domain::{Account, AccountKind, AccountStatus};
+use normie_core::domain::{
+    Account, AccountKind, AccountStatus, Address, Identity, Mailbox, MailboxRole, RemoteHeader,
+    SyncState,
+};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+#[cfg(target_os = "macos")]
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
 use normie_core::snippets::load_snippets_file;
 use normie_core::splits::load_splits_file;
-use normie_core::store::{MAX_REJECTIONS, Store};
+use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
+#[cfg(target_os = "macos")]
 use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use normie_sync::accounts::AccountManager;
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
+#[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
-use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
-#[cfg(any(debug_assertions, feature = "tooling"))]
+use rune::{
+    App, Env, Family, Haptic, HapticOutcome, ImpactStrength, Key, KeyEvent, Mods, TextStyle,
+    TouchPhase,
+};
+#[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(target_os = "macos")]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 static SMOKE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+fn overflow_warnings_excluding_split_measure(
+    rt: &rune::Runtime<NormieApp>,
+) -> Vec<rune::OverflowWarning> {
+    rt.overflow_warnings()
+        .into_iter()
+        // `split-measure-row` is an intentionally offscreen, unclipped measurement strip.
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect()
+}
 
 #[derive(Default)]
 struct SmokeAttachmentOpener {
@@ -147,6 +172,7 @@ fn placeholder_init() -> NormieApp {
     unreachable!("App::init overrides AppSpec::init")
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StubFeedMode {
     Current,
@@ -154,6 +180,7 @@ enum StubFeedMode {
     Valid,
 }
 
+#[cfg(target_os = "macos")]
 struct StubUpdateFeed {
     url: String,
     mode: Arc<Mutex<StubFeedMode>>,
@@ -161,6 +188,7 @@ struct StubUpdateFeed {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "macos")]
 impl StubUpdateFeed {
     fn start(zip_bytes: Vec<u8>, zip_sha256: String) -> Result<Self, String> {
         let listener =
@@ -255,6 +283,7 @@ impl StubUpdateFeed {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for StubUpdateFeed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -264,6 +293,7 @@ impl Drop for StubUpdateFeed {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn build_smoke_app_bundle(parent: &Path, version: &str) -> Result<PathBuf, String> {
     let app = parent.join("Normie.app");
     let contents = app.join("Contents");
@@ -420,40 +450,44 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .with_temp_root(tmp.dir.join("open-tmp"));
 
     // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
-    let apps_dir = tmp.dir.join("Applications");
-    let build_dir = tmp.dir.join("build-update");
-    std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
-    std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
-    let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
-    let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
-    let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
-    let zip_status = Command::new("/usr/bin/ditto")
-        .args(["-ck", "--keepParent"])
-        .arg(&smoke_new_app)
-        .arg(&smoke_zip)
-        .status()
-        .map_err(|e| format!("ditto smoke zip: {e}"))?;
-    if !zip_status.success() {
-        return Err(format!("ditto smoke zip failed ({zip_status})"));
-    }
-    let zip_bytes = std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
-    let zip_sha =
-        sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
-    let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
-    let env_feed = std::env::var(UPDATE_FEED_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
-    if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
-        return Err("default updater feed URL mismatch".to_string());
-    }
-    let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
-    updater_cfg.target_app = smoke_target_app;
-    updater_cfg.code_sign_policy =
-        CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
-    updater_cfg.background_enabled = false;
-    let smoke_updater = Updater::new(updater_cfg);
+    #[cfg(target_os = "macos")]
+    let (stub_feed, smoke_updater) = {
+        let apps_dir = tmp.dir.join("Applications");
+        let build_dir = tmp.dir.join("build-update");
+        std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
+        std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
+        let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
+        let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
+        let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
+        let zip_status = Command::new("/usr/bin/ditto")
+            .args(["-ck", "--keepParent"])
+            .arg(&smoke_new_app)
+            .arg(&smoke_zip)
+            .status()
+            .map_err(|e| format!("ditto smoke zip: {e}"))?;
+        if !zip_status.success() {
+            return Err(format!("ditto smoke zip failed ({zip_status})"));
+        }
+        let zip_bytes =
+            std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
+        let zip_sha =
+            sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
+        let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
+        let env_feed = std::env::var(UPDATE_FEED_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
+        if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
+            return Err("default updater feed URL mismatch".to_string());
+        }
+        let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
+        updater_cfg.target_app = smoke_target_app;
+        updater_cfg.code_sign_policy =
+            CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
+        updater_cfg.background_enabled = false;
+        (stub_feed, Updater::new(updater_cfg))
+    };
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
@@ -462,7 +496,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 fake_account_id.to_string(),
                 "Sign-in expired or migration failed".to_string(),
             );
-            NormieApp::with_config(
+            let app = NormieApp::with_config(
                 store,
                 Vec::new(),
                 Appearance::default(),
@@ -493,8 +527,10 @@ pub fn run_smoke_suite() -> Result<(), String> {
             .with_snippets_path(init_snippets_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
-            .with_attachment_service(smoke_att_service)
-            .with_updater(smoke_updater)
+            .with_attachment_service(smoke_att_service);
+            #[cfg(target_os = "macos")]
+            let app = app.with_updater(smoke_updater);
+            app
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -636,6 +672,21 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Enter);
     if rt.state.reader.is_none() {
         return Err("pressing Enter on selected Thread must open Reader".to_string());
+    }
+    let weekly_row = rt.state.rows[0].clone();
+    if weekly_row.unread {
+        return Err("opening unread Thread in desktop Reader must clear row.unread".to_string());
+    }
+    if rt
+        .state
+        .store
+        .thread_row(&weekly_row.account_id, &weekly_row.thread_key)
+        .map_err(|e| format!("query weekly thread row: {e}"))?
+        .is_none_or(|r| r.unread)
+    {
+        return Err(
+            "opening unread Thread in desktop Reader must mark it read in SQLite".to_string(),
+        );
     }
     if rt.find("reader-bar").is_none()
         || rt.find("reader-subject").is_none()
@@ -1222,106 +1273,107 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
 
     // Verify self-updater via local NORMIE_UPDATE_FEED stub server in rune-headless:
-    // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
-    stub_feed.serve(StubFeedMode::Current);
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    if rt.find("palette-item-update.check").is_none() {
-        return Err("Command Palette missing 'update.check'".to_string());
-    }
-    send_key(&mut rt, Key::Enter);
-    if rt.state.update_state != UpdateState::Idle
-        || !rt
+    #[cfg(target_os = "macos")]
+    {
+        // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
+        stub_feed.serve(StubFeedMode::Current);
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        if rt.find("palette-item-update.check").is_none() {
+            return Err("Command Palette missing 'update.check'".to_string());
+        }
+        send_key(&mut rt, Key::Enter);
+        if rt.state.update_state != UpdateState::Idle
+            || !rt
+                .state
+                .update_note
+                .as_deref()
+                .is_some_and(|n| n.contains("is the latest version"))
+            || rt.find("update-note").is_none()
+        {
+            return Err("Check for Updates (204) did not report latest version".to_string());
+        }
+
+        // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
+        stub_feed.serve(StubFeedMode::Broken);
+        rt.try_click("settings-open-btn")
+            .map_err(|e| format!("open settings for update check: {e}"))?;
+        rt.try_click("settings-tab-general")
+            .map_err(|e| format!("open settings general tab: {e}"))?;
+        rt.try_click("settings-update-check")
+            .map_err(|e| format!("click settings-update-check: {e}"))?;
+        send_key(&mut rt, Key::Escape);
+        if !matches!(rt.state.update_state, UpdateState::Error { .. })
+            || rt.find("update-badge-error").is_none()
+            || rt.find("update-badge-ready").is_some()
+        {
+            return Err("broken update feed did not surface Error state and badge".to_string());
+        }
+
+        // 3) Restart to Update when nothing is ready shows "No update is ready" note.
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        send_key(&mut rt, Key::Enter);
+        if !rt
             .state
             .update_note
             .as_deref()
-            .is_some_and(|n| n.contains("is the latest version"))
-        || rt.find("update-note").is_none()
-    {
-        return Err("Check for Updates (204) did not report latest version".to_string());
-    }
+            .is_some_and(|n| n.contains("No update is ready"))
+        {
+            return Err(
+                "Restart to Update with no update ready did not report status note".to_string(),
+            );
+        }
 
-    // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
-    stub_feed.serve(StubFeedMode::Broken);
-    rt.try_click("settings-open-btn")
-        .map_err(|e| format!("open settings for update check: {e}"))?;
-    rt.try_click("settings-tab-general")
-        .map_err(|e| format!("open settings general tab: {e}"))?;
-    rt.try_click("settings-update-check")
-        .map_err(|e| format!("click settings-update-check: {e}"))?;
-    send_key(&mut rt, Key::Escape);
-    if !matches!(rt.state.update_state, UpdateState::Error { .. })
-        || rt.find("update-badge-error").is_none()
-        || rt.find("update-badge-ready").is_some()
-    {
-        return Err("broken update feed did not surface Error state and badge".to_string());
+        // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
+        rt.state.update_history.clear();
+        stub_feed.serve(StubFeedMode::Valid);
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        send_key(&mut rt, Key::Enter);
+        let saw_checking = rt
+            .state
+            .update_history
+            .iter()
+            .any(|s| matches!(s, UpdateState::Checking));
+        let saw_available =
+            rt.state.update_history.iter().any(
+                |s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"),
+            );
+        let saw_downloading =
+            rt.state.update_history.iter().any(
+                |s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"),
+            );
+        if !saw_checking
+            || !saw_available
+            || !saw_downloading
+            || !matches!(
+                rt.state.update_state,
+                UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
+            )
+            || rt.find("update-badge-ready").is_none()
+        {
+            return Err(format!(
+                "valid stub update did not exercise expected UpdateState transitions: {:?}",
+                rt.state.update_history
+            ));
+        }
+        rt.state.apply_update_state(UpdateState::Idle, false);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
     }
-
-    // 3) Restart to Update when nothing is ready shows "No update is ready" note.
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    send_key(&mut rt, Key::Enter);
-    if !rt
-        .state
-        .update_note
-        .as_deref()
-        .is_some_and(|n| n.contains("No update is ready"))
-    {
-        return Err(
-            "Restart to Update with no update ready did not report status note".to_string(),
-        );
-    }
-
-    // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
-    rt.state.update_history.clear();
-    stub_feed.serve(StubFeedMode::Valid);
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    send_key(&mut rt, Key::Enter);
-    let saw_checking = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Checking));
-    let saw_available = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"));
-    let saw_downloading = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"));
-    if !saw_checking
-        || !saw_available
-        || !saw_downloading
-        || !matches!(
-            rt.state.update_state,
-            UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
-        )
-        || rt.find("update-badge-ready").is_none()
-    {
-        return Err(format!(
-            "valid stub update did not exercise expected UpdateState transitions: {:?}",
-            rt.state.update_history
-        ));
-    }
-    rt.state.apply_update_state(UpdateState::Idle, false);
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
 
     // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
     if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
@@ -1823,33 +1875,46 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
 
     // Snippets live-reload from snippets.json via ConfigWatcher + Settings Mail tab + Composer expansion.
-    let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let watch_cb = Arc::clone(&watch_events);
-    let _smoke_watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
-        if let Ok(mut g) = watch_cb.lock() {
-            g.extend(batch);
+    #[cfg(target_os = "macos")]
+    let _smoke_watcher = {
+        let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let watch_cb = Arc::clone(&watch_events);
+        let watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+            if let Ok(mut g) = watch_cb.lock() {
+                g.extend(batch);
+            }
+        })
+        .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
+        std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+            .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+        let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < watch_deadline {
+            let batch: Vec<WatchEvent> = watch_events
+                .lock()
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default();
+            if !batch.is_empty() {
+                rt.state.apply_watch_events(&batch, None);
+                rt.frame(1.0 / 60.0);
+            }
+            if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    })
-    .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
-    std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
-        .map_err(|e| format!("write smoke snippets.json: {e}"))?;
-    let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < watch_deadline {
-        let batch: Vec<WatchEvent> = watch_events
-            .lock()
-            .map(|mut g| g.drain(..).collect())
-            .unwrap_or_default();
-        if !batch.is_empty() {
-            rt.state.apply_watch_events(&batch, None);
-            rt.frame(1.0 / 60.0);
+        if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+            return Err(
+                "ConfigWatcher did not live-reload snippets.json into NormieApp".to_string(),
+            );
         }
-        if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
-        return Err("ConfigWatcher did not live-reload snippets.json into NormieApp".to_string());
+        watcher
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+            .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+        rt.state.reload_snippets_from_path(&snippets_path);
+        rt.frame(1.0 / 60.0);
     }
 
     // Create a second snippet in Settings -> Mail -> Snippets.
@@ -2033,6 +2098,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
+    #[cfg(target_os = "macos")]
     drop(_smoke_watcher);
     drop(rt);
 
@@ -2069,7 +2135,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus)
     // in debug/tooling builds; release binaries intentionally omit Rune agent tooling (`--script`/`--tree`),
     // so verify reopened UI + native menus directly via `headless_runtime`.
-    #[cfg(any(debug_assertions, feature = "tooling"))]
+    #[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
     {
         let tree_path = tmp.dir.join("tree.json");
         let tree_arg = tree_path
@@ -2129,12 +2195,16 @@ pub fn run_smoke_suite() -> Result<(), String> {
         }
     }
 
-    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    #[cfg(not(all(target_os = "macos", any(debug_assertions, feature = "tooling"))))]
     {
-        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
         let app = App::new(app_spec(placeholder_init));
         let handle = app.handle();
-        let mut reopened_rt = configure_app_menus(app, &actions)
+        #[cfg(target_os = "macos")]
+        let app = {
+            let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+            configure_app_menus(app, &actions)
+        };
+        let mut reopened_rt = app
             .init(move || {
                 NormieApp::with_config(
                     reopened,
@@ -2167,11 +2237,20 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     verify_account_onboarding_and_removal_smoke()?;
     verify_desktop_shell_smoke()?;
+    verify_mobile_inbox_smoke()?;
+    verify_mobile_accounts_and_sync_smoke()?;
+    verify_mobile_reader_smoke()?;
+    verify_mobile_composer_and_undo_send_smoke()?;
+    verify_mobile_composer_attachments_smoke()?;
+    verify_mobile_search_and_labels_smoke()?;
+    verify_mobile_send_later_and_reminder_smoke()?;
+    verify_mobile_settings_smoke()?;
 
     Ok(())
 }
 
 fn verify_desktop_shell_smoke() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     build_tray_icon().map_err(|e| format!("decode bundled trayTemplate PNGs: {e}"))?;
 
     let tmp = TempSmokeDir::new()?;
@@ -2195,11 +2274,15 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
         })
         .map_err(|e| format!("seed vip sender in shell smoke: {e}"))?;
 
+    #[cfg(target_os = "macos")]
     let tray_sink = Arc::new(RecordingTraySink::default());
+    #[cfg(target_os = "macos")]
     let tray_sink_check = Arc::clone(&tray_sink);
     let notify_sink = Arc::new(RecordingNotificationSink::default());
     let notify_sink_check = Arc::clone(&notify_sink);
+    #[cfg(target_os = "macos")]
     let login_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    #[cfg(target_os = "macos")]
     let login_backend_check = Arc::clone(&login_backend);
 
     let settings_path = tmp.dir.join("settings.json");
@@ -2208,7 +2291,7 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
-            NormieApp::with_config(
+            let app = NormieApp::with_config(
                 store,
                 Vec::new(),
                 Appearance::default(),
@@ -2218,40 +2301,46 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
                 themes_dir,
             )
             .expect("init shell smoke NormieApp")
-            .with_tray_sink(tray_sink)
-            .with_notification_sink(notify_sink)
-            .with_login_item_backend(login_backend)
+            .with_notification_sink(notify_sink);
+            #[cfg(target_os = "macos")]
+            let app = app
+                .with_tray_sink(tray_sink)
+                .with_login_item_backend(login_backend);
+            app
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
     rt.frame(0.0);
 
     // 1. Live tray unread badge matches initial unread Inbox rows and updates on triage.
-    let initial_unread = rt.state.tray_unread_count();
-    if initial_unread == 0 {
-        return Err("expected non-zero unread count in shell smoke".to_string());
-    }
-    if tray_sink_check.latest_title() != initial_unread.to_string() {
-        return Err(format!(
-            "tray badge mismatch: expected {}, got {:?}",
-            initial_unread,
-            tray_sink_check.latest_title()
-        ));
-    }
-    let first_unread_idx = rt
-        .state
-        .rows
-        .iter()
-        .position(|r| r.unread)
-        .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
-    rt.state.select_index(first_unread_idx, None);
-    rt.state.mark_selected_done(None);
-    rt.frame(1.0 / 60.0);
-    if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
-        return Err(format!(
-            "tray badge did not decrement after marking unread thread Done: got {:?}",
-            tray_sink_check.latest_title()
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        let initial_unread = rt.state.tray_unread_count();
+        if initial_unread == 0 {
+            return Err("expected non-zero unread count in shell smoke".to_string());
+        }
+        if tray_sink_check.latest_title() != initial_unread.to_string() {
+            return Err(format!(
+                "tray badge mismatch: expected {}, got {:?}",
+                initial_unread,
+                tray_sink_check.latest_title()
+            ));
+        }
+        let first_unread_idx = rt
+            .state
+            .rows
+            .iter()
+            .position(|r| r.unread)
+            .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
+        rt.state.select_index(first_unread_idx, None);
+        rt.state.mark_selected_done(None);
+        rt.frame(1.0 / 60.0);
+        if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
+            return Err(format!(
+                "tray badge did not decrement after marking unread thread Done: got {:?}",
+                tray_sink_check.latest_title()
+            ));
+        }
     }
 
     // 2. Notification routing for notifying Split + click opening the target Thread.
@@ -2288,23 +2377,26 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
 
     // 3. Settings General Launch at Login toggle.
-    rt.try_click("settings-open-btn")
-        .map_err(|e| format!("open settings in shell smoke: {e}"))?;
-    rt.try_click("settings-tab-general")
-        .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
-    rt.try_click("settings-launch-at-login")
-        .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
-    if rt.state.login_item_status != LoginItemStatus::Enabled
-        || login_backend_check.current_status() != LoginItemStatus::Enabled
+    #[cfg(target_os = "macos")]
     {
-        return Err("Launch at login toggle did not enable SMAppService backend".to_string());
-    }
-    rt.try_click("settings-launch-at-login")
-        .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
-    if rt.state.login_item_status != LoginItemStatus::Disabled
-        || login_backend_check.current_status() != LoginItemStatus::Disabled
-    {
-        return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+        rt.try_click("settings-open-btn")
+            .map_err(|e| format!("open settings in shell smoke: {e}"))?;
+        rt.try_click("settings-tab-general")
+            .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
+        rt.try_click("settings-launch-at-login")
+            .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
+        if rt.state.login_item_status != LoginItemStatus::Enabled
+            || login_backend_check.current_status() != LoginItemStatus::Enabled
+        {
+            return Err("Launch at login toggle did not enable SMAppService backend".to_string());
+        }
+        rt.try_click("settings-launch-at-login")
+            .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
+        if rt.state.login_item_status != LoginItemStatus::Disabled
+            || login_backend_check.current_status() != LoginItemStatus::Disabled
+        {
+            return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+        }
     }
 
     Ok(())
@@ -2560,5 +2652,2066 @@ fn verify_account_onboarding_and_removal_smoke() -> Result<(), String> {
     }
 
     smtp_stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn mobile_touch_swipe(
+    rt: &mut rune::Runtime<NormieApp>,
+    id: u64,
+    start: (f32, f32),
+    end: (f32, f32),
+    t0: f64,
+) {
+    rt.touch(id, TouchPhase::Started, start.0, start.1, t0);
+    rt.frame(1.0 / 60.0);
+    let mid_x = start.0 + (end.0 - start.0) * 0.5;
+    let mid_y = start.1 + (end.1 - start.1) * 0.5;
+    rt.touch(id, TouchPhase::Moved, mid_x, mid_y, t0 + 0.02);
+    rt.frame(1.0 / 60.0);
+    rt.touch(id, TouchPhase::Moved, end.0, end.1, t0 + 0.04);
+    rt.frame(1.0 / 60.0);
+    rt.touch(id, TouchPhase::Ended, end.0, end.1, t0 + 0.06);
+    rt.frame(1.0 / 60.0);
+}
+
+/// Verifies the `Unified Inbox` and `Splits` mobile navigation at iPhone 393×852 @3x
+/// dimensions: safe areas, >=44 pt touch targets, Split pill tap & horizontal swipe,
+/// pull-to-refresh foreground sync, and status-bar scroll-to-top.
+pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile smoke store: {e}"))?;
+
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile smoke NormieApp")
+                .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    if rt.state.rows.len() < 10 {
+        return Err(format!(
+            "expected >= 10 seeded fake threads on mobile, got {}",
+            rt.state.rows.len()
+        ));
+    }
+
+    if rt.find("top-bar").is_none()
+        || rt.find("inbox-scroll").is_none()
+        || rt.find("inbox-rows").is_none()
+    {
+        return Err("missing top-bar, inbox-scroll, or inbox-rows at 393x852".to_string());
+    }
+
+    if rt.find("split-more-btn").is_some() {
+        return Err("mobile Split pill strip should not collapse into split-more-btn".to_string());
+    }
+
+    for key in [
+        "split-tab-inbox",
+        "split-tab-important",
+        "tool-search-btn",
+        "tool-compose-btn",
+        "settings-open-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for mobile target {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!(
+                "mobile touch target {key} smaller than 44x44 pt: {}x{}",
+                rect[2], rect[3]
+            ));
+        }
+    }
+
+    let first = rt.state.rows[0].clone();
+    let first_key = format!("row-{}-{}", first.account_id, first.thread_key);
+    let (first_rect, _) = rt
+        .presented(&first_key)
+        .ok_or_else(|| format!("missing presented rect for first fake thread {first_key}"))?;
+    if first_rect[3] < 43.9 {
+        return Err(format!(
+            "mobile thread row {first_key} height {} < 44 pt",
+            first_rect[3]
+        ));
+    }
+    if first_rect[1] < safe_area[0] || first_rect[1] + first_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "first thread row {first_key} rect {:?} violates vertical safe area [59..818]",
+            first_rect
+        ));
+    }
+
+    let (top_inner_rect, _) = rt
+        .presented("top-bar-inner")
+        .ok_or_else(|| "missing presented rect for top-bar-inner".to_string())?;
+    if top_inner_rect[1] < safe_area[0] {
+        return Err(format!(
+            "top-bar-inner y={} overlaps top safe area {}",
+            top_inner_rect[1], safe_area[0]
+        ));
+    }
+
+    let (scroll_rect, _) = rt
+        .presented("inbox-scroll")
+        .ok_or_else(|| "missing presented rect for inbox-scroll".to_string())?;
+    if scroll_rect[1] + scroll_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "inbox-scroll bottom={} overlaps bottom safe area {}",
+            scroll_rect[1] + scroll_rect[3],
+            852.0 - safe_area[2]
+        ));
+    }
+
+    // 1. Tap Split pill to switch to Newsletters and back to Inbox.
+    let _ = rt.take_haptics();
+    rt.try_click("split-tab-newsletters")
+        .map_err(|e| format!("tap mobile split-tab-newsletters: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_split_id != "newsletters" {
+        return Err(format!(
+            "expected newsletters split after tap, got {}",
+            rt.state.active_split_id
+        ));
+    }
+    if !rt.take_haptics().contains(&Haptic::Selection) {
+        return Err("expected selection haptic on Split pill tap".to_string());
+    }
+    let (strip_rect, _) = rt
+        .presented("split-room")
+        .ok_or_else(|| "missing presented rect for split-room".to_string())?;
+    let strip_y = strip_rect[1] + strip_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 10, (60.0, strip_y), (320.0, strip_y), 0.05);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("tap mobile split-tab-inbox: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_split_id != "inbox" {
+        return Err("failed to return to inbox split via pill tap".to_string());
+    }
+
+    // 2. Horizontal swipe on top-bar-inner switches Splits and back.
+    let top_y = top_inner_rect[1] + top_inner_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 1, (240.0, top_y), (80.0, top_y), 0.1);
+    if rt.state.active_split_id != "important" {
+        return Err(format!(
+            "horizontal swipe left on top-bar-inner should switch to important, got {}",
+            rt.state.active_split_id
+        ));
+    }
+    mobile_touch_swipe(&mut rt, 2, (80.0, top_y), (260.0, top_y), 0.3);
+    if rt.state.active_split_id != "inbox" {
+        return Err(format!(
+            "horizontal swipe right on top-bar-inner should return to inbox, got {}",
+            rt.state.active_split_id
+        ));
+    }
+
+    // 3. Pull-to-refresh triggers foreground sync and shows/collapses refresh indicator.
+    let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = sync_calls.clone();
+    rt.state.sync_requester = Some(std::sync::Arc::new(move || {
+        calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        vec!["fake:me@example.com".to_string()]
+    }));
+    let _ = rt.take_haptics();
+    let pull_start_y = scroll_rect[1] + 60.0;
+    rt.touch(3, TouchPhase::Started, 196.0, pull_start_y, 0.5);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let y = pull_start_y + 130.0 * (step as f32 / 6.0);
+        rt.touch(3, TouchPhase::Moved, 196.0, y, 0.5 + 0.02 * step as f64);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.frame(1.0 / 60.0);
+    let (ind_rect, _) = rt
+        .presented("pull-refresh-indicator")
+        .ok_or_else(|| "missing pull-refresh-indicator while pulling".to_string())?;
+    if ind_rect[3] < 20.0 {
+        return Err(format!(
+            "pull-refresh-indicator did not expand during pull (h={})",
+            ind_rect[3]
+        ));
+    }
+    rt.touch(3, TouchPhase::Ended, 196.0, pull_start_y + 130.0, 0.66);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    if sync_calls.load(std::sync::atomic::Ordering::Relaxed) != 1
+        || !matches!(rt.state.mail_check, MailCheck::Checking { .. })
+    {
+        return Err(format!(
+            "pull-to-refresh did not start foreground sync (calls={}, mail_check={:?})",
+            sync_calls.load(std::sync::atomic::Ordering::Relaxed),
+            rt.state.mail_check
+        ));
+    }
+    if !rt
+        .take_haptics()
+        .contains(&Haptic::Impact(ImpactStrength::Light))
+    {
+        return Err("expected light impact haptic on pull-to-refresh".to_string());
+    }
+    rt.state
+        .set_sync_status("fake:me@example.com", AccountSyncStatus::Idle);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if !matches!(
+        rt.state.mail_check,
+        MailCheck::Done {
+            outcome: MailCheckOutcome::UpToDate,
+            ..
+        }
+    ) {
+        return Err("pull-to-refresh did not complete on Idle sync status".to_string());
+    }
+
+    // 4. Vertical scroll down + status-bar tap (`scroll_to_top`) restores top of list.
+    mobile_touch_swipe(&mut rt, 4, (196.0, 620.0), (196.0, 220.0), 1.0);
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    if rt
+        .presented(&first_key)
+        .is_some_and(|(r, _)| r[1] + r[3] > scroll_rect[1] + 1.0)
+    {
+        return Err("first thread row stayed at top after vertical scroll".to_string());
+    }
+    if !rt.scroll_to_top() {
+        return Err("scroll_to_top returned false when inbox-scroll was scrolled".to_string());
+    }
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let (restored_rect, _) = rt
+        .presented(&first_key)
+        .ok_or_else(|| "first thread row missing after scroll_to_top".to_string())?;
+    if (restored_rect[1] - first_rect[1]).abs() > 1.5 {
+        return Err(format!(
+            "scroll_to_top did not restore first row y={} (expected {})",
+            restored_rect[1], first_rect[1]
+        ));
+    }
+
+    // 5. Row swipe triage: swipe right -> Done + Undo toast + Undo; swipe left -> Snooze & More menu.
+    let initial_inbox_len = rt.state.rows.len();
+    let swipe_row = rt.state.rows[0].clone();
+    let swipe_inner = format!("inner-{}-{}", swipe_row.account_id, swipe_row.thread_key);
+    let (swipe_rect, _) = rt
+        .presented(&swipe_inner)
+        .ok_or_else(|| format!("missing presented rect for {swipe_inner}"))?;
+    let swipe_y = swipe_rect[1] + swipe_rect[3] * 0.5;
+
+    let _ = rt.take_haptics();
+    mobile_touch_swipe(&mut rt, 11, (40.0, swipe_y), (220.0, swipe_y), 2.0);
+    if rt.state.rows.len() != initial_inbox_len - 1
+        || rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("swipe right did not mark Thread Done optimistically".to_string());
+    }
+    let done_haptics = rt.take_haptics();
+    if !done_haptics.contains(&Haptic::Impact(ImpactStrength::Light))
+        || !done_haptics.contains(&Haptic::Notify(HapticOutcome::Success))
+    {
+        return Err(format!(
+            "expected threshold + commit haptics on swipe Done, got {done_haptics:?}"
+        ));
+    }
+    let undo_toast_id = rt
+        .state
+        .toasts
+        .last()
+        .ok_or_else(|| "missing Undo toast after swipe Done".to_string())?
+        .id;
+    let undo_btn_key = format!("toast-undo-{undo_toast_id}");
+    let (undo_rect, _) = rt
+        .presented(&undo_btn_key)
+        .ok_or_else(|| format!("missing presented rect for {undo_btn_key}"))?;
+    if undo_rect[2] < 43.9 || undo_rect[3] < 43.9 {
+        return Err(format!(
+            "mobile Undo toast button smaller than 44x44 pt: {undo_rect:?}"
+        ));
+    }
+    rt.try_click(&undo_btn_key)
+        .map_err(|e| format!("tap Undo toast button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != initial_inbox_len
+        || !rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("tapping Undo toast did not restore swiped Thread".to_string());
+    }
+
+    // Swipe left -> reveals Snooze & More (>= 44pt), Snooze preset moves Thread to Snoozed.
+    let (swipe_rect2, _) = rt
+        .presented(&swipe_inner)
+        .ok_or_else(|| format!("missing {swipe_inner} after Undo"))?;
+    let swipe_y2 = swipe_rect2[1] + swipe_rect2[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 12, (320.0, swipe_y2), (210.0, swipe_y2), 2.5);
+    let snooze_btn = format!(
+        "row-snooze-{}-{}",
+        swipe_row.account_id, swipe_row.thread_key
+    );
+    let more_btn = format!("row-more-{}-{}", swipe_row.account_id, swipe_row.thread_key);
+    for key in [&snooze_btn, &more_btn] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing left-swipe action {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!("left-swipe button {key} < 44x44 pt: {rect:?}"));
+        }
+    }
+    rt.try_click(&snooze_btn)
+        .map_err(|e| format!("tap Snooze reveal button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.when_picker.open {
+        return Err("tapping Snooze did not open WhenPicker".to_string());
+    }
+    rt.try_click("when-picker-choice-0")
+        .map_err(|e| format!("tap Snooze preset choice: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != initial_inbox_len - 1
+        || rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("picking Snooze preset did not remove Thread from Inbox".to_string());
+    }
+
+    // Swipe left -> More -> Mark Read/Unread & Label picker check.
+    let next_row = rt.state.rows[0].clone();
+    let next_inner = format!("inner-{}-{}", next_row.account_id, next_row.thread_key);
+    let (next_rect, _) = rt
+        .presented(&next_inner)
+        .ok_or_else(|| format!("missing {next_inner}"))?;
+    let next_y = next_rect[1] + next_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 13, (320.0, next_y), (210.0, next_y), 3.0);
+    rt.try_click(&format!(
+        "row-more-{}-{}",
+        next_row.account_id, next_row.thread_key
+    ))
+    .map_err(|e| format!("tap More button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "swipe-more-label",
+        "swipe-more-toggle-read",
+        "swipe-more-delete",
+        "swipe-more-cancel",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing swipe-more button {key}"))?;
+        if rect[3] < 43.9 {
+            return Err(format!("swipe-more button {key} height < 44pt: {rect:?}"));
+        }
+    }
+    rt.try_click("swipe-more-label")
+        .map_err(|e| format!("tap swipe-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.open {
+        return Err("tapping More -> Label did not open LabelPicker".to_string());
+    }
+    rt.try_click("label-picker-item-Travel")
+        .map_err(|e| format!("apply Travel label from mobile picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.key == next_row.key)
+        .is_some_and(|r| r.tags.labels.iter().any(|l| l == "Travel"))
+    {
+        return Err("applying Label from mobile LabelPicker did not update row".to_string());
+    }
+
+    let warnings = overflow_warnings_excluding_split_measure(&rt);
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected layout overflow warnings at 393x852: {warnings:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Account onboarding (`>= 44pt` touch targets, `safe_area` / `keyboard_inset`
+/// clearance), Settings -> Accounts layout without overflow, and Offline/Sync status indicators.
+pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile account smoke store: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile account smoke NormieApp")
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    for key in [
+        "onboarding-add-gmail",
+        "onboarding-add-icloud",
+        "onboarding-add-imap",
+        "settings-open-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 || rect[2] < 44.0 {
+            return Err(format!(
+                "mobile touch target {key} smaller than 44pt: {rect:?}"
+            ));
+        }
+    }
+
+    // Open Gmail onboarding with simulated keyboard inset and verify >= 44pt touch targets.
+    rt.try_click("onboarding-add-gmail")
+        .map_err(|e| format!("click onboarding-add-gmail: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "add-account-mode-gmail",
+        "add-account-mode-icloud",
+        "add-account-mode-imap",
+        "add-account-email",
+        "add-account-cancel",
+        "add-account-submit",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for Gmail modal {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!(
+                "Gmail modal control {key} height {} < 44pt",
+                rect[3]
+            ));
+        }
+        if rect[1] < safe_area[0] || rect[1] + rect[3] > 852.0 - 310.0 {
+            return Err(format!(
+                "Gmail modal control {key} rect {rect:?} obscured by safe area / keyboard inset"
+            ));
+        }
+    }
+    rt.try_click("add-account-cancel")
+        .map_err(|e| format!("close Gmail Add Account modal: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Open iCloud onboarding and verify keyboard inset clearance.
+    rt.try_click("onboarding-add-icloud")
+        .map_err(|e| format!("click onboarding-add-icloud: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "add-account-mode-icloud",
+        "add-account-mode-imap",
+        "add-account-email",
+        "add-account-password",
+        "add-account-cancel",
+        "add-account-submit",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!("modal control {key} height {} < 44pt", rect[3]));
+        }
+        if rect[1] < safe_area[0] || rect[1] + rect[3] > 852.0 - 310.0 {
+            return Err(format!(
+                "modal control {key} rect {rect:?} obscured by safe area / keyboard inset"
+            ));
+        }
+    }
+
+    // Switch to generic IMAP mode with keyboard open and check submit remains above keyboard.
+    rt.try_click("add-account-mode-imap")
+        .map_err(|e| format!("switch to IMAP mode: {e}"))?;
+    let (submit_rect, _) = rt
+        .presented("add-account-submit")
+        .ok_or_else(|| "missing add-account-submit in IMAP mode".to_string())?;
+    if submit_rect[1] + submit_rect[3] > 852.0 - 310.0 {
+        return Err(format!(
+            "IMAP submit rect {submit_rect:?} obscured by 310pt keyboard inset"
+        ));
+    }
+    rt.try_click("add-account-cancel")
+        .map_err(|e| format!("close Add Account modal: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Open Settings -> Accounts and verify >= 44pt targets and zero overflow warnings.
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open Settings on mobile: {e}"))?;
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts tab on mobile: {e}"))?;
+    for key in [
+        "settings-close-btn",
+        "settings-tab-accounts",
+        "settings-add-gmail",
+        "settings-add-icloud",
+        "settings-add-imap",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!("settings control {key} height {} < 44pt", rect[3]));
+        }
+    }
+    let settings_warnings: Vec<_> = rt.overflow_warnings();
+    if !settings_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile Settings -> Accounts: {settings_warnings:?}"
+        ));
+    }
+    rt.try_click("settings-close-btn")
+        .map_err(|e| format!("close Settings on mobile: {e}"))?;
+
+    // Verify Offline and Synced indicators.
+    rt.state.set_network_offline(true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Offline")
+    {
+        return Err("mobile sync-badge did not report Sync status: Offline".to_string());
+    }
+    rt.state.set_network_offline(false);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .accessibility_json()
+        .to_string()
+        .contains("Sync status: Synced")
+    {
+        return Err("mobile sync-badge did not recover to Sync status: Synced".to_string());
+    }
+
+    // Verify revoked Gmail Account surfaces a >= 44pt one-tap re-auth banner at 393x852.
+    let gmail_id = "gmail:mobile@gmail.com".to_string();
+    rt.state.accounts.push(Account {
+        id: gmail_id.clone(),
+        kind: AccountKind::Gmail,
+        email: "mobile@gmail.com".to_string(),
+        status: AccountStatus::Connected,
+        identities: Vec::new(),
+    });
+    rt.state.set_sync_status(
+        &gmail_id,
+        AccountSyncStatus::Error(
+            "Sign-in required: Token has been expired or revoked.".to_string(),
+        ),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let retry_key = format!("retry-sign-in-{gmail_id}");
+    let (retry_rect, _) = rt
+        .presented(&retry_key)
+        .ok_or_else(|| "missing mobile Gmail needs-sign-in retry button".to_string())?;
+    if retry_rect[3] < 44.0 || retry_rect[1] + retry_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "mobile Gmail retry button rect {retry_rect:?} violates >= 44pt or safe area"
+        ));
+    }
+    let banner_warnings = overflow_warnings_excluding_split_measure(&rt);
+    if !banner_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings on mobile Gmail re-auth banner: {banner_warnings:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Verifies the mobile HTML Reader at iPhone 393×852 @3x: tap Thread to push Reader,
+/// safe areas, `>= 44 pt` targets, remote-image tap-to-load, Theme/ColorMode CSS update,
+/// bottom triage bar (`Done`, `Snooze`, `Reply`, `More`), and left-edge swipe back.
+pub fn verify_mobile_reader_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile reader smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile reader smoke store: {e}"))?;
+
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile reader smoke NormieApp")
+                .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let first = rt.state.rows[0].clone();
+    let first_row_key = format!("row-{}-{}", first.account_id, first.thread_key);
+    rt.try_click(&first_row_key)
+        .map_err(|e| format!("tap Thread row {first_row_key}: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    if rt.state.reader.is_none() || rt.native_views().len() != 1 {
+        return Err("tapping Thread row on mobile must push Reader and mount 1 NativeView".into());
+    }
+    if rt.state.rows[0].unread {
+        return Err("tapping unread Thread on mobile must clear row.unread".into());
+    }
+    if rt
+        .state
+        .store
+        .thread_row(&first.account_id, &first.thread_key)
+        .map_err(|e| format!("query mobile opened thread row: {e}"))?
+        .is_none_or(|r| r.unread)
+    {
+        return Err("tapping unread Thread on mobile must mark it read in SQLite".into());
+    }
+
+    for key in [
+        "reader-back",
+        "load-images-btn",
+        "always-images-btn",
+        "reader-done",
+        "reader-snooze",
+        "reader-reply",
+        "reader-more",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for mobile Reader target {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!(
+                "mobile Reader target {key} smaller than 44x44 pt: {}x{}",
+                rect[2], rect[3]
+            ));
+        }
+    }
+
+    let (back_rect, _) = rt
+        .presented("reader-back")
+        .ok_or_else(|| "missing reader-back".to_string())?;
+    if back_rect[1] < safe_area[0] {
+        return Err(format!(
+            "reader-back y={} violates top safe area {}",
+            back_rect[1], safe_area[0]
+        ));
+    }
+    let (done_rect, _) = rt
+        .presented("reader-done")
+        .ok_or_else(|| "missing reader-done".to_string())?;
+    if done_rect[1] + done_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "reader-done bottom={} violates bottom safe area {}",
+            done_rect[1] + done_rect[3],
+            852.0 - safe_area[2]
+        ));
+    }
+
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected mobile Reader overflow warnings: {warnings:?}"
+        ));
+    }
+
+    // Remote image toggle + Theme / Color Mode CSS snapshot update.
+    let initial_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing initial mobile Reader HTML snapshot".to_string())?;
+    if !initial_html
+        .contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1.0">"#)
+        || !initial_html.contains(crate::reader::build_csp(false))
+    {
+        return Err("mobile Reader HTML missing viewport meta or failed default CSP".into());
+    }
+    rt.try_click("load-images-btn")
+        .map_err(|e| format!("tap load-images-btn: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let unlocked_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot after load-images-btn".to_string())?;
+    if !unlocked_html.contains(crate::reader::build_csp(true)) {
+        return Err("load-images-btn did not unlock remote images in Reader HTML CSP".into());
+    }
+
+    rt.state
+        .choose_theme("dracula", ColorMode::Dark, true, None);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let dracula_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Dracula Reader HTML snapshot".to_string())?;
+    if !dracula_html.contains("color-scheme: dark;") || dracula_html == unlocked_html {
+        return Err("Theme/ColorMode change did not update mobile Reader HTML CSS".into());
+    }
+
+    // More sheet unmounts NativeView cleanly and restores on Cancel.
+    rt.try_click("reader-more")
+        .map_err(|e| format!("tap reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("reader-more-sheet").is_none() || !rt.native_views().is_empty() {
+        return Err("reader-more must open sheet and unmount NativeView".into());
+    }
+    rt.try_click("reader-more-cancel")
+        .map_err(|e| format!("tap reader-more-cancel: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("reader-more-sheet").is_some() || rt.native_views().len() != 1 {
+        return Err("reader-more-cancel must restore Reader NativeView".into());
+    }
+
+    // Bottom triage bar: Done marks active Thread Done.
+    rt.try_click("reader-done")
+        .map_err(|e| format!("tap reader-done: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.iter().any(|r| r.key == first.key) {
+        return Err("reader-done did not mark active Thread Done".into());
+    }
+
+    // Left-edge swipe back closes Reader back to Unified Inbox.
+    mobile_touch_swipe(&mut rt, 1, (8.0, 320.0), (140.0, 322.0), 0.2);
+    if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
+        return Err("left-edge swipe back did not close Reader to Unified Inbox".into());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Composer, floating bottom-right Compose button, keyboard inset layout,
+/// draft persistence on rest/suspension, compose -> send -> Undo Send (`Outbox` + bg task),
+/// and Reply `Identity` defaulting at iPhone 393×852 @3x.
+pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile composer smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile composer smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    store
+        .set_identities(
+            acct_id,
+            &[
+                "me@example.com".to_string(),
+                "alias@example.com".to_string(),
+            ],
+        )
+        .map_err(|e| format!("set identities: {e}"))?;
+    store
+        .set_mailboxes(
+            acct_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .map_err(|e| format!("set mailboxes: {e}"))?;
+    let reply_raw = concat!(
+        "From: Grace <grace@example.com>\r\n",
+        "To: Alias <alias@example.com>\r\n",
+        "Subject: Mobile Alias Thread\r\n",
+        "Message-ID: <mobile-smoke-1@example.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Reply to alias please.\r\n"
+    );
+    let batch = ApplyChangesBatch {
+        state: Some(SyncState {
+            uid_validity: "1".to_string(),
+            uid_next: 901,
+            highest_modseq: Some("100".to_string()),
+        }),
+        reset: false,
+        headers: vec![RemoteHeader {
+            uid: 900,
+            remote_id: "900".to_string(),
+            thread_id: Some("th-mobile-smoke-reply".to_string()),
+            message_id: Some("<mobile-smoke-1@example.com>".to_string()),
+            in_reply_to: None,
+            references: None,
+            from: Some(Address {
+                name: Some("Grace".to_string()),
+                address: "grace@example.com".to_string(),
+            }),
+            to: vec![Address {
+                name: Some("Alias".to_string()),
+                address: "alias@example.com".to_string(),
+            }],
+            subject: "Mobile Alias Thread".to_string(),
+            date: 1_700_000_090_000,
+            flags: vec![],
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        }],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    store
+        .apply_changes(acct_id, "INBOX", &batch, 1_700_000_090_000)
+        .map_err(|e| format!("apply reply thread changes: {e}"))?;
+    store
+        .put_bodies(
+            acct_id,
+            "INBOX",
+            &[BodyInput {
+                uid: 900,
+                raw: reply_raw.as_bytes().to_vec(),
+                text: "Reply to alias please.".to_string(),
+            }],
+        )
+        .map_err(|e| format!("put reply thread body: {e}"))?;
+
+    let store_check = store.clone();
+    let bg_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .on_rest(crate::app::on_rest)
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile composer smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: vec![
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Primary".to_string()),
+                            address: "me@example.com".to_string(),
+                        },
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Alias".to_string()),
+                            address: "alias@example.com".to_string(),
+                        },
+                    ],
+                }])
+                .with_draft_save_ms(800)
+                .with_outbox_bg_task_handler(Arc::new(move |active| {
+                    bg_events_cb.lock().unwrap().push(active);
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Floating bottom-right Compose button clears bottom safe area and >= 44pt target.
+    let (fab_rect, _) = rt
+        .presented("tool-compose-btn")
+        .ok_or_else(|| "missing floating tool-compose-btn".to_string())?;
+    if fab_rect[2] < 44.0
+        || fab_rect[3] < 44.0
+        || fab_rect[0] < 300.0
+        || fab_rect[1] < 700.0
+        || fab_rect[1] + fab_rect[3] > 852.0 - safe_area[2]
+    {
+        return Err(format!("mobile Compose FAB geometry invalid: {fab_rect:?}"));
+    }
+
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("tap mobile Compose FAB: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+
+    let kb_top = 852.0 - 310.0;
+    for key in [
+        "composer-close-btn",
+        "composer-send-btn",
+        "composer-from-btn",
+        "composer-copies-btn",
+        "composer-attach-btn",
+        "composer-attach-photo-btn",
+        "composer-remind-btn",
+        "composer-send-later-btn",
+        "composer-discard-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing mobile composer control {key}"))?;
+        if rect[3] < 44.0 || rect[1] < safe_area[0] || rect[1] + rect[3] > kb_top {
+            return Err(format!(
+                "mobile composer control {key} rect {rect:?} invalid for safe_top={} kb_top={kb_top}",
+                safe_area[0]
+            ));
+        }
+    }
+    if rt.find("composer-snippets-btn").is_some() {
+        return Err("mobile composer must not render desktop Snippets button".to_string());
+    }
+    let (body_rect, _) = rt
+        .presented("composer-body")
+        .ok_or_else(|| "missing composer-body".to_string())?;
+    if body_rect[3] < 80.0 || body_rect[1] < safe_area[0] || body_rect[1] + body_rect[3] > kb_top {
+        return Err(format!(
+            "composer-body rect {body_rect:?} unusable above keyboard_top={kb_top}"
+        ));
+    }
+    let composer_warnings = rt.overflow_warnings();
+    if !composer_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile composer: {composer_warnings:?}"
+        ));
+    }
+
+    // 2. Type recipient, subject, Markdown body; verify background/rest flushes dirty draft.
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus mobile composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus mobile composer-subject: {e}"))?;
+    for ch in "Mobile Smoke".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus mobile composer-body: {e}"))?;
+    for ch in "Hello **iPhone**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    let _ = rt.update_if(crate::app::on_rest);
+    let drafts = store_check
+        .list_drafts()
+        .map_err(|e| format!("list drafts after rest flush: {e}"))?;
+    if drafts.len() != 1 || drafts[0].subject != "Mobile Smoke" {
+        return Err(format!("expected flushed draft in SQLite, got {drafts:?}"));
+    }
+
+    // 3. Send -> Outbox 5s window + bg task active -> Undo Send restores Composer & ends bg task.
+    rt.try_click("composer-send-btn")
+        .map_err(|e| format!("tap composer-send-btn: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || bg_events.lock().unwrap().last().copied() != Some(true)
+    {
+        return Err("Send on mobile must queue Outbox, show toast, and start bg task".to_string());
+    }
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox after send: {e}"))?;
+    if outbox.len() != 1 || outbox[0].message.body != "Hello **iPhone**" {
+        return Err(format!("unexpected mobile outbox item: {outbox:?}"));
+    }
+    let html = normie_sync::smtp::markdown_to_html(&outbox[0].message.body);
+    if !html.contains("<strong>iPhone</strong>") {
+        return Err(format!("Markdown->HTML did not render strong tag: {html}"));
+    }
+
+    let (undo_rect, _) = rt
+        .presented("outbox-undo-btn")
+        .ok_or_else(|| "missing outbox-undo-btn".to_string())?;
+    let (toast_rect, _) = rt
+        .presented("outbox-toast")
+        .ok_or_else(|| "missing outbox-toast".to_string())?;
+    if undo_rect[3] < 44.0
+        || toast_rect[1] + toast_rect[3] > 852.0 - safe_area[2]
+        || toast_rect[0] + toast_rect[2] > fab_rect[0] - 2.0
+    {
+        return Err(format!(
+            "mobile outbox-toast geometry invalid: toast={toast_rect:?} undo={undo_rect:?} fab={fab_rect:?}"
+        ));
+    }
+
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("tap mobile outbox-undo-btn: {e}"))?;
+    if bg_events.lock().unwrap().last().copied() != Some(false)
+        || !store_check
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("Undo Send did not cancel Outbox item and end bg task".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "Undo Send did not reopen Composer".to_string())?;
+    if restored.to.formatted() != "alice@example.com"
+        || restored.subject.text != "Mobile Smoke"
+        || restored.body.text != "Hello **iPhone**"
+    {
+        return Err("Undo Send did not restore Composer fields".to_string());
+    }
+    rt.try_click("composer-discard-btn")
+        .map_err(|e| format!("discard restored composer: {e}"))?;
+
+    // 4. Open Thread addressed to `alias@example.com`, tap Reply, verify Identity default & switch.
+    let reply_row_key = format!("row-{acct_id}-th-mobile-smoke-reply");
+    rt.try_click(&reply_row_key)
+        .map_err(|e| format!("open mobile reply thread: {e}"))?;
+    rt.try_click("reader-reply")
+        .map_err(|e| format!("tap reader-reply: {e}"))?;
+    let reply_c = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "reader-reply did not open Composer".to_string())?;
+    if reply_c.from.address != "alias@example.com" {
+        return Err(format!(
+            "expected Reply Identity default alias@example.com, got {}",
+            reply_c.from.address
+        ));
+    }
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Identity picker on mobile Reply: {e}"))?;
+    rt.try_click("composer-identity-option-0")
+        .map_err(|e| format!("select primary Identity on mobile Reply: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "me@example.com")
+    {
+        return Err("mobile Identity picker did not switch From address".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Composer file and photo attachment flows (`Tx::pick_files` and
+/// `Tx::pick_photos`), durable staging, `>= 44 pt` removable chips, removal before send,
+/// and multipart MIME construction at iPhone `393×852 @3x`.
+pub fn verify_mobile_composer_attachments_smoke() -> Result<(), String> {
+    use normie_core::mime::{extract_attachment_content, extract_attachments};
+    use normie_sync::smtp::build_mime;
+
+    let tmp = TempSmokeDir::new()?;
+    let staging_dir = tmp.dir.join("composer-attachments");
+    let staging_dir_init = staging_dir.clone();
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile attachments smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile attachments smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    let store_check = store.clone();
+    let mut rt = App::new(app_spec(placeholder_init))
+        .on_rest(crate::app::on_rest)
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile attachments smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_attachment_service(
+                    AttachmentService::default()
+                        .with_staging_dir(staging_dir_init.clone())
+                        .with_rune_file_picker(true),
+                )
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("open mobile composer for attachments smoke: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Mobile Attachments".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    // 1. Attach file via Tx::pick_files (pathless FileHandle materialized to staging_dir).
+    let file_bytes = b"smoke mobile file attachment".to_vec();
+    rt.try_click("composer-attach-btn")
+        .map_err(|e| format!("tap mobile composer-attach-btn: {e}"))?;
+    if rt.file_dialog().is_none() || !rt.file_dialog_handles() {
+        return Err("composer-attach-btn did not open Rune handle file picker".to_string());
+    }
+    rt.resolve_file_dialog_handles(Some(vec![rune::FileHandle::from_bytes(
+        "brief.txt",
+        file_bytes.clone(),
+    )]))
+    .map_err(|e| format!("resolve mobile file picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    // 2. Attach photo via Tx::pick_photos.
+    let photo_bytes = b"\x89PNG\r\n\x1a\nsmoke-mobile-photo".to_vec();
+    rt.try_click("composer-attach-photo-btn")
+        .map_err(|e| format!("tap mobile composer-attach-photo-btn: {e}"))?;
+    if rt.file_dialog().is_none() || !rt.file_dialog_handles() {
+        return Err("composer-attach-photo-btn did not open Rune photo picker".to_string());
+    }
+    rt.resolve_file_dialog_handles(Some(vec![
+        rune::FileHandle::from_bytes("IMG_0099.png", photo_bytes.clone()).with_mime("image/png"),
+    ]))
+    .map_err(|e| format!("resolve mobile photo picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    let attachments = &rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "composer closed unexpectedly".to_string())?
+        .attachments;
+    if attachments.len() != 2 {
+        return Err(format!("expected 2 attachments, got {}", attachments.len()));
+    }
+    let staged_file = PathBuf::from(
+        attachments[0]
+            .path
+            .as_deref()
+            .ok_or_else(|| "missing staged path for file".to_string())?,
+    );
+    let staged_photo = PathBuf::from(
+        attachments[1]
+            .path
+            .as_deref()
+            .ok_or_else(|| "missing staged path for photo".to_string())?,
+    );
+    if !staged_file.starts_with(&staging_dir) || !staged_photo.starts_with(&staging_dir) {
+        return Err("mobile attachments were not materialized into staging_dir".to_string());
+    }
+
+    // 3. Verify >= 44 pt chip and remove button geometry, then remove the file attachment.
+    for idx in 0..2 {
+        let (chip_rect, _) = rt
+            .presented(&format!("composer-attachment-{idx}"))
+            .ok_or_else(|| format!("missing composer-attachment-{idx}"))?;
+        let (rem_rect, _) = rt
+            .presented(&format!("composer-attachment-remove-{idx}"))
+            .ok_or_else(|| format!("missing composer-attachment-remove-{idx}"))?;
+        if chip_rect[3] < 44.0 || rem_rect[2] < 44.0 || rem_rect[3] < 44.0 {
+            return Err(format!(
+                "mobile attachment {idx} touch target < 44pt: chip={chip_rect:?} remove={rem_rect:?}"
+            ));
+        }
+    }
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile attachment smoke: {warnings:?}"
+        ));
+    }
+
+    rt.try_click("composer-attachment-remove-0")
+        .map_err(|e| format!("remove mobile attachment 0: {e}"))?;
+    if staged_file.exists() {
+        return Err("removing attachment did not clean up staged file".to_string());
+    }
+
+    // 4. Send and verify MIME payload excludes removed file and includes photo.
+    rt.try_click("composer-send-btn")
+        .map_err(|e| format!("send mobile attachment message: {e}"))?;
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox: {e}"))?;
+    if outbox.len() != 1 {
+        return Err(format!("expected 1 outbox item, got {}", outbox.len()));
+    }
+    let built = build_mime(
+        &outbox[0].message,
+        &outbox[0].message_id,
+        Some(1_700_000_000),
+    )
+    .map_err(|e| format!("build_mime failed: {e}"))?;
+    let parsed = extract_attachments(&built.raw);
+    if parsed.len() != 1 || parsed[0].filename != "IMG_0099.png" {
+        return Err(format!(
+            "unexpected MIME attachments after removal: {parsed:?}"
+        ));
+    }
+    let content = extract_attachment_content(&built.raw, 0)
+        .ok_or_else(|| "missing extracted MIME attachment content".to_string())?;
+    if content.content != photo_bytes {
+        return Err("MIME attachment bytes did not match picked photo".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Search (safe areas, >= 44 pt targets, offline local FTS5, and explicit
+/// `"Search server"`) plus searchable `Labels` bottom sheet (Gmail multi-select via Reader
+/// `More` -> `Label` and folder-only IMAP single-move) at iPhone `393×852 @3x`.
+pub fn verify_mobile_search_and_labels_smoke() -> Result<(), String> {
+    use crate::ui::search::ServerSearchState;
+    use normie_sync::provider::{FakeMailProvider, MailProvider};
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile search smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile search smoke store: {e}"))?;
+
+    let older_raw = b"From: Katherine Johnson <katherine@example.com>\r\n\
+Subject: Archived Smoke Telemetry\r\n\
+Date: Sun, 01 Jan 2023 10:00:00 +0000\r\n\
+Message-ID: <smoke-orbit@normie.test>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Older orbital smoke-telemetry-needle record.\r\n"
+        .to_vec();
+    let fake_provider = FakeMailProvider::gmail("me@example.com")
+        .with_account_id("fake:me@example.com")
+        .with_raw_message("[Gmail]/All Mail", 997, older_raw);
+
+    let icloud = "imap:bob@icloud.com";
+    store
+        .upsert_account(icloud, AccountKind::Imap, "bob@icloud.com")
+        .map_err(|e| format!("upsert smoke icloud account: {e}"))?;
+    store
+        .set_mailboxes(
+            icloud,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "Projects".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .map_err(|e| format!("set smoke icloud mailboxes: {e}"))?;
+    store
+        .apply_changes(
+            icloud,
+            "INBOX",
+            &ApplyChangesBatch {
+                headers: vec![RemoteHeader {
+                    uid: 1,
+                    remote_id: "INBOX:1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<ic-smoke-1@icloud.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "iCloud Smoke Folder Item".to_string(),
+                    from: Some(Address {
+                        name: Some("Bob".to_string()),
+                        address: "bob@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "bob@icloud.com".to_string(),
+                    }],
+                    date: 1_800_000_000_000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            1_800_000_000_000,
+        )
+        .map_err(|e| format!("seed smoke icloud row: {e}"))?;
+
+    let store_check = store.clone();
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            let providers: Vec<Box<dyn MailProvider>> = vec![Box::new(fake_provider)];
+            NormieApp::from_store_with_providers(
+                store,
+                providers,
+                Appearance::default(),
+                ColorMode::System,
+            )
+            .expect("init mobile search smoke NormieApp")
+            .with_accounts(vec![
+                Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: icloud.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "bob@icloud.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Offline local FTS5 search.
+    rt.state.set_network_offline(true);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("tap tool-search-btn: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in ["search-input", "search-close-btn"] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 || rect[1] < safe_area[0] || rect[1] + rect[3] > 542.5 {
+            return Err(format!("mobile search control {key} invalid rect {rect:?}"));
+        }
+    }
+    for ch in "budget".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("mobile local FTS5 search returned no results offline".to_string());
+    }
+    let search_warnings = overflow_warnings_excluding_split_measure(&rt);
+    if !search_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile search: {search_warnings:?}"
+        ));
+    }
+
+    // 2. Online explicit "Search server" fetches older archived message and opens it in Reader.
+    rt.try_click("search-close-btn")
+        .map_err(|e| format!("close mobile search: {e}"))?;
+    rt.state.set_network_offline(false);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("reopen mobile search: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    for ch in "smoke-telemetry-needle".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if !rt.state.search.results.is_empty() {
+        return Err(
+            "older server message should not be in SQLite before Search server".to_string(),
+        );
+    }
+    let (srv_rect, _) = rt
+        .presented("search-server-btn")
+        .ok_or_else(|| "missing presented search-server-btn".to_string())?;
+    if srv_rect[3] < 43.9 {
+        return Err(format!("search-server-btn height {} < 44pt", srv_rect[3]));
+    }
+    rt.try_click("search-server-btn")
+        .map_err(|e| format!("tap search-server-btn: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !matches!(
+        rt.state.search.server,
+        ServerSearchState::Done { fetched: 1 }
+    ) || rt.state.search.results.len() != 1
+    {
+        return Err("mobile Search server did not fetch archived result".to_string());
+    }
+    let srv_res = rt.state.search.results[0].clone();
+    let srv_res_key = format!(
+        "search-result-{}-{}",
+        srv_res.account_id, srv_res.thread_key
+    );
+    rt.try_click(&srv_res_key)
+        .map_err(|e| format!("open server result in Reader: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(srv_res.key.as_str()) {
+        return Err("tapping mobile server search result did not open Reader".to_string());
+    }
+
+    // 3. Labels bottom sheet from Reader More -> Label (multi-select on Gmail) + folder-only single-move.
+    rt.try_click("reader-more")
+        .map_err(|e| format!("tap reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("tap reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.open || rt.state.label_picker.thread_key != srv_res.key {
+        return Err(
+            "Reader More -> Label did not open LabelPicker for active Reader Thread".to_string(),
+        );
+    }
+    rt.try_click("label-picker-item-Travel")
+        .map_err(|e| format!("apply Travel from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more")
+        .map_err(|e| format!("reopen reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("reopen reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("label-picker-item-Receipts")
+        .map_err(|e| format!("multi-select Receipts from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let labeled = store_check
+        .thread_row(&srv_res.account_id, &srv_res.thread_key)
+        .map_err(|e| format!("query labeled thread: {e}"))?
+        .ok_or_else(|| "missing labeled thread row".to_string())?;
+    if labeled.tags.labels != vec!["Travel".to_string(), "Receipts".to_string()] {
+        return Err(format!(
+            "expected Gmail multi-select labels [Travel, Receipts], got {:?}",
+            labeled.tags.labels
+        ));
+    }
+
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close Reader via reader-back: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let ic_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.account_id == icloud)
+        .ok_or_else(|| "missing folder-only iCloud row in Inbox".to_string())?
+        .clone();
+    if !rt.state.open_label_picker_for_key(&ic_row.key, None) {
+        return Err("open_label_picker_for_key failed for iCloud row".to_string());
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.moves {
+        return Err("expected moves=true for folder-only iCloud row".to_string());
+    }
+    rt.try_click("label-picker-item-Projects")
+        .map_err(|e| format!("single-move iCloud row to Projects: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.iter().any(|r| r.key == ic_row.key) {
+        return Err("single-move to Projects did not remove iCloud row from Inbox".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile `Send Later` best-effort copy (`"Sends on next refresh or when Normie opens"`),
+/// safe-area/keyboard geometry, non-`beginBackgroundTask` queueing, and setting a `Reminder` on a
+/// sent `Thread` from Reader `More` returning it to `Unified Inbox` at `393×852 @3x`.
+pub fn verify_mobile_send_later_and_reminder_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open send-later smoke store: {e}"))?;
+    let base_ms = 1_700_000_000_000i64;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(base_ms),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed send-later smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    store
+        .apply_changes(
+            acct_id,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 951,
+                    highest_modseq: Some("950".to_string()),
+                }),
+                reset: false,
+                headers: vec![RemoteHeader {
+                    uid: 950,
+                    remote_id: "950".to_string(),
+                    thread_id: Some("th-smoke-sent-rem".to_string()),
+                    message_id: Some("<smoke-sent-rem@normie.test>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    from: Some(Address {
+                        name: Some("Me".to_string()),
+                        address: "me@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }],
+                    subject: "Smoke Sent Followup".to_string(),
+                    date: base_ms - 60_000,
+                    flags: vec!["\\Seen".to_string()],
+                    labels: vec!["\\Sent".to_string()],
+                    is_list: Some(false),
+                }],
+                flag_changes: vec![],
+                vanished: vec![],
+            },
+            base_ms,
+        )
+        .map_err(|e| format!("apply sent thread smoke: {e}"))?;
+    store
+        .put_bodies(
+            acct_id,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 950,
+                raw: b"From: Me <me@example.com>\r\nTo: Ada <ada@example.com>\r\nSubject: Smoke Sent Followup\r\nMessage-ID: <smoke-sent-rem@normie.test>\r\n\r\nChecking in.\r\n".to_vec(),
+                text: "Checking in.".to_string(),
+            }],
+        )
+        .map_err(|e| format!("put sent thread smoke body: {e}"))?;
+
+    let store_check = store.clone();
+    let bg_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init mobile send-later smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_outbox_bg_task_handler(Arc::new(move |active| {
+                    bg_events_cb.lock().unwrap().push(active);
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Send Later picker shows honest ADR-0002 copy, fits above keyboard, and skips bg task.
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("open composer for Send Later smoke: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Send Later".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Schedule me".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    rt.try_click("composer-send-later-btn")
+        .map_err(|e| format!("open Send Later picker: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("when-picker-send-later-note").is_none()
+        || !rt
+            .accessibility_json()
+            .to_string()
+            .contains("Sends on next refresh or when Normie opens")
+    {
+        return Err("Send Later picker missing honest best-effort copy on mobile".to_string());
+    }
+    let kb_top = 852.0 - 310.0;
+    for key in [
+        "when-picker-close-btn",
+        "when-picker-input",
+        "when-picker-choice-0",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing WhenPicker target {key}"))?;
+        if rect[3] < 44.0 || rect[1] < safe_area[0] || rect[1] + rect[3] > kb_top {
+            return Err(format!(
+                "WhenPicker target {key} invalid geometry {rect:?} for safe_top={} kb_top={kb_top}",
+                safe_area[0]
+            ));
+        }
+    }
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "overflow warnings in Send Later picker: {warnings:?}"
+        ));
+    }
+
+    rt.try_click("when-picker-input")
+        .map_err(|e| format!("focus when-picker-input: {e}"))?;
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.when_picker.open || rt.state.composer.is_some() {
+        return Err("confirming Send Later must close WhenPicker and Composer".to_string());
+    }
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox after Send Later: {e}"))?;
+    if outbox.len() != 1 || outbox[0].send_at - outbox[0].created_at <= 60_000 {
+        return Err(format!("unexpected Send Later outbox item: {outbox:?}"));
+    }
+    if bg_events.lock().unwrap().contains(&true) {
+        return Err("Send Later must not activate beginBackgroundTask".to_string());
+    }
+
+    // 2. Sent Thread Reminder from Reader More -> returns to Unified Inbox when due.
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("open search for sent thread: {e}"))?;
+    for ch in "Smoke Sent Followup".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click(&format!("search-result-{acct_id}-th-smoke-sent-rem"))
+        .map_err(|e| format!("open sent thread search result: {e}"))?;
+    if let (Some((toast_rect, _)), Some((bar_rect, _))) = (
+        rt.presented("outbox-toast"),
+        rt.presented("reader-bottom-bar"),
+    ) && toast_rect[1] + toast_rect[3] > bar_rect[1]
+    {
+        return Err(format!(
+            "outbox-toast {toast_rect:?} overlaps reader-bottom-bar {bar_rect:?}"
+        ));
+    }
+    rt.try_click("reader-more")
+        .map_err(|e| format!("open Reader More on sent thread: {e}"))?;
+    let (rem_rect, _) = rt
+        .presented("reader-more-remind")
+        .ok_or_else(|| "missing reader-more-remind on sent Thread".to_string())?;
+    if rem_rect[3] < 44.0 {
+        return Err(format!("reader-more-remind height {} < 44pt", rem_rect[3]));
+    }
+    rt.try_click("reader-more-remind")
+        .map_err(|e| format!("tap reader-more-remind: {e}"))?;
+    rt.try_click("when-picker-input")
+        .map_err(|e| format!("focus when-picker-input for Reminder: {e}"))?;
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    let reminders = store_check
+        .list_reminders()
+        .map_err(|e| format!("list reminders: {e}"))?;
+    if reminders.len() != 1 {
+        return Err(format!("expected 1 Reminder in SQLite, got {reminders:?}"));
+    }
+    let due_at = reminders[0].due_at;
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close Reader via reader-back: {e}"))?;
+    let fired = store_check
+        .fire_reminders(due_at + 1_000)
+        .map_err(|e| format!("fire due reminder in smoke: {e}"))?;
+    if fired.len() != 1 {
+        return Err(format!("expected 1 FiredReminder, got {fired:?}"));
+    }
+    rt.state
+        .refresh_inbox()
+        .map_err(|e| format!("refresh inbox after reminder fired: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .rows
+        .first()
+        .is_some_and(|r| r.thread_key == "th-smoke-sent-rem" && r.tags.reminder)
+    {
+        return Err("due Reminder did not return sent Thread to top of Inbox".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Settings at iPhone `393×852 @3x`: Appearance (`Theme` & `Color Mode` updating
+/// Reader CSS), `Splits` notification toggles & reordering reflected in the top pill strip, and
+/// `Accounts` removal cleaning SQLite, `accounts.json`, `CredentialStore`, and badge count.
+pub fn verify_mobile_settings_smoke() -> Result<(), String> {
+    use crate::shell::{BadgeSink, NotificationSink, RecordingBadgeSink};
+    use normie_core::safe_storage::{AccountRecord, ElectronAccountStatus, write_accounts_file};
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile settings store: {e}"))?;
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(RuneCredentialStore::memory());
+    let badge_sink = Arc::new(RecordingBadgeSink::default());
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+
+    let keep_id = "gmail:keep@gmail.com";
+    let victim_id = "icloud:bye@icloud.com";
+    let accounts_path = accounts_file_path(&tmp.dir);
+    write_accounts_file(
+        &accounts_path,
+        &[
+            AccountRecord {
+                id: keep_id.to_string(),
+                kind: AccountKind::Gmail,
+                email: "keep@gmail.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+            AccountRecord {
+                id: victim_id.to_string(),
+                kind: AccountKind::Imap,
+                email: "bye@icloud.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+        ],
+    )
+    .map_err(|e| format!("write mobile settings accounts.json: {e}"))?;
+    for id in [keep_id, victim_id] {
+        cred_store
+            .write(&account_service_name(id), id, br#"{"secret":"ok"}"#)
+            .map_err(|e| format!("write credential {id}: {e}"))?;
+    }
+    store
+        .upsert_account(keep_id, AccountKind::Gmail, "keep@gmail.com")
+        .map_err(|e| format!("upsert keep account: {e}"))?;
+    store
+        .upsert_account(victim_id, AccountKind::Imap, "bye@icloud.com")
+        .map_err(|e| format!("upsert victim account: {e}"))?;
+    store
+        .set_mailboxes(
+            keep_id,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .map_err(|e| format!("set keep mailboxes: {e}"))?;
+    store
+        .set_mailboxes(
+            victim_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .map_err(|e| format!("set victim mailboxes: {e}"))?;
+    store
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('vip@example.com', 'VIP', 1, 1, 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed vip contact: {e}"))?;
+    store
+        .apply_changes(
+            keep_id,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                headers: vec![
+                    RemoteHeader {
+                        uid: 1,
+                        remote_id: "gm-1".to_string(),
+                        thread_id: Some("t-keep-imp".to_string()),
+                        message_id: Some("<k-imp@ex>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Keep Imp".to_string(),
+                        from: Some(Address {
+                            name: Some("VIP".to_string()),
+                            address: "vip@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "keep@gmail.com".to_string(),
+                        }],
+                        date: 6000,
+                        flags: vec![],
+                        labels: vec!["\\Inbox".to_string()],
+                        is_list: Some(false),
+                    },
+                    RemoteHeader {
+                        uid: 2,
+                        remote_id: "gm-2".to_string(),
+                        thread_id: Some("t-keep-news".to_string()),
+                        message_id: Some("<k-news@ex>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Keep News".to_string(),
+                        from: Some(Address {
+                            name: Some("News".to_string()),
+                            address: "news@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "keep@gmail.com".to_string(),
+                        }],
+                        date: 5000,
+                        flags: vec![],
+                        labels: vec!["\\Inbox".to_string()],
+                        is_list: Some(true),
+                    },
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            6000,
+        )
+        .map_err(|e| format!("seed keep headers: {e}"))?;
+    store
+        .apply_changes(
+            victim_id,
+            "INBOX",
+            &ApplyChangesBatch {
+                headers: vec![RemoteHeader {
+                    uid: 1,
+                    remote_id: "ic-1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<b@ex>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Bye Thread".to_string(),
+                    from: Some(Address {
+                        name: Some("Bye".to_string()),
+                        address: "b@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "bye@icloud.com".to_string(),
+                    }],
+                    date: 4000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            4000,
+        )
+        .map_err(|e| format!("seed victim headers: {e}"))?;
+
+    let imp_key = normie_core::domain::thread_row_key(keep_id, "t-keep-imp");
+    let news_key = normie_core::domain::thread_row_key(keep_id, "t-keep-news");
+
+    let settings_path = tmp.dir.join("settings.json");
+    let splits_path = tmp.dir.join("splits.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create themes dir: {e}"))?;
+    let store_check = store.clone();
+    let badge_init = Arc::clone(&badge_sink) as Arc<dyn BadgeSink>;
+    let notify_init = Arc::clone(&notify_sink) as Arc<dyn NotificationSink>;
+    let cred_init = Arc::clone(&cred_store);
+    let splits_init = splits_path.clone();
+    let accounts_init = accounts_path.clone();
+    let settings_init = settings_path.clone();
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_init),
+                themes_dir,
+            )
+            .expect("init mobile settings smoke NormieApp")
+            .with_accounts(vec![
+                Account {
+                    id: keep_id.to_string(),
+                    kind: AccountKind::Gmail,
+                    email: "keep@gmail.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: victim_id.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "bye@icloud.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_accounts_path(accounts_init)
+            .with_splits_path(splits_init)
+            .with_credential_store(cred_init)
+            .with_badge_sink(badge_init)
+            .with_notification_sink(notify_init)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Appearance: Theme & Color Mode switch updates Reader CSS and persists
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open mobile Settings: {e}"))?;
+    rt.try_click("settings-tab-appearance")
+        .map_err(|e| format!("open Appearance tab: {e}"))?;
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
+        return Err("overflow warnings in mobile Settings -> Appearance".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click Light mode: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click Catppuccin theme: {e}"))?;
+
+    // 2. Splits: toggle notifications and reorder
+    rt.try_click("settings-tab-splits")
+        .map_err(|e| format!("open Splits tab: {e}"))?;
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
+        return Err("overflow warnings in mobile Settings -> Splits".to_string());
+    }
+    rt.try_click("split-notify-newsletters")
+        .map_err(|e| format!("toggle newsletters notify: {e}"))?;
+    rt.try_click("split-notify-important")
+        .map_err(|e| format!("toggle important notify: {e}"))?;
+    rt.try_click("split-up-newsletters")
+        .map_err(|e| format!("move newsletters up: {e}"))?;
+    rt.try_click("split-up-newsletters")
+        .map_err(|e| format!("move newsletters up twice: {e}"))?;
+    let emitted = rt
+        .state
+        .on_arrived_threads_at(&[imp_key, news_key.clone()], 1_700_000_000_000);
+    if emitted != 1
+        || notify_sink.posted().len() != 1
+        || notify_sink.posted()[0].thread_key != news_key
+    {
+        return Err("mobile Split notification toggles did not filter arrived threads".to_string());
+    }
+
+    // 3. Accounts: remove victim account and verify SQLite + accounts.json + Keychain + badge cleanup
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts tab: {e}"))?;
+    rt.try_click(&format!("settings-account-remove-{victim_id}"))
+        .map_err(|e| format!("tap Remove on victim account: {e}"))?;
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
+        return Err("overflow warnings in mobile Account removal confirmation".to_string());
+    }
+    rt.try_click(&format!("settings-account-remove-confirm-{victim_id}"))
+        .map_err(|e| format!("confirm Remove victim account: {e}"))?;
+
+    if rt.state.accounts.len() != 1 || badge_sink.latest() != Some(2) {
+        return Err(
+            "mobile Account removal did not update accounts or unread badge count".to_string(),
+        );
+    }
+    if cred_store
+        .read(&account_service_name(victim_id))
+        .map_err(|e| format!("read cred store: {e}"))?
+        .is_some()
+    {
+        return Err("mobile Account removal did not delete Keychain credential".to_string());
+    }
+    if read_accounts_file(&accounts_path)
+        .map_err(|e| format!("read accounts.json: {e}"))?
+        .iter()
+        .any(|r| r.id == victim_id)
+    {
+        return Err("mobile Account removal did not remove entry from accounts.json".to_string());
+    }
+    let remaining_rows = store_check
+        .unified_inbox(100)
+        .map_err(|e| format!("query unified_inbox after removal: {e}"))?;
+    if remaining_rows.iter().any(|r| r.account_id == victim_id) {
+        return Err("mobile Account removal left threads in SQLite".to_string());
+    }
+
+    // Close Settings -> check reordered Split pill strip & Reader CSS palette
+    rt.try_click("settings-close-btn")
+        .map_err(|e| format!("close Settings: {e}"))?;
+    let news_x = rt
+        .presented("split-tab-newsletters")
+        .ok_or_else(|| "missing split-tab-newsletters".to_string())?
+        .0[0];
+    let imp_x = rt
+        .presented("split-tab-important")
+        .ok_or_else(|| "missing split-tab-important".to_string())?
+        .0[0];
+    if news_x >= imp_x {
+        return Err(format!(
+            "mobile Split reordering not reflected in top pill strip: news={news_x}, imp={imp_x}"
+        ));
+    }
+
+    let first_row_key = format!(
+        "row-{}-{}",
+        rt.state.rows[0].account_id, rt.state.rows[0].thread_key
+    );
+    rt.try_click(&first_row_key)
+        .map_err(|e| format!("open Reader after Theme switch: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot".to_string())?;
+    if !html.contains(":root { color-scheme: light; }") || !html.contains("background: #eff1f5;") {
+        return Err("mobile Theme/ColorMode change did not update Reader CSS".to_string());
+    }
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "catppuccin" || persisted_settings.color_mode != ColorMode::Light
+    {
+        return Err("mobile Settings did not persist theme/color_mode".to_string());
+    }
+
     Ok(())
 }

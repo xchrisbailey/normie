@@ -137,6 +137,25 @@ pub struct FiredReminder {
     pub thread_key: String,
 }
 
+/// Kind of future scheduled local alert queried from `Store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledAlertKind {
+    Snooze,
+    Reminder,
+}
+
+/// Active future `Snooze` or `Reminder` entry with resolved `Thread` or `Outbox` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledAlert {
+    pub kind: ScheduledAlertKind,
+    pub account_id: AccountId,
+    pub target_id: String,
+    pub thread_key: Option<String>,
+    pub due_at_ms: i64,
+    pub subject: String,
+    pub participant: String,
+}
+
 /// Errors produced by [`Store`] operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -312,6 +331,12 @@ impl Store {
     pub fn close(self) -> Result<(), StoreError> {
         drop(self);
         Ok(())
+    }
+
+    /// Checkpoints committed WAL frames into the main SQLite database file so background
+    /// execution can exit cleanly without leaving un-checkpointed WAL state.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.with_writer(|conn| conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);"))
     }
 
     /// Runs a serialized write closure on the dedicated writer actor thread.

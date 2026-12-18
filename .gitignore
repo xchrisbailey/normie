@@ -13,3 +13,13 @@ bench/.fixtures/
 
 # tear-pbt failure replay logs.
 .tear-failures/
+
+# iOS generated Vendor XCFramework/package staging and Xcode build outputs.
+ios/Normie/Vendor/
+ios/Normie/build/
+ios/Normie/DerivedData/
+/build/
+DerivedData/
+*.xcarchive
+*.xcuserstate
+xcuserdata/

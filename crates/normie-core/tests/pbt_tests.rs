@@ -1,4 +1,5 @@
 use normie_core::keymap::{fuzzy_score, normalize_key};
+#[cfg(not(target_os = "ios"))]
 use normie_core::safe_storage::{decrypt_v10, encrypt_v10};
 use normie_core::sanitize::{SanitizeOptions, sanitize_css, sanitize_html, sanitize_inline_style};
 use normie_core::search::{fts_query, parse_search_query};
@@ -394,6 +395,7 @@ fn when_parser_and_suggestions_invariants() {
     .check();
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn safe_storage_v10_roundtrip_and_malformed_inputs() {
     let pw_gen = pbt_gen::bytes_len(1..=64);

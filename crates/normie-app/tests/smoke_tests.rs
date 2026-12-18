@@ -1,9 +1,13 @@
 use normie_app::app::{NormieApp, app_spec};
+#[cfg(not(target_os = "ios"))]
 use normie_app::credentials::{RuneCredentialStore, load_startup_accounts};
 use normie_app::smoke;
 use normie_core::config::{Appearance, ColorMode};
+#[cfg(not(target_os = "ios"))]
 use normie_core::credentials::{CredentialStore, account_service_name};
+#[cfg(not(target_os = "ios"))]
 use normie_core::domain::AccountStatus;
+#[cfg(not(target_os = "ios"))]
 use normie_core::safe_storage::{
     ELECTRON_SAFE_STORAGE_ACCOUNT, ELECTRON_SAFE_STORAGE_SERVICE, encrypt_v10, secret_file_path,
     secrets_dir,
@@ -17,6 +21,12 @@ fn rune_headless_smoke_suite_passes() {
     smoke::run_smoke_suite().expect("rune-headless smoke suite should pass");
 }
 
+#[test]
+fn mobile_inbox_renders_at_iphone_dimensions_with_safe_area() {
+    smoke::verify_mobile_inbox_smoke().expect("mobile inbox smoke should pass");
+}
+
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn startup_accounts_migration_uses_rune_credential_store_without_crashing() {
     let dir = std::env::temp_dir().join(format!("normie-app-startup-mig-{}", std::process::id()));

@@ -505,6 +505,7 @@ struct AccountManagerInner {
     sync_handles: StdMutex<HashMap<AccountId, SyncEngineHandle>>,
     engines: StdMutex<HashMap<AccountId, Arc<SyncEngine>>>,
     smtp_router: StdMutex<Option<Arc<MapSmtpRouter>>>,
+    google_client: StdMutex<Option<GoogleClientConfig>>,
 }
 
 impl fmt::Debug for AccountManager {
@@ -544,9 +545,47 @@ impl AccountManager {
                 sync_handles: StdMutex::new(HashMap::new()),
                 engines: StdMutex::new(HashMap::new()),
                 smtp_router: StdMutex::new(None),
+                google_client: StdMutex::new(None),
             }),
         };
         Ok((mgr, report))
+    }
+
+    /// Injects a [`GoogleClientConfig`] (e.g., iOS public OAuth client) so sync, token refresh,
+    /// and on-demand message operations do not fall back to desktop config files.
+    pub fn with_google_client(self, client: GoogleClientConfig) -> Self {
+        self.set_google_client(Some(client));
+        self
+    }
+
+    /// Replaces or clears the injected [`GoogleClientConfig`].
+    pub fn set_google_client(&self, client: Option<GoogleClientConfig>) {
+        if let Ok(mut guard) = self.inner.google_client.lock() {
+            *guard = client;
+        }
+    }
+
+    /// Returns the injected [`GoogleClientConfig`], if configured.
+    pub fn google_client(&self) -> Option<GoogleClientConfig> {
+        self.inner
+            .google_client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn resolve_google_client(&self) -> Option<GoogleClientConfig> {
+        if let Some(cfg) = self.google_client() {
+            return Some(cfg);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            GoogleClientConfig::load_default().ok()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            None
+        }
     }
 
     /// Attaches an [`Arc<MapSmtpRouter>`] so starting/removing accounts updates SMTP routing automatically.
@@ -987,7 +1026,7 @@ impl AccountManager {
         let Some(record) = self.record(account_id) else {
             return Ok(None);
         };
-        let google_client = GoogleClientConfig::load_default().ok();
+        let google_client = self.resolve_google_client();
         let imap_cfg = self
             .imap_config_for_record(&record, google_client, None)
             .map_err(|e| SyncError::Other(e.to_string()))?;
@@ -1010,7 +1049,7 @@ impl AccountManager {
         let Some(record) = self.record(account_id) else {
             return Ok(false);
         };
-        let google_client = GoogleClientConfig::load_default().ok();
+        let google_client = self.resolve_google_client();
         let imap_cfg = self
             .imap_config_for_record(&record, google_client, None)
             .map_err(|e| SyncError::Other(e.to_string()))?;
@@ -1037,6 +1076,15 @@ impl AccountManager {
         .await;
         let _ = prov.close().await;
         res
+    }
+
+    /// Returns the number of currently active live sync handles.
+    pub fn active_sync_count(&self) -> usize {
+        self.inner
+            .sync_handles
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
     }
 
     /// Stops any active background sync task for `account_id`.
@@ -1084,19 +1132,20 @@ impl AccountManager {
         google_client: Option<GoogleClientConfig>,
     ) -> Result<Arc<SyncEngine>, AccountManagerError> {
         self.stop_sync(&record.id).await;
+        let resolved_google_client = google_client.or_else(|| self.resolve_google_client());
         let mgr_cb = self.clone();
         let sign_in_cb: SignInRequiredCallback = Arc::new(move |acct_id, _detail| {
             let _ = mgr_cb.mark_needs_sign_in(acct_id);
         });
         let imap_cfg = self.imap_config_for_record(
             record,
-            google_client.clone(),
+            resolved_google_client.clone(),
             Some(Arc::clone(&sign_in_cb)),
         )?;
         if let Ok(guard) = self.inner.smtp_router.lock()
             && let Some(ref router) = *guard
             && let Ok(smtp_cfg) =
-                self.smtp_config_for_record(record, google_client, Some(sign_in_cb))
+                self.smtp_config_for_record(record, resolved_google_client, Some(sign_in_cb))
         {
             router.insert(
                 record.id.clone(),

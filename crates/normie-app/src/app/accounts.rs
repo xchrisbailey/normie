@@ -19,6 +19,19 @@ pub enum AccountTaskEvent {
 /// Async server-search hook invoked when the user triggers "Search older mail on server".
 pub type ServerSearchCallback = Arc<dyn Fn(ServerQuery, Option<AccountId>, u64) + Send + Sync>;
 
+/// Native external OAuth presenter hook (e.g. iOS `ASWebAuthenticationSession`) receiving
+/// `(auth_url, callback_scheme)`.
+pub type ExternalOAuthStarter = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct PendingExternalOAuth {
+    client: GoogleClientConfig,
+    redirect_uri: String,
+    pkce_verifier: String,
+    state: String,
+    reauth_account_id: Option<AccountId>,
+}
+
 /// How long the sync badge keeps showing the outcome of "Check for New Mail".
 const MAIL_CHECK_RESULT_MS: i64 = 4_000;
 /// How long "Check for New Mail" waits on an `Account` that never reports back.
@@ -77,6 +90,14 @@ impl NormieApp {
         self.push_toast(ToastKind::Error, msg);
     }
 
+    /// Updates network reachability state and bumps `version` to refresh the status indicator.
+    pub fn set_network_offline(&mut self, offline: bool) {
+        if self.network_offline != offline {
+            self.network_offline = offline;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
     /// Updates sync status for `account_id` and bumps `version` to refresh UI badges.
     pub fn set_sync_status(&mut self, account_id: &str, status: AccountSyncStatus) {
         if let AccountSyncStatus::Error(ref msg) = status
@@ -88,8 +109,12 @@ impl NormieApp {
             self.sign_in_errors
                 .insert(account_id.to_string(), msg.clone());
         }
+        let finished_idle = matches!(status, AccountSyncStatus::Idle);
         self.note_mail_check_status(account_id, &status, normie_core::current_epoch_ms());
         self.sync_states.insert(account_id.to_string(), status);
+        if finished_idle {
+            let _ = self.reconcile_scheduled_notifications();
+        }
         self.version = self.version.wrapping_add(1);
     }
 
@@ -264,18 +289,16 @@ impl NormieApp {
             return Arc::clone(rt);
         }
         let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .thread_name("normie-sync")
-                .build()
+            normie_sync::runtime::build_default_sync_runtime()
                 .expect("failed to build Tokio sync runtime"),
         );
         self.sync_runtime = Some(Arc::clone(&rt));
         rt
     }
 
-    pub(super) fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
+    /// Builds a [`SyncObserver`] forwarding engine status, inbox refreshes, arrived `Thread`s,
+    /// pending counts, and rollback notices onto `handle`.
+    pub fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
         let status_handle = handle.clone();
         let inbox_handle = handle.clone();
         let arrived_handle = handle.clone();
@@ -312,11 +335,31 @@ impl NormieApp {
         }
     }
 
+    /// Returns `true` when Gmail OAuth runs through an external native presenter
+    /// (such as iOS `ASWebAuthenticationSession`) instead of a desktop loopback server.
+    pub fn uses_external_oauth(&self) -> bool {
+        self.external_oauth_starter.is_some() || cfg!(target_os = "ios")
+    }
+
     pub(super) fn google_client_config(&self) -> Result<GoogleClientConfig, String> {
         if let Some(ref cfg) = self.google_client_override {
             return Ok(cfg.clone());
         }
-        GoogleClientConfig::load_default().map_err(|e| e.to_string())
+        if let Some(cfg) = self
+            .account_manager
+            .as_ref()
+            .and_then(AccountManager::google_client)
+        {
+            return Ok(cfg);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Err("Google OAuth client is not configured for this iOS build.".to_string())
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            GoogleClientConfig::load_default().map_err(|e| e.to_string())
+        }
     }
 
     /// Opens the Add `Account` modal in Settings for `mode`.
@@ -372,6 +415,12 @@ impl NormieApp {
             self.accounts.push(domain_acct);
         }
         self.sign_in_errors.remove(&record.id);
+        if matches!(
+            self.sync_states.get(&record.id),
+            Some(AccountSyncStatus::Error(_))
+        ) {
+            self.sync_states.remove(&record.id);
+        }
         self.add_account.close();
         self.refresh_splits_after_accounts_change();
         let _ = self.refresh_inbox();
@@ -403,6 +452,23 @@ impl NormieApp {
             .is_some_and(|r| r.account_id == account_id)
         {
             self.close_reader(None);
+        }
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.account_id == account_id)
+        {
+            self.composer = None;
+        }
+        self.providers
+            .retain(|p| p.account_id() != Some(account_id));
+        self.prefetcher.invalidate_account(account_id);
+        self.undo_stack
+            .retain(|entry| entry.prev.account_id != account_id);
+        self.refresh_outbox();
+        self.drafts = self.store.list_drafts().unwrap_or_default();
+        if self.search.open {
+            self.run_local_search();
         }
         let _ = self.refresh_inbox();
         self.refresh_splits_after_accounts_change();
@@ -633,7 +699,207 @@ impl NormieApp {
         })
     }
 
-    /// Starts Google Desktop OAuth2 PKCE loopback sign-in (new `Account` or re-auth).
+    fn record_gmail_oauth_error(&mut self, msg: String, reauth_account_id: Option<AccountId>) {
+        self.add_account.busy = false;
+        self.add_account.error = Some(msg.clone());
+        self.add_account.error_field = None;
+        if let Some(id) = reauth_account_id {
+            self.sign_in_errors.insert(id, msg);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_gmail_code_exchange(
+        client: GoogleClientConfig,
+        code: String,
+        redirect_uri: String,
+        pkce_verifier: String,
+        mgr_opt: Option<AccountManager>,
+        cred_store_opt: Option<Arc<dyn CredentialStore>>,
+        store: Store,
+        handle_opt: Option<AppHandle<NormieApp>>,
+    ) -> Result<AccountRecord, String> {
+        let http = reqwest::Client::new();
+        let now_ms = normie_core::current_epoch_ms();
+        let tokens = exchange_code(&http, &client, &code, &redirect_uri, &pkce_verifier, now_ms)
+            .await
+            .map_err(|e| e.to_string())?;
+        let email = fetch_gmail_address(&http, &client, &tokens.access_token)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(mgr) = mgr_opt {
+            let record = mgr
+                .upsert_gmail_tokens(&email, tokens)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref handle) = handle_opt {
+                let acct = record.to_account();
+                let eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
+                let observer = Self::sync_observer_for_app(handle.clone());
+                let _ = mgr
+                    .start_sync_for_record(&record, eng_cfg, observer, Some(client))
+                    .await;
+            }
+            Ok(record)
+        } else {
+            let id = account_id_for_gmail(&email);
+            if let Some(cs) = cred_store_opt {
+                let payload =
+                    serde_json::to_vec(&tokens.to_secret_payload()).map_err(|e| e.to_string())?;
+                cs.write(&account_service_name(&id), &id, &payload)
+                    .map_err(|e| e.to_string())?;
+            }
+            store
+                .upsert_account(&id, AccountKind::Gmail, &email)
+                .map_err(|e| e.to_string())?;
+            Ok(AccountRecord {
+                id,
+                kind: AccountKind::Gmail,
+                email,
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            })
+        }
+    }
+
+    fn dispatch_gmail_upsert_event(
+        ev: AccountTaskEvent,
+        handle_opt: Option<AppHandle<NormieApp>>,
+        pending_events: &StdMutex<Vec<AccountTaskEvent>>,
+    ) {
+        if let Some(handle) = handle_opt {
+            handle.update(move |app, _| {
+                app.on_account_task_event(ev);
+            });
+            handle.open();
+        } else {
+            pending_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ev);
+        }
+    }
+
+    fn start_external_gmail_oauth(
+        &mut self,
+        starter: ExternalOAuthStarter,
+        client: GoogleClientConfig,
+        login_hint: Option<String>,
+        reauth_account_id: Option<AccountId>,
+    ) -> bool {
+        let callback_scheme = match client.ios_callback_scheme() {
+            Ok(s) => s,
+            Err(err) => {
+                self.record_gmail_oauth_error(err.to_string(), reauth_account_id);
+                return false;
+            }
+        };
+        let redirect_uri = match client.ios_redirect_uri() {
+            Ok(u) => u,
+            Err(err) => {
+                self.record_gmail_oauth_error(err.to_string(), reauth_account_id);
+                return false;
+            }
+        };
+        let pkce = generate_pkce();
+        let state = generate_state();
+        let auth_url = match build_authorization_url(
+            &client,
+            &redirect_uri,
+            &pkce.challenge,
+            &state,
+            login_hint.as_deref(),
+        ) {
+            Ok(u) => u,
+            Err(err) => {
+                self.record_gmail_oauth_error(err.to_string(), reauth_account_id);
+                return false;
+            }
+        };
+
+        self.pending_external_oauth = Some(PendingExternalOAuth {
+            client,
+            redirect_uri,
+            pkce_verifier: pkce.verifier,
+            state,
+            reauth_account_id: reauth_account_id.clone(),
+        });
+
+        if let Err(err) = starter(&auth_url, &callback_scheme) {
+            self.pending_external_oauth = None;
+            self.record_gmail_oauth_error(err, reauth_account_id);
+            return false;
+        }
+
+        self.last_opened_url = Some(auth_url);
+        self.add_account.busy = true;
+        self.add_account.error = None;
+        self.add_account.error_field = None;
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Completes an in-flight external Gmail OAuth flow (such as iOS `ASWebAuthenticationSession`)
+    /// with either the redirected callback URL or a cancellation/error message.
+    pub fn complete_external_gmail_oauth(&mut self, result: Result<&str, &str>) -> bool {
+        let Some(pending) = self.pending_external_oauth.take() else {
+            return false;
+        };
+
+        let callback_url = match result {
+            Ok(url) => url,
+            Err(err) => {
+                self.record_gmail_oauth_error(err.to_string(), pending.reauth_account_id);
+                return false;
+            }
+        };
+
+        let code = match parse_callback_url(callback_url, &pending.state) {
+            Ok(code) => code,
+            Err(err) => {
+                self.record_gmail_oauth_error(err.to_string(), pending.reauth_account_id);
+                return false;
+            }
+        };
+
+        let rt = self.ensure_sync_runtime();
+        let mgr_opt = self.account_manager.clone();
+        let cred_store_opt = self.credential_store.clone();
+        let store = self.store.clone();
+        let handle_opt = self.app_handle.clone();
+        let pending_events = Arc::clone(&self.pending_account_events);
+        let in_flight = Arc::clone(&self.in_flight_account_tasks);
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        rt.spawn(async move {
+            let res = Self::finish_gmail_code_exchange(
+                pending.client,
+                code,
+                pending.redirect_uri,
+                pending.pkce_verifier,
+                mgr_opt,
+                cred_store_opt,
+                store,
+                handle_opt.clone(),
+            )
+            .await;
+
+            let ev = AccountTaskEvent::UpsertFinished {
+                result: res,
+                error_field: None,
+                reauth_account_id: pending.reauth_account_id,
+            };
+            Self::dispatch_gmail_upsert_event(ev, handle_opt, &pending_events);
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        true
+    }
+
+    /// Starts Google OAuth2 PKCE sign-in (new `Account` or re-auth), using the external native
+    /// presenter on iOS when installed or desktop loopback otherwise.
     pub fn start_gmail_oauth(
         &mut self,
         login_hint: Option<String>,
@@ -643,24 +909,19 @@ impl NormieApp {
         let client = match self.google_client_config() {
             Ok(c) => c,
             Err(err) => {
-                self.add_account.error = Some(err.clone());
-                if let Some(id) = reauth_account_id {
-                    self.sign_in_errors.insert(id, err);
-                }
-                self.version = self.version.wrapping_add(1);
+                self.record_gmail_oauth_error(err, reauth_account_id);
                 return false;
             }
         };
 
+        if let Some(starter) = self.external_oauth_starter.clone() {
+            return self.start_external_gmail_oauth(starter, client, login_hint, reauth_account_id);
+        }
+
         let session = match LoopbackAuthSession::bind() {
             Ok(s) => s,
             Err(err) => {
-                let msg = err.to_string();
-                self.add_account.error = Some(msg.clone());
-                if let Some(id) = reauth_account_id {
-                    self.sign_in_errors.insert(id, msg);
-                }
-                self.version = self.version.wrapping_add(1);
+                self.record_gmail_oauth_error(err.to_string(), reauth_account_id);
                 return false;
             }
         };
@@ -676,12 +937,7 @@ impl NormieApp {
         ) {
             Ok(u) => u,
             Err(err) => {
-                let msg = err.to_string();
-                self.add_account.error = Some(msg.clone());
-                if let Some(id) = reauth_account_id {
-                    self.sign_in_errors.insert(id, msg);
-                }
-                self.version = self.version.wrapping_add(1);
+                self.record_gmail_oauth_error(err.to_string(), reauth_account_id);
                 return false;
             }
         };
@@ -690,6 +946,7 @@ impl NormieApp {
         if let Some(tx) = tx {
             let _ = tx.open_url(&auth_url);
         } else if self.app_handle.is_some() {
+            #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg(&auth_url)
                 .spawn();
@@ -715,50 +972,17 @@ impl NormieApp {
                     .wait_for_code(&state, Duration::from_secs(300))
                     .await
                     .map_err(|e| e.to_string())?;
-                let http = reqwest::Client::new();
-                let now_ms = normie_core::current_epoch_ms();
-                let tokens =
-                    exchange_code(&http, &client, &code, &redirect_uri, &pkce.verifier, now_ms)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                let email = fetch_gmail_address(&http, &client, &tokens.access_token)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                if let Some(mgr) = mgr_opt {
-                    let record = mgr
-                        .upsert_gmail_tokens(&email, tokens)
-                        .map_err(|e| e.to_string())?;
-                    if let Some(ref handle) = handle_opt {
-                        let acct = record.to_account();
-                        let eng_cfg =
-                            SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
-                        let observer = Self::sync_observer_for_app(handle.clone());
-                        let _ = mgr
-                            .start_sync_for_record(&record, eng_cfg, observer, Some(client))
-                            .await;
-                    }
-                    Ok(record)
-                } else {
-                    let id = account_id_for_gmail(&email);
-                    if let Some(cs) = cred_store_opt {
-                        let payload = serde_json::to_vec(&tokens.to_secret_payload())
-                            .map_err(|e| e.to_string())?;
-                        cs.write(&account_service_name(&id), &id, &payload)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    store
-                        .upsert_account(&id, AccountKind::Gmail, &email)
-                        .map_err(|e| e.to_string())?;
-                    Ok(AccountRecord {
-                        id,
-                        kind: AccountKind::Gmail,
-                        email,
-                        status: ElectronAccountStatus::Ok,
-                        identities: None,
-                        settings: None,
-                    })
-                }
+                Self::finish_gmail_code_exchange(
+                    client,
+                    code,
+                    redirect_uri,
+                    pkce.verifier,
+                    mgr_opt,
+                    cred_store_opt,
+                    store,
+                    handle_opt.clone(),
+                )
+                .await
             }
             .await;
 
@@ -767,17 +991,7 @@ impl NormieApp {
                 error_field: None,
                 reauth_account_id,
             };
-            if let Some(handle) = handle_opt {
-                handle.update(move |app, _| {
-                    app.on_account_task_event(ev);
-                });
-                handle.open();
-            } else {
-                pending_events
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(ev);
-            }
+            Self::dispatch_gmail_upsert_event(ev, handle_opt, &pending_events);
             in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
 
@@ -815,6 +1029,12 @@ impl NormieApp {
                 let _ = cs.delete(&account_service_name(&id));
             }
             let _ = self.store.remove_account(&id);
+            if let Some(ref path) = self.accounts_path
+                && let Ok(mut records) = normie_core::safe_storage::read_accounts_file(path)
+            {
+                records.retain(|r| r.id != id);
+                let _ = normie_core::safe_storage::write_accounts_file(path, &records);
+            }
             self.apply_account_removal_local(&id);
         }
     }

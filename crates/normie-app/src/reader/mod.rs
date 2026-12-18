@@ -1,14 +1,17 @@
 //! Isolated HTML Reader: CSP, Shadow DOM rendering, external-only link policy,
 //! keyboard handoff, and `WKWebView` lifecycle.
 
+pub mod webview_ios;
 #[cfg(target_os = "macos")]
 pub mod webview_macos;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub mod webview_stub;
 
+#[cfg(target_os = "ios")]
+pub use webview_ios as webview;
 #[cfg(target_os = "macos")]
 pub use webview_macos as webview;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use webview_stub as webview;
 
 use crate::app::NormieApp;
@@ -329,6 +332,7 @@ pub fn build_reader_html(
     let _ = write!(
         out,
         "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
          <style>\
          :root {{ color-scheme: {scheme}; }}\
@@ -347,6 +351,12 @@ pub fn build_reader_html(
          .attachment {{ display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 6px; background: {line}; font-size: 12px; }}\
          .attachment .size {{ color: {fg3}; }}\
          .attachment button {{ font: inherit; color: {fg}; background: {line2}; border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer; }}\
+         @media (max-width: 600px) {{\
+         html, body {{ font-size: 16px; line-height: 1.55; -webkit-text-size-adjust: 100%; }}\
+         body {{ padding: 0 14px 32px; }}\
+         .html {{ padding: 12px; }}\
+         .attachment button {{ min-height: 44px; padding: 8px 12px; }}\
+         }}\
          </style></head><body>"
     );
 
@@ -437,6 +447,8 @@ pub struct OpenReader {
     pub session_allowed_messages: HashSet<i64>,
     pub last_attachment_event: Option<String>,
     pub status_note: Option<String>,
+    pub can_remind: bool,
+    pub reminder_due_at: Option<i64>,
     pub render_revision: u64,
 }
 
@@ -499,6 +511,17 @@ struct LoadedKey {
     revision: u64,
     csp_remote: bool,
     dark: bool,
+    palette_sig: (String, String, String, String, String),
+}
+
+fn palette_sig(palette: &ThemePalette) -> (String, String, String, String, String) {
+    (
+        color_hex(palette.ground),
+        color_hex(palette.fg),
+        color_hex(palette.fg3),
+        color_hex(palette.line),
+        color_hex(palette.line2),
+    )
 }
 
 /// Hosts the `NativeView` slot and lazily manages the platform `WKWebView` bridge when a real window exists.
@@ -547,11 +570,15 @@ impl ReaderHost {
             revision: open.render_revision,
             csp_remote,
             dark: palette.is_dark,
+            palette_sig: palette_sig(palette),
         };
         let in_window = self.native_view.in_window();
         let needs_html = self.last_html_key.borrow().as_ref() != Some(&desired);
         let needs_load = in_window && self.loaded.borrow().as_ref() != Some(&desired);
         if !needs_html && !needs_load {
+            if in_window && let Some(bridge) = self.bridge.borrow().as_ref() {
+                bridge.set_scrolls_to_top(true);
+            }
             return;
         }
 
@@ -573,12 +600,12 @@ impl ReaderHost {
             }
         }
 
-        if needs_load
-            && let Some(bridge) = self.bridge.borrow().as_ref()
-            && let Some(html) = self.last_html.borrow().as_deref()
-        {
-            bridge.load_html(html);
-            *self.loaded.borrow_mut() = Some(desired);
+        if let Some(bridge) = self.bridge.borrow().as_ref() {
+            bridge.set_scrolls_to_top(true);
+            if needs_load && let Some(html) = self.last_html.borrow().as_deref() {
+                bridge.load_html(html);
+                *self.loaded.borrow_mut() = Some(desired);
+            }
         }
     }
 
@@ -605,6 +632,15 @@ impl ReaderHost {
     pub fn clear_loaded(&self) {
         *self.loaded.borrow_mut() = None;
         *self.last_html_key.borrow_mut() = None;
+    }
+
+    /// Returns `true` when `NativeView` just entered a window (`in_window() == true`) after
+    /// building HTML headlessly on the previous frame, so `poll_app` triggers a rebuild to attach
+    /// and load `WKWebView`.
+    pub fn needs_window_attach_sync(&self) -> bool {
+        self.native_view.in_window()
+            && self.loaded.borrow().is_none()
+            && self.last_html.borrow().is_some()
     }
 }
 
