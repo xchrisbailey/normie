@@ -259,6 +259,7 @@ impl NormieApp {
         self.palette.selected = 0;
         self.search.reset(false);
         self.key_help_open = false;
+        self.reader_more_open = false;
         self.label_picker = LabelPickerState {
             open: true,
             thread_key: row.key,
@@ -298,6 +299,7 @@ impl NormieApp {
             || self.key_help_open
             || self.search.open
             || self.when_picker.open
+            || self.reader_more_open
             || self.row_swipe.more_menu_key.is_some();
         self.palette.open = false;
         self.palette.query.clear();
@@ -308,6 +310,7 @@ impl NormieApp {
         self.search.reset(false);
         self.key_help_open = false;
         self.when_picker.close();
+        self.reader_more_open = false;
         self.row_swipe.more_menu_key = None;
         self.resolver.reset();
         if was_open {

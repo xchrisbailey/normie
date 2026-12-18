@@ -59,14 +59,6 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -
                 a11y_label,
             )
         }
-        AccountSyncStatus::Syncing => (
-            "Syncing…".to_string(),
-            palette.fg2,
-            palette.accent,
-            palette.paper,
-            palette.line,
-            "Sync status: Syncing".to_string(),
-        ),
         _ if state.network_offline => (
             "Offline".to_string(),
             palette.ansi[1],
@@ -74,6 +66,14 @@ pub fn view(state: &NormieApp, palette: &ThemePalette, label_style: TextStyle) -
             palette.paper,
             palette.line2,
             "Sync status: Offline".to_string(),
+        ),
+        AccountSyncStatus::Syncing => (
+            "Syncing…".to_string(),
+            palette.fg2,
+            palette.accent,
+            palette.paper,
+            palette.line,
+            "Sync status: Syncing".to_string(),
         ),
         AccountSyncStatus::Error(msg) => (
             "Sync error".to_string(),

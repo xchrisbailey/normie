@@ -53,6 +53,7 @@ impl NormieApp {
         if self.reader.is_none() {
             return;
         }
+        self.reader_more_open = false;
         self.reader_host.resign_focus();
         self.reader_host.clear_loaded();
         self.reader = None;
@@ -61,6 +62,27 @@ impl NormieApp {
         if let Some(tx) = tx {
             tx.blur();
         }
+    }
+
+    /// Opens the mobile Reader `More` action sheet, hiding/resigning `WKWebView` above it.
+    pub fn open_reader_more(&mut self, _tx: Option<&mut Tx>) {
+        if self.reader.is_none() {
+            return;
+        }
+        self.reader_host.resign_focus();
+        self.reader_more_open = true;
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Dismisses the mobile Reader `More` action sheet and restores Reader focus.
+    pub fn close_reader_more(&mut self, tx: Option<&mut Tx>) {
+        if !self.reader_more_open {
+            return;
+        }
+        self.reader_more_open = false;
+        self.version = self.version.wrapping_add(1);
+        self.restore_reader_focus_if_needed(tx);
     }
 
     /// Unlocks remote images for the active `Thread` (`always == false`, `i`) or permanently for
@@ -115,6 +137,17 @@ impl NormieApp {
 
     /// Handles an attachment Open/Save click forwarded from Shadow DOM via `WKScriptMessageHandler`.
     pub fn handle_reader_attachment(&mut self, action: &str, message_id: i64, index: usize) {
+        self.handle_reader_attachment_with_tx(action, message_id, index, None);
+    }
+
+    /// Handles an attachment Open/Save click with an optional Rune [`Tx`] (used on iOS for share sheets).
+    pub fn handle_reader_attachment_with_tx(
+        &mut self,
+        action: &str,
+        message_id: i64,
+        index: usize,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(open) = self.reader.as_mut() else {
             return;
         };
@@ -153,18 +186,57 @@ impl NormieApp {
                 ),
                 Err(err) => format!("Couldn't open \"{display_name}\": {err}"),
             },
-            "save" => match self.attachments.save_attachment(&content) {
-                Ok(Some(dest)) => format!("Saved {}", dest.display()),
-                Ok(None) => {
-                    self.version = self.version.wrapping_add(1);
-                    return;
+            "save" => {
+                if cfg!(target_os = "ios") && self.attachments.uses_system_save_chooser() {
+                    match self.attachments.stage_attachment_file(&content) {
+                        Ok(staged) => {
+                            if let Some(tx) = tx {
+                                let name_for_cb = display_name.clone();
+                                tx.share(
+                                    rune::Share::new().file(&staged).title(&display_name),
+                                    "reader-webview",
+                                    move |app: &mut NormieApp, res, _| {
+                                        if let Some(open) = app.reader.as_mut() {
+                                            open.status_note = Some(match res {
+                                                Ok(Some(_)) => format!("Shared {name_for_cb}"),
+                                                Ok(None) => {
+                                                    format!("Cancelled sharing {name_for_cb}")
+                                                }
+                                                Err(err) => format!(
+                                                    "Couldn't share \"{name_for_cb}\": {err}"
+                                                ),
+                                            });
+                                            app.version = app.version.wrapping_add(1);
+                                        }
+                                    },
+                                );
+                                format!("Sharing {display_name}…")
+                            } else {
+                                match crate::attachments::ios_share_file(&staged) {
+                                    Ok(()) => format!("Shared {display_name}"),
+                                    Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                                }
+                            }
+                        }
+                        Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                    }
+                } else {
+                    match self.attachments.save_attachment(&content) {
+                        Ok(Some(dest)) => format!("Saved {}", dest.display()),
+                        Ok(None) => {
+                            self.version = self.version.wrapping_add(1);
+                            return;
+                        }
+                        Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
+                    }
                 }
-                Err(err) => format!("Couldn't save \"{display_name}\": {err}"),
-            },
+            }
             _ => return,
         };
 
-        open.status_note = Some(note);
+        if let Some(open) = self.reader.as_mut() {
+            open.status_note = Some(note);
+        }
         self.version = self.version.wrapping_add(1);
     }
 

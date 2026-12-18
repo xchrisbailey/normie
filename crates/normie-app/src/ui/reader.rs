@@ -3,14 +3,22 @@
 use crate::app::NormieApp;
 use crate::commands::dispatch_command;
 use crate::reader::OpenReader;
+use crate::ui::inbox::is_compact_viewport;
 use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::ToastKind;
 use crate::ui::{icons, sync_badge};
-use rune::{Color, Cursor, El, Family, TextStyle, Tx, col, el, row, text};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Family, Haptic, ImpactStrength, Phase, SwipeEdge, TextStyle, Tx,
+    col, el, row, text,
+};
 
-/// Builds the Reader element tree centered at the configured zen column width.
+const EDGE_BACK_ZONE_PT: f32 = 24.0;
+const EDGE_BACK_THRESHOLD_PT: f32 = 56.0;
+
+/// Builds the Reader element tree centered at the configured zen column width (or full-screen on mobile).
 pub fn view(
     state: &NormieApp,
+    cx: &mut Cx<NormieApp>,
     open: &OpenReader,
     palette: &ThemePalette,
     titlebar_inset: f32,
@@ -20,8 +28,16 @@ pub fn view(
     let subject_style = TextStyle::new((base_size + 5.0).max(18.0), 600.0).family(Family::Sans);
     let label_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let mono_style = TextStyle::new((base_size - 1.0).max(11.0), 500.0).family(Family::Mono);
+    let is_compact = is_compact_viewport(cx);
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let col_w = state.appearance.column_width_px();
-    let top_drag_h = if titlebar_inset > 0.0 { 40.0 } else { 16.0 };
+    let top_drag_h = if is_compact {
+        safe_top.max(8.0)
+    } else if titlebar_inset > 0.0 {
+        40.0_f32.max(safe_top)
+    } else {
+        16.0_f32.max(safe_top)
+    };
 
     // Sync document HTML / WKWebView state when not covered by a modal overlay.
     state
@@ -65,138 +81,150 @@ pub fn view(
         btn
     };
 
-    let toolbar = col()
+    let mut back_btn = row()
+        .key("reader-back")
+        .role("button")
+        .label("Back to Unified Inbox")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .gap(4.0)
+        .center_y()
+        .radius(if is_compact { 10.0 } else { 6.0 })
+        .fill(Color::TRANSPARENT)
+        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+            dispatch_command(app, "reader.close", Some(tx));
+        })
+        .child(icons::svg_icon(&icons::BACK_ICON, 16.0, palette.fg2))
+        .child(text("Back").font(bold_style).color(palette.fg));
+    if is_compact {
+        back_btn = back_btn.min_w(44.0).h(44.0).px(10.0);
+    } else {
+        back_btn = back_btn.px(8.0).py(5.0);
+    }
+
+    let mut toolbar_inner = row()
+        .w_full()
+        .max_w(col_w)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(back_btn);
+
+    if is_compact {
+        toolbar_inner =
+            toolbar_inner
+                .min_h(44.0)
+                .child(sync_badge::view(state, palette, label_style));
+    } else {
+        toolbar_inner = toolbar_inner.h(36.0).child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(sync_badge::view(state, palette, label_style))
+                .child(toolbar_btn(
+                    "reader-reply",
+                    "Reply",
+                    Some(&icons::REPLY_ICON),
+                    "Reply".to_string(),
+                    "compose.reply",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-reply-all",
+                    "Reply All",
+                    None,
+                    "All".to_string(),
+                    "compose.replyAll",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-forward",
+                    "Forward",
+                    None,
+                    "Fwd".to_string(),
+                    "compose.forward",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-star",
+                    if is_starred { "Unstar" } else { "Star" },
+                    Some(if is_starred {
+                        &icons::STAR_FILLED_ICON
+                    } else {
+                        &icons::STAR_ICON
+                    }),
+                    String::new(),
+                    "thread.star",
+                    is_starred,
+                ))
+                .child(toolbar_btn(
+                    "reader-read",
+                    if is_unread {
+                        "Mark Read"
+                    } else {
+                        "Mark Unread"
+                    },
+                    None,
+                    if is_unread {
+                        "Read".to_string()
+                    } else {
+                        "Unread".to_string()
+                    },
+                    "thread.toggleRead",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-mute",
+                    if is_muted { "Unmute" } else { "Mute" },
+                    None,
+                    if is_muted {
+                        "Unmute".to_string()
+                    } else {
+                        "Mute".to_string()
+                    },
+                    "thread.mute",
+                    is_muted,
+                ))
+                .child(toolbar_btn(
+                    "reader-label",
+                    "Apply Label",
+                    None,
+                    "Label".to_string(),
+                    "thread.label",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-delete",
+                    "Delete",
+                    None,
+                    "#".to_string(),
+                    "thread.delete",
+                    false,
+                ))
+                .child(toolbar_btn(
+                    "reader-done",
+                    "Done",
+                    Some(&icons::DONE_ICON),
+                    "Done".to_string(),
+                    "thread.done",
+                    false,
+                )),
+        );
+    }
+
+    let mut toolbar = col()
         .key("reader-bar")
         .role("toolbar")
         .label("Thread")
         .w_full()
         .pt(top_drag_h)
-        .pb(10.0)
-        .window_drag()
+        .pb(if is_compact { 4.0 } else { 10.0 })
         .items_center()
         .fill(palette.ground)
-        .child(
-            row()
-                .w_full()
-                .max_w(col_w)
-                .h(36.0)
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .key("reader-back")
-                        .role("button")
-                        .label("Back to Unified Inbox")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(8.0)
-                        .py(5.0)
-                        .gap(4.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(Color::TRANSPARENT)
-                        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                            dispatch_command(app, "reader.close", Some(tx));
-                        })
-                        .child(icons::svg_icon(&icons::BACK_ICON, 16.0, palette.fg2))
-                        .child(text("Back").font(bold_style).color(palette.fg)),
-                )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(sync_badge::view(state, palette, label_style))
-                        .child(toolbar_btn(
-                            "reader-reply",
-                            "Reply",
-                            Some(&icons::REPLY_ICON),
-                            "Reply".to_string(),
-                            "compose.reply",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-reply-all",
-                            "Reply All",
-                            None,
-                            "All".to_string(),
-                            "compose.replyAll",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-forward",
-                            "Forward",
-                            None,
-                            "Fwd".to_string(),
-                            "compose.forward",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-star",
-                            if is_starred { "Unstar" } else { "Star" },
-                            Some(if is_starred {
-                                &icons::STAR_FILLED_ICON
-                            } else {
-                                &icons::STAR_ICON
-                            }),
-                            String::new(),
-                            "thread.star",
-                            is_starred,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-read",
-                            if is_unread {
-                                "Mark Read"
-                            } else {
-                                "Mark Unread"
-                            },
-                            None,
-                            if is_unread {
-                                "Read".to_string()
-                            } else {
-                                "Unread".to_string()
-                            },
-                            "thread.toggleRead",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-mute",
-                            if is_muted { "Unmute" } else { "Mute" },
-                            None,
-                            if is_muted {
-                                "Unmute".to_string()
-                            } else {
-                                "Mute".to_string()
-                            },
-                            "thread.mute",
-                            is_muted,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-label",
-                            "Apply Label",
-                            None,
-                            "Label".to_string(),
-                            "thread.label",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-delete",
-                            "Delete",
-                            None,
-                            "#".to_string(),
-                            "thread.delete",
-                            false,
-                        ))
-                        .child(toolbar_btn(
-                            "reader-done",
-                            "Done",
-                            Some(&icons::DONE_ICON),
-                            "Done".to_string(),
-                            "thread.done",
-                            false,
-                        )),
-                ),
-        );
+        .child(toolbar_inner);
+    if !is_compact {
+        toolbar = toolbar.window_drag();
+    }
 
     let subject_text = if open.subject.is_empty() {
         "(no subject)"
@@ -211,7 +239,7 @@ pub fn view(
         .key("reader-subject")
         .w_full()
         .max_w(col_w)
-        .py(14.0)
+        .py(if is_compact { 8.0 } else { 14.0 })
         .gap(8.0)
         .fill(palette.ground)
         .child(
@@ -242,11 +270,29 @@ pub fn view(
         .key("reader-root")
         .w_full()
         .h_full()
-        .px(24.0)
+        .pl(if is_compact { 12.0 + safe_left } else { 24.0 })
+        .pr(if is_compact { 12.0 + safe_right } else { 24.0 })
         .items_center()
         .fill(palette.ground)
         .child(toolbar)
         .child(subject_header);
+
+    if is_compact {
+        root = root.on_edge_drag(
+            SwipeEdge::Left,
+            EDGE_BACK_ZONE_PT,
+            |app: &mut NormieApp, d: &mut Drag, tx: &mut Tx| {
+                if d.phase == Phase::Up
+                    && !d.cancelled()
+                    && d.dx >= EDGE_BACK_THRESHOLD_PT
+                    && d.dx > d.dy.abs() * 1.25
+                {
+                    tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                    app.close_reader(Some(tx));
+                }
+            },
+        );
+    }
 
     let blocked_count = open.blocked_message_count();
     if blocked_count > 0 {
@@ -260,64 +306,112 @@ pub fn view(
                        caption: &'static str,
                        shortcut: &'static str,
                        cmd_id: &'static str| {
-            row()
+            let mut btn = row()
                 .key(key)
                 .role("button")
                 .label(a11y_label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(4.0)
                 .gap(5.0)
-                .center_y()
-                .radius(5.0)
+                .center()
+                .radius(if is_compact { 8.0 } else { 5.0 })
                 .fill(palette.sel)
                 .border(1.0, palette.line2)
                 .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
                     dispatch_command(app, cmd_id, Some(tx));
                 })
-                .child(text(caption).font(label_style).color(palette.fg))
-                .child(text(shortcut).font(mono_style).color(palette.fg2))
+                .child(text(caption).font(label_style).color(palette.fg));
+            if is_compact {
+                btn = btn.grow(1.0).min_w(44.0).min_h(44.0).px(10.0).py(8.0);
+            } else {
+                btn = btn
+                    .px(8.0)
+                    .py(4.0)
+                    .child(text(shortcut).font(mono_style).color(palette.fg2));
+            }
+            btn
         };
-        let images_bar = row()
-            .key("images-bar")
-            .role("note")
-            .w_full()
-            .max_w(col_w)
-            .px(12.0)
-            .py(8.0)
-            .gap(10.0)
-            .center_y()
-            .radius(8.0)
-            .fill(palette.well)
-            .border(1.0, palette.line)
-            .child(
-                text("Remote images are hidden. Loading them tells the sender you opened this.")
-                    .font(label_style)
-                    .color(palette.fg2)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap(),
-            )
-            .child(
+        let images_bar =
+            if is_compact {
+                col()
+                .key("images-bar")
+                .role("note")
+                .w_full()
+                .max_w(col_w)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(palette.well)
+                .border(1.0, palette.line)
+                .child(
+                    text("Remote images are hidden. Loading them tells the sender you opened this.")
+                        .font(label_style)
+                        .color(palette.fg2)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(img_btn(
+                            "load-images-btn",
+                            "Load images",
+                            "Load images",
+                            "i",
+                            "reader.images",
+                        ))
+                        .child(img_btn(
+                            "always-images-btn",
+                            always_label,
+                            always_label,
+                            "⇧I",
+                            "reader.imagesAlways",
+                        )),
+                )
+            } else {
                 row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(img_btn(
-                        "load-images-btn",
-                        "Load images",
-                        "Load images",
-                        "i",
-                        "reader.images",
-                    ))
-                    .child(img_btn(
-                        "always-images-btn",
-                        always_label,
-                        always_label,
-                        "⇧I",
-                        "reader.imagesAlways",
-                    )),
-            );
+                .key("images-bar")
+                .role("note")
+                .w_full()
+                .max_w(col_w)
+                .px(12.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .fill(palette.well)
+                .border(1.0, palette.line)
+                .child(
+                    text("Remote images are hidden. Loading them tells the sender you opened this.")
+                        .font(label_style)
+                        .color(palette.fg2)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(img_btn(
+                            "load-images-btn",
+                            "Load images",
+                            "Load images",
+                            "i",
+                            "reader.images",
+                        ))
+                        .child(img_btn(
+                            "always-images-btn",
+                            always_label,
+                            always_label,
+                            "⇧I",
+                            "reader.imagesAlways",
+                        )),
+                )
+            };
         root = root.child(images_bar);
     }
 
@@ -372,9 +466,9 @@ pub fn view(
         );
     }
 
-    // Whenever a modal overlay (Palette, KeyHelp, Settings) is open above the Reader, unmount the
-    // NativeView so the WKWebView never composites on top of Rune's modal layer and cannot steal
-    // keyboard input.
+    // Whenever a modal overlay (Palette, KeyHelp, Settings, More sheet) is open above the Reader,
+    // unmount the NativeView so the WKWebView never composites on top of Rune's modal layer and
+    // cannot steal keyboard input.
     if state.has_modal_overlay() {
         root = root.child(
             el().key("reader-hidden-under-modal")
@@ -403,6 +497,212 @@ pub fn view(
                 .fill(palette.ground)
                 .native_view(&state.reader_host.native_view),
         );
+    }
+
+    if is_compact {
+        let bottom_btn = |key: &'static str,
+                          a11y_label: &'static str,
+                          icon: &'static rune::Icon,
+                          caption: &'static str,
+                          cmd_id: Option<&'static str>| {
+            row()
+                .key(key)
+                .role("button")
+                .label(a11y_label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(44.0)
+                .h(44.0)
+                .px(8.0)
+                .gap(5.0)
+                .center()
+                .radius(8.0)
+                .fill(palette.well)
+                .border(1.0, palette.line)
+                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                    tx.haptic(Haptic::Selection);
+                    if let Some(cmd) = cmd_id {
+                        dispatch_command(app, cmd, Some(tx));
+                    } else {
+                        app.open_reader_more(Some(tx));
+                    }
+                })
+                .child(icons::svg_icon(icon, 16.0, palette.fg))
+                .child(text(caption).font(label_style).color(palette.fg))
+        };
+
+        let bottom_bar = row()
+            .key("reader-bottom-bar")
+            .role("toolbar")
+            .label("Thread actions")
+            .w_full()
+            .max_w(col_w)
+            .pt(8.0)
+            .pb(safe_bottom.max(8.0))
+            .gap(8.0)
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
+            .fill(palette.ground)
+            .child(bottom_btn(
+                "reader-done",
+                "Done",
+                &icons::DONE_ICON,
+                "Done",
+                Some("thread.done"),
+            ))
+            .child(bottom_btn(
+                "reader-snooze",
+                "Snooze",
+                &icons::SNOOZE_ICON,
+                "Snooze",
+                Some("thread.snooze"),
+            ))
+            .child(bottom_btn(
+                "reader-reply",
+                "Reply",
+                &icons::REPLY_ICON,
+                "Reply",
+                Some("compose.reply"),
+            ))
+            .child(bottom_btn(
+                "reader-more",
+                "More",
+                &icons::MORE_ICON,
+                "More",
+                None,
+            ));
+
+        root = root.child(bottom_bar);
+    }
+
+    if state.reader_more_open {
+        let sheet_btn =
+            |key: &'static str, caption: &'static str, cmd_id: &'static str, accent: bool| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(caption)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(44.0)
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center_y()
+                    .fill(palette.well)
+                    .border(1.0, palette.line)
+                    .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                        tx.haptic(Haptic::Selection);
+                        app.close_reader_more(Some(tx));
+                        dispatch_command(app, cmd_id, Some(tx));
+                    })
+                    .child(text(caption).font(bold_style).color(if accent {
+                        palette.accent
+                    } else {
+                        palette.fg
+                    }))
+            };
+
+        let sheet = col()
+            .key("reader-more-sheet")
+            .role("dialog")
+            .label("More actions")
+            .w_full()
+            .max_w(460.0)
+            .px(16.0)
+            .pt(14.0)
+            .pb(safe_bottom.max(14.0))
+            .gap(8.0)
+            .radius(14.0)
+            .fill(palette.paper)
+            .border(1.0, palette.line2)
+            .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
+                app.close_reader_more(Some(tx));
+            })
+            .child(sheet_btn(
+                "reader-more-reply-all",
+                "Reply All",
+                "compose.replyAll",
+                false,
+            ))
+            .child(sheet_btn(
+                "reader-more-forward",
+                "Forward",
+                "compose.forward",
+                false,
+            ))
+            .child(sheet_btn(
+                "reader-more-star",
+                if is_starred { "Unstar" } else { "Star" },
+                "thread.star",
+                is_starred,
+            ))
+            .child(sheet_btn(
+                "reader-more-read",
+                if is_unread {
+                    "Mark Read"
+                } else {
+                    "Mark Unread"
+                },
+                "thread.toggleRead",
+                false,
+            ))
+            .child(sheet_btn(
+                "reader-more-label",
+                "Apply Label",
+                "thread.label",
+                false,
+            ))
+            .child(sheet_btn(
+                "reader-more-mute",
+                if is_muted { "Unmute" } else { "Mute" },
+                "thread.mute",
+                is_muted,
+            ))
+            .child(sheet_btn(
+                "reader-more-delete",
+                "Delete",
+                "thread.delete",
+                true,
+            ))
+            .child(
+                row()
+                    .key("reader-more-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(44.0)
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, palette.line)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.close_reader_more(Some(tx));
+                    })
+                    .child(text("Cancel").font(bold_style).color(palette.fg2)),
+            );
+
+        let backdrop = col()
+            .key("reader-more-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .px(12.0)
+            .pb(8.0)
+            .justify_end()
+            .items_center()
+            .fill(Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            })
+            .child(sheet);
+        root = root.child(backdrop);
     }
 
     root

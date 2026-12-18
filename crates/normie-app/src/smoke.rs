@@ -2211,6 +2211,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_desktop_shell_smoke()?;
     verify_mobile_inbox_smoke()?;
     verify_mobile_accounts_and_sync_smoke()?;
+    verify_mobile_reader_smoke()?;
 
     Ok(())
 }
@@ -3224,6 +3225,161 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
         return Err(format!(
             "unexpected overflow warnings on mobile Gmail re-auth banner: {banner_warnings:?}"
         ));
+    }
+
+    Ok(())
+}
+
+/// Verifies the mobile HTML Reader at iPhone 393×852 @3x: tap Thread to push Reader,
+/// safe areas, `>= 44 pt` targets, remote-image tap-to-load, Theme/ColorMode CSS update,
+/// bottom triage bar (`Done`, `Snooze`, `Reply`, `More`), and left-edge swipe back.
+pub fn verify_mobile_reader_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile reader smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile reader smoke store: {e}"))?;
+
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile reader smoke NormieApp")
+                .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let first = rt.state.rows[0].clone();
+    let first_row_key = format!("row-{}-{}", first.account_id, first.thread_key);
+    rt.try_click(&first_row_key)
+        .map_err(|e| format!("tap Thread row {first_row_key}: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    if rt.state.reader.is_none() || rt.native_views().len() != 1 {
+        return Err("tapping Thread row on mobile must push Reader and mount 1 NativeView".into());
+    }
+
+    for key in [
+        "reader-back",
+        "load-images-btn",
+        "always-images-btn",
+        "reader-done",
+        "reader-snooze",
+        "reader-reply",
+        "reader-more",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for mobile Reader target {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!(
+                "mobile Reader target {key} smaller than 44x44 pt: {}x{}",
+                rect[2], rect[3]
+            ));
+        }
+    }
+
+    let (back_rect, _) = rt
+        .presented("reader-back")
+        .ok_or_else(|| "missing reader-back".to_string())?;
+    if back_rect[1] < safe_area[0] {
+        return Err(format!(
+            "reader-back y={} violates top safe area {}",
+            back_rect[1], safe_area[0]
+        ));
+    }
+    let (done_rect, _) = rt
+        .presented("reader-done")
+        .ok_or_else(|| "missing reader-done".to_string())?;
+    if done_rect[1] + done_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "reader-done bottom={} violates bottom safe area {}",
+            done_rect[1] + done_rect[3],
+            852.0 - safe_area[2]
+        ));
+    }
+
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected mobile Reader overflow warnings: {warnings:?}"
+        ));
+    }
+
+    // Remote image toggle + Theme / Color Mode CSS snapshot update.
+    let initial_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing initial mobile Reader HTML snapshot".to_string())?;
+    if !initial_html
+        .contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1.0">"#)
+        || !initial_html.contains(crate::reader::build_csp(false))
+    {
+        return Err("mobile Reader HTML missing viewport meta or failed default CSP".into());
+    }
+    rt.try_click("load-images-btn")
+        .map_err(|e| format!("tap load-images-btn: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let unlocked_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot after load-images-btn".to_string())?;
+    if !unlocked_html.contains(crate::reader::build_csp(true)) {
+        return Err("load-images-btn did not unlock remote images in Reader HTML CSP".into());
+    }
+
+    rt.state
+        .choose_theme("dracula", ColorMode::Dark, true, None);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let dracula_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Dracula Reader HTML snapshot".to_string())?;
+    if !dracula_html.contains("color-scheme: dark;") || dracula_html == unlocked_html {
+        return Err("Theme/ColorMode change did not update mobile Reader HTML CSS".into());
+    }
+
+    // More sheet unmounts NativeView cleanly and restores on Cancel.
+    rt.try_click("reader-more")
+        .map_err(|e| format!("tap reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("reader-more-sheet").is_none() || !rt.native_views().is_empty() {
+        return Err("reader-more must open sheet and unmount NativeView".into());
+    }
+    rt.try_click("reader-more-cancel")
+        .map_err(|e| format!("tap reader-more-cancel: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("reader-more-sheet").is_some() || rt.native_views().len() != 1 {
+        return Err("reader-more-cancel must restore Reader NativeView".into());
+    }
+
+    // Bottom triage bar: Done archives active Thread.
+    rt.try_click("reader-done")
+        .map_err(|e| format!("tap reader-done: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.iter().any(|r| r.key == first.key) {
+        return Err("reader-done did not archive active Thread".into());
+    }
+
+    // Left-edge swipe back closes Reader back to Unified Inbox.
+    mobile_touch_swipe(&mut rt, 1, (8.0, 320.0), (140.0, 322.0), 0.2);
+    if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
+        return Err("left-edge swipe back did not close Reader to Unified Inbox".into());
     }
 
     Ok(())
