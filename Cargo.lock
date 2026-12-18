@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "normie-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "normie-bench"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "libc",
  "normie-app",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "normie-bundle"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "hex",
  "resvg",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "normie-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "normie-ios"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "normie-sync"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "normie-tear"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "mail-parser",
