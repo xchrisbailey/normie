@@ -175,6 +175,30 @@ impl NormieApp {
         self.rows.get(self.selected)
     }
 
+    /// Looks up a [`ThreadRow`] by `key` across visible `rows`, `all_rows`, and SQLite `Store`.
+    pub fn thread_row_by_key(&self, key: &str, parsed: Option<(&str, &str)>) -> Option<ThreadRow> {
+        self.rows
+            .iter()
+            .find(|r| r.key == key)
+            .cloned()
+            .or_else(|| self.all_rows.iter().find(|r| r.key == key).cloned())
+            .or_else(|| {
+                let (acct, tkey) = parsed
+                    .map(|(a, t)| (a.to_string(), t.to_string()))
+                    .or_else(|| parse_thread_key(key))?;
+                self.store.thread_row(&acct, &tkey).ok().flatten()
+            })
+    }
+
+    /// Returns the active Reader's [`ThreadRow`] when open, otherwise `self.selected_row()`.
+    pub fn active_thread_row(&self) -> Option<ThreadRow> {
+        if let Some(open) = self.reader.as_ref() {
+            self.thread_row_by_key(&open.key, Some((&open.account_id, &open.thread_key)))
+        } else {
+            self.selected_row().cloned()
+        }
+    }
+
     /// Moves selection to `index` (clamped to valid bounds), prefetches adjacent `Thread`s, and
     /// opens the newly selected `Thread` when the Reader is active.
     pub fn select_index(&mut self, index: usize, mut tx: Option<&mut Tx>) {
@@ -248,34 +272,12 @@ impl NormieApp {
 
     /// Opens the fuzzy-searchable `Label` picker modal overlay (`l`) for the active Reader or selected `Thread`.
     pub fn open_label_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
-        let target_row = if let Some(open) = self.reader.as_ref() {
-            self.rows
-                .iter()
-                .find(|r| r.key == open.key)
-                .cloned()
-                .or_else(|| self.all_rows.iter().find(|r| r.key == open.key).cloned())
-                .or_else(|| {
-                    self.store
-                        .thread_row(&open.account_id, &open.thread_key)
-                        .ok()
-                        .flatten()
-                })
-        } else {
-            self.selected_row().cloned()
-        };
-        let Some(row) = target_row else {
+        let Some(row) = self.active_thread_row() else {
             return false;
         };
         let label_set = self.store.labels(&row.account_id).unwrap_or_default();
-        self.row_swipe.reset();
-        self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.search.reset(false);
-        self.key_help_open = false;
-        self.reader_more_open = false;
+        self.dismiss_overlays();
         self.label_picker = LabelPickerState {
             open: true,
             thread_key: row.key,
@@ -286,25 +288,37 @@ impl NormieApp {
             query: TextEdit::new(""),
             selected: 0,
         };
-        self.resolver.reset();
         true
     }
 
     /// Opens or closes the `?` keyboard shortcut help overlay, resigning `WKWebView` focus on open.
     pub fn toggle_key_help(&mut self, tx: Option<&mut Tx>) {
-        self.key_help_open = !self.key_help_open;
-        if self.key_help_open {
+        let next = !self.key_help_open;
+        if next {
             self.reader_host.resign_focus();
-            self.palette.open = false;
-            self.palette.query.clear();
-            self.palette.selected = 0;
-            self.label_picker.open = false;
-            self.label_picker.query.clear();
-            self.label_picker.selected = 0;
-            self.search.open = false;
+            self.dismiss_overlays();
+            self.key_help_open = true;
         } else {
+            self.key_help_open = false;
+            self.resolver.reset();
             self.restore_reader_focus_if_needed(tx);
         }
+    }
+
+    /// Resets transient modal overlays, swipe state, and key chord resolver without changing Reader focus.
+    pub(super) fn dismiss_overlays(&mut self) {
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.label_picker.open = false;
+        self.label_picker.query.clear();
+        self.label_picker.selected = 0;
+        self.search.reset(false);
+        self.key_help_open = false;
+        self.when_picker.close();
+        self.reader_more_open = false;
         self.resolver.reset();
     }
 
@@ -317,18 +331,7 @@ impl NormieApp {
             || self.when_picker.open
             || self.reader_more_open
             || self.row_swipe.more_menu_key.is_some();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.label_picker.open = false;
-        self.label_picker.query.clear();
-        self.label_picker.selected = 0;
-        self.search.reset(false);
-        self.key_help_open = false;
-        self.when_picker.close();
-        self.reader_more_open = false;
-        self.row_swipe.more_menu_key = None;
-        self.resolver.reset();
+        self.dismiss_overlays();
         if was_open {
             self.restore_reader_focus_if_needed(tx);
         }
@@ -337,16 +340,9 @@ impl NormieApp {
     /// Opens the `/` Search modal overlay, resigning `WKWebView` focus if Reader is active.
     pub fn open_search(&mut self, _tx: Option<&mut Tx>) {
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.label_picker.open = false;
-        self.label_picker.query.clear();
-        self.label_picker.selected = 0;
-        self.key_help_open = false;
+        self.dismiss_overlays();
         self.settings_open = false;
         self.search.reset(true);
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
     }
 

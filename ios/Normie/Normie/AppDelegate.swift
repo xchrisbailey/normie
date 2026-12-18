@@ -153,11 +153,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         task.expirationHandler = {
             stateLock.lock()
-            let activeToken = token
-            stateLock.unlock()
-            if let activeToken {
+            if let activeToken = token {
                 normie_ios_bg_refresh_cancel(activeToken)
             }
+            stateLock.unlock()
         }
 
         DispatchQueue.global(qos: .utility).async {
@@ -174,36 +173,21 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             stateLock.lock()
             let toFree = token
             token = nil
-            stateLock.unlock()
             if let toFree {
                 normie_ios_bg_refresh_cancel_free(toFree)
             }
+            stateLock.unlock()
             ScheduledNotificationBridge.shared.flush()
             finish(ok)
         }
     }
 
     private func configureGoogleOAuthClient() {
-        let clientID = (Bundle.main.object(forInfoDictionaryKey: "GoogleOAuthClientID") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let reversedScheme = oauthCallbackSchemeFromBundle()
-
-        switch (clientID, reversedScheme) {
-        case let (.some(cid), .some(scheme)) where !cid.isEmpty && !scheme.isEmpty:
-            cid.withCString { cidPtr in
-                scheme.withCString { schemePtr in
-                    normie_ios_set_google_oauth_client(cidPtr, schemePtr)
-                }
-            }
-        case let (.some(cid), _) where !cid.isEmpty:
-            cid.withCString { cidPtr in
-                normie_ios_set_google_oauth_client(cidPtr, nil)
-            }
-        case let (_, .some(scheme)) where !scheme.isEmpty:
-            scheme.withCString { schemePtr in
+        if let reversedScheme = oauthCallbackSchemeFromBundle(), !reversedScheme.isEmpty {
+            reversedScheme.withCString { schemePtr in
                 normie_ios_set_google_oauth_client(nil, schemePtr)
             }
-        default:
+        } else {
             normie_ios_set_google_oauth_client(nil, nil)
         }
     }

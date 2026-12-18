@@ -26,7 +26,7 @@ mod desktop {
     use normie_sync::scheduler::{
         MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
     };
-    use normie_sync::sync_engine::{SyncEngineConfig, SyncObserver};
+    use normie_sync::sync_engine::SyncEngineConfig;
     use rune::{App, AppHandle, Tray, TraySpec};
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -372,40 +372,7 @@ mod desktop {
                 if !acct.identities.is_empty() {
                     eng_cfg.identities = acct.identities.into_iter().map(|i| i.address).collect();
                 }
-                let status_handle = app_handle.clone();
-                let inbox_handle = app_handle.clone();
-                let arrived_handle = app_handle.clone();
-                let pending_handle = app_handle.clone();
-                let failed_handle = app_handle.clone();
-                let observer = SyncObserver {
-                    on_status: Arc::new(move |account_id, status| {
-                        let id = account_id.to_string();
-                        status_handle.update(move |app, _| {
-                            app.set_sync_status(&id, status);
-                        });
-                    }),
-                    on_inbox_changed: Arc::new(move |_| {
-                        inbox_handle.update(|app, _| {
-                            let _ = app.refresh_inbox();
-                        });
-                    }),
-                    on_arrived_threads: Arc::new(move |keys| {
-                        arrived_handle.update(move |app, _| {
-                            let _ = app.refresh_inbox();
-                            app.on_arrived_threads(&keys);
-                        });
-                    }),
-                    on_pending_changed: Arc::new(move |pending| {
-                        pending_handle.update(move |app, _| {
-                            app.on_pending_status(pending);
-                        });
-                    }),
-                    on_change_failed: Arc::new(move |notice| {
-                        failed_handle.update(move |app, _| {
-                            app.on_change_failed(&notice);
-                        });
-                    }),
-                };
+                let observer = NormieApp::sync_observer_for_app(app_handle.clone());
 
                 let _ = rt.block_on(mgr.start_sync_for_record(
                     rec,

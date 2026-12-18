@@ -94,9 +94,9 @@ pub type ReplayRequester = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SyncRequester = Arc<dyn Fn() -> Vec<AccountId> + Send + Sync>;
 
 impl NormieApp {
-    /// Adds the selected `Thread`'s sender to the VIP list, or takes them off, and says so.
+    /// Adds the active or selected `Thread`'s sender to the VIP list, or takes them off, and says so.
     pub fn set_selected_sender_vip(&mut self, on: bool) -> bool {
-        let Some(sender) = self.selected_row().and_then(|r| r.tags.sender.clone()) else {
+        let Some(sender) = self.active_thread_row().and_then(|r| r.tags.sender) else {
             return false;
         };
         if let Err(err) = self.store.set_vip(&sender, on) {
@@ -126,7 +126,12 @@ impl NormieApp {
         undo_after: Option<ThreadAction>,
         tx: Option<&mut Tx>,
     ) -> bool {
-        let Some(key) = self.selected_row().map(|r| r.key.clone()) else {
+        let Some(key) = self
+            .reader
+            .as_ref()
+            .map(|r| r.key.clone())
+            .or_else(|| self.selected_row().map(|r| r.key.clone()))
+        else {
             return false;
         };
         self.triage_key(&key, action, optimistic, undo_after, tx, true)
@@ -141,11 +146,14 @@ impl NormieApp {
         tx: Option<&mut Tx>,
         scroll_selected: bool,
     ) -> bool {
-        let Some(row_idx) = self.rows.iter().position(|r| r.key == key) else {
+        let row_idx_opt = self.rows.iter().position(|r| r.key == key);
+        let Some(row) = (match row_idx_opt {
+            Some(idx) => Some(self.rows[idx].clone()),
+            None => self.thread_row_by_key(key, None),
+        }) else {
             return false;
         };
-        let row = self.rows[row_idx].clone();
-        let was_selected = row_idx == self.selected;
+        let was_selected = row_idx_opt.is_some_and(|idx| idx == self.selected);
 
         let is_snooze = matches!(action, ThreadAction::Snooze { .. });
         let updated = optimistic(&row);
@@ -155,24 +163,29 @@ impl NormieApp {
                 if let Some(slot) = self.all_rows.iter_mut().find(|r| r.key == row.key) {
                     *slot = next_row;
                 }
-                self.recompute_visible_rows();
+                if row_idx_opt.is_some() {
+                    self.recompute_visible_rows();
+                }
             }
             None => {
                 self.all_rows.retain(|r| r.key != row.key);
-                self.rows.retain(|r| r.key != row.key);
-                if self.rows.is_empty() {
-                    self.selected = 0;
-                } else if row_idx < self.selected {
-                    self.selected = self.selected.saturating_sub(1);
-                } else if self.selected >= self.rows.len() {
-                    self.selected = self.rows.len() - 1;
+                if let Some(row_idx) = row_idx_opt {
+                    self.rows.retain(|r| r.key != row.key);
+                    if self.rows.is_empty() {
+                        self.selected = 0;
+                    } else if row_idx < self.selected {
+                        self.selected = self.selected.saturating_sub(1);
+                    } else if self.selected >= self.rows.len() {
+                        self.selected = self.rows.len() - 1;
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 self.sync_tray();
                 self.sync_badge();
             }
         }
-        let left_view = was_removed || !self.rows.iter().any(|r| r.key == row.key);
+        let left_view =
+            was_removed || (row_idx_opt.is_some() && !self.rows.iter().any(|r| r.key == row.key));
         self.row_swipe.reset();
 
         let change_ids = match self.store.record_action(
@@ -206,26 +219,29 @@ impl NormieApp {
         let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
 
+        let reader_matches = self.reader.as_ref().is_some_and(|r| r.key == row.key);
         if left_view {
-            if self.reader.is_some() {
-                if self.rows.is_empty() {
+            if reader_matches {
+                if row_idx_opt.is_none() || self.rows.is_empty() {
                     self.close_reader(tx);
                 } else {
                     self.open_selected_thread(tx);
                 }
                 return true;
             }
-            self.prefetcher
-                .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
-            if scroll_selected
-                && was_selected
-                && let Some(tx) = tx
-                && let Some(next_row) = self.selected_row()
-            {
-                tx.scroll_into_view_in(
-                    "inbox-scroll",
-                    format!("row-{}-{}", next_row.account_id, next_row.thread_key),
-                );
+            if row_idx_opt.is_some() {
+                self.prefetcher
+                    .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+                if scroll_selected
+                    && was_selected
+                    && let Some(tx) = tx
+                    && let Some(next_row) = self.selected_row()
+                {
+                    tx.scroll_into_view_in(
+                        "inbox-scroll",
+                        format!("row-{}-{}", next_row.account_id, next_row.thread_key),
+                    );
+                }
             }
         } else if self.reader.is_some() {
             self.restore_reader_focus_if_needed(tx);
@@ -364,21 +380,14 @@ impl NormieApp {
         if !self.rows.iter().any(|r| r.key == key) {
             return false;
         }
-        self.row_swipe.reset();
-        self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.key_help_open = false;
-        self.search.reset(false);
+        self.dismiss_overlays();
         self.when_picker.open_mode(
             WhenPickerMode::Snooze {
                 thread_key: key.to_string(),
             },
             normie_core::current_epoch_ms(),
         );
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -427,9 +436,9 @@ impl NormieApp {
         self.triage_selected(ThreadAction::Done, |_| None, None, tx)
     }
 
-    /// Toggles Star (`\Flagged`) on the currently selected `Thread` optimistically.
+    /// Toggles Star (`\Flagged`) on the active Reader or selected `Thread` optimistically.
     pub fn toggle_selected_star(&mut self, tx: Option<&mut Tx>) -> bool {
-        let Some(row) = self.selected_row() else {
+        let Some(row) = self.active_thread_row() else {
             return false;
         };
         let on = !row.starred;
@@ -445,9 +454,9 @@ impl NormieApp {
         )
     }
 
-    /// Toggles Read / Unread (`\Seen`) on the currently selected `Thread` optimistically.
+    /// Toggles Read / Unread (`\Seen`) on the active Reader or selected `Thread` optimistically.
     pub fn toggle_selected_read(&mut self, tx: Option<&mut Tx>) -> bool {
-        let Some(row) = self.selected_row() else {
+        let Some(row) = self.active_thread_row() else {
             return false;
         };
         let mark_read = row.unread;
@@ -463,14 +472,14 @@ impl NormieApp {
         )
     }
 
-    /// Moves the currently selected `Thread` to Trash (`#`) after the undo hold window.
+    /// Moves the active Reader or selected `Thread` to Trash (`#`) after the undo hold window.
     pub fn delete_selected(&mut self, tx: Option<&mut Tx>) -> bool {
         self.triage_selected(ThreadAction::Delete, |_| None, None, tx)
     }
 
-    /// Mutes the selected `Thread` (or unmutes it if already muted).
+    /// Mutes the active Reader or selected `Thread` (or unmutes it if already muted).
     pub fn toggle_selected_mute(&mut self, tx: Option<&mut Tx>) -> bool {
-        let Some(row) = self.selected_row() else {
+        let Some(row) = self.active_thread_row() else {
             return false;
         };
         if row.tags.muted {
@@ -622,17 +631,11 @@ impl NormieApp {
             return false;
         };
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.key_help_open = false;
-        self.search.reset(false);
-        self.reader_more_open = false;
+        self.dismiss_overlays();
         self.when_picker.open_mode(
             WhenPickerMode::Snooze { thread_key },
             normie_core::current_epoch_ms(),
         );
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -662,15 +665,8 @@ impl NormieApp {
             );
             return false;
         };
-        self.row_swipe.reset();
-        self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
-        self.palette.open = false;
-        self.palette.query.clear();
-        self.palette.selected = 0;
-        self.key_help_open = false;
-        self.search.reset(false);
-        self.reader_more_open = false;
+        self.dismiss_overlays();
         self.when_picker.open_mode(
             WhenPickerMode::ThreadReminder {
                 account_id,
@@ -679,7 +675,6 @@ impl NormieApp {
             },
             normie_core::current_epoch_ms(),
         );
-        self.resolver.reset();
         self.version = self.version.wrapping_add(1);
         true
     }

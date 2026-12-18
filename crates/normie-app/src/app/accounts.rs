@@ -463,9 +463,10 @@ impl NormieApp {
         self.providers
             .retain(|p| p.account_id() != Some(account_id));
         self.prefetcher.invalidate_account(account_id);
-        self.outbox_items = self.store.list_outbox().unwrap_or_default();
+        self.undo_stack
+            .retain(|entry| entry.prev.account_id != account_id);
+        self.refresh_outbox();
         self.drafts = self.store.list_drafts().unwrap_or_default();
-        self.pending_status = self.store.pending_status().unwrap_or_default();
         if self.search.open {
             self.run_local_search();
         }

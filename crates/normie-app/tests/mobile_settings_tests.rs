@@ -161,6 +161,10 @@ fn mobile_settings_appearance_theme_color_mode_and_reader_css_393x852() {
         "theme-tile-normie",
         "theme-tile-catppuccin",
         "theme-tile-dracula",
+    ] {
+        assert_scroll_touch_target(&rt, key);
+    }
+    for hidden_key in [
         "settings-family-geist",
         "settings-family-katagami",
         "settings-font-sans",
@@ -168,7 +172,10 @@ fn mobile_settings_appearance_theme_color_mode_and_reader_css_393x852() {
         "settings-density-compact",
         "settings-reduce-motion",
     ] {
-        assert_scroll_touch_target(&rt, key);
+        assert!(
+            rt.find(hidden_key).is_none(),
+            "desktop Appearance control {hidden_key} must be hidden on mobile"
+        );
     }
 
     assert!(
@@ -480,29 +487,15 @@ fn mobile_settings_accounts_add_reauth_and_remove_cleans_sqlite_json_keychain_an
         "settings-add-icloud",
         "settings-add-imap",
         "settings-add-gmail",
-        &format!("account-identities-btn-{keep_id}"),
         &format!("settings-account-remove-{keep_id}"),
     ] {
         assert_scroll_touch_target(&rt, key);
     }
-
-    // Verify Identities editor fits cleanly on 393x852 with >= 44pt targets
-    rt.try_click(&format!("account-identities-btn-{keep_id}"))
-        .expect("open Identities editor");
-    assert_no_overflow(&rt, "mobile Settings -> Identities editor");
-    for key in [
-        "identity-default-0",
-        "identity-name-0",
-        "identity-address-0",
-        "identity-remove-0",
-        "identity-add-btn",
-        "identity-cancel-btn",
-        "identity-save-btn",
-    ] {
-        assert_scroll_touch_target(&rt, key);
-    }
-    rt.try_click("identity-cancel-btn")
-        .expect("close Identities editor");
+    assert!(
+        rt.find(&format!("account-identities-btn-{keep_id}"))
+            .is_none(),
+        "desktop Identities editor button must be hidden on mobile"
+    );
 
     rt.try_click("settings-add-icloud")
         .expect("open Add iCloud Account");
@@ -799,15 +792,23 @@ fn mobile_settings_splits_notifications_and_reordering_393x852() {
     assert_no_overflow(&rt, "mobile Settings -> Splits");
 
     for key in [
-        "split-new-btn",
         "split-notify-important",
         "split-notify-newsletters",
         "split-up-newsletters",
         "split-down-newsletters",
-        "split-edit-newsletters",
-        "split-delete-newsletters",
     ] {
         assert_scroll_touch_target(&rt, key);
+    }
+    for hidden_key in [
+        "split-new-btn",
+        "split-edit-newsletters",
+        "split-delete-newsletters",
+        "settings-split-form",
+    ] {
+        assert!(
+            rt.find(hidden_key).is_none(),
+            "desktop Split rule control {hidden_key} must be hidden on mobile"
+        );
     }
 
     // Toggle per-Split notification flags: Newsletters ON, Important OFF
@@ -875,14 +876,6 @@ fn mobile_settings_splits_notifications_and_reordering_393x852() {
         vec!["inbox", "newsletters", "important", "other", "vip"]
     );
 
-    // Form remains usable with keyboard inset open
-    rt.try_click("split-new-btn").expect("tap + New Split");
-    rt.set_keyboard_inset(310.0);
-    rt.frame(1.0 / 60.0);
-    assert_no_overflow(&rt, "mobile Settings -> Splits with keyboard");
-    rt.set_keyboard_inset(0.0);
-    rt.frame(1.0 / 60.0);
-
     // Close Settings and verify top Split pill strip reflects new order immediately
     rt.try_click("settings-close-btn").expect("close Settings");
     let news_x_after = rt.presented("split-tab-newsletters").unwrap().0[0];
@@ -891,4 +884,115 @@ fn mobile_settings_splits_notifications_and_reordering_393x852() {
         news_x_after < imp_x_after,
         "top pill strip must reflect reordered Splits: newsletters x={news_x_after}, important x={imp_x_after}"
     );
+}
+
+#[test]
+fn account_removal_refreshes_outbox_bg_handler_and_prunes_undo_stack() {
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new("remove-outbox-undo");
+    let store = Store::open(&tmp.db).unwrap();
+    let keep_id = "imap:keep@example.com";
+    let victim_id = "imap:victim@example.com";
+    for (id, email) in [
+        (keep_id, "keep@example.com"),
+        (victim_id, "victim@example.com"),
+    ] {
+        store.upsert_account(id, AccountKind::Imap, email).unwrap();
+    }
+    seed_account_data(&store, keep_id, "t-keep", "<keep@example.com>", "Keep");
+    seed_account_data(
+        &store,
+        victim_id,
+        "t-victim",
+        "<victim@example.com>",
+        "Victim",
+    );
+
+    let bg_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let mut app = NormieApp::with_config(
+        store.clone(),
+        Vec::new(),
+        Appearance::default(),
+        ColorMode::Dark,
+        "normie".to_string(),
+        Some(tmp.settings_path.clone()),
+        tmp.themes_dir.clone(),
+    )
+    .unwrap()
+    .with_accounts(vec![
+        Account {
+            id: keep_id.to_string(),
+            kind: AccountKind::Imap,
+            email: "keep@example.com".to_string(),
+            status: AccountStatus::Connected,
+            identities: Vec::new(),
+        },
+        Account {
+            id: victim_id.to_string(),
+            kind: AccountKind::Imap,
+            email: "victim@example.com".to_string(),
+            status: AccountStatus::Connected,
+            identities: Vec::new(),
+        },
+    ])
+    .with_outbox_bg_task_handler(Arc::new(move |active| {
+        bg_events_cb.lock().unwrap().push(active);
+    }));
+
+    // Enqueue an immediate Outbox item for victim_id (activates background task handler).
+    let now_ms = normie_core::current_epoch_ms();
+    store
+        .enqueue_outbox(
+            &OutgoingMessage {
+                account_id: victim_id.to_string(),
+                from: Address {
+                    name: None,
+                    address: "victim@example.com".to_string(),
+                },
+                to: vec![Address {
+                    name: None,
+                    address: "to@example.com".to_string(),
+                }],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Immediate".to_string(),
+                body: "hi".to_string(),
+                in_reply_to: None,
+                references: None,
+                attachments: Vec::new(),
+                remind_at: None,
+            },
+            "<immediate-victim@example.com>",
+            now_ms + 5_000,
+            now_ms,
+        )
+        .unwrap();
+    app.refresh_outbox();
+    assert_eq!(bg_events.lock().unwrap().as_slice(), &[true]);
+
+    // Push undo_stack entries for both accounts.
+    let keep_idx = app
+        .rows
+        .iter()
+        .position(|r| r.account_id == keep_id)
+        .unwrap();
+    app.selected = keep_idx;
+    assert!(app.toggle_selected_star(None));
+    let victim_idx = app
+        .rows
+        .iter()
+        .position(|r| r.account_id == victim_id)
+        .unwrap();
+    app.selected = victim_idx;
+    assert!(app.toggle_selected_star(None));
+    assert_eq!(app.undo_stack.len(), 2);
+
+    // Removing victim_id must call refresh_outbox() -> handler(false) and prune victim undo entries.
+    app.remove_account(victim_id);
+    assert_eq!(bg_events.lock().unwrap().as_slice(), &[true, false]);
+    assert_eq!(app.undo_stack.len(), 1);
+    assert_eq!(app.undo_stack[0].prev.account_id, keep_id);
 }
