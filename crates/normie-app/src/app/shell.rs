@@ -33,6 +33,7 @@ impl NormieApp {
     }
 
     /// Attaches or replaces the [`TraySink`] and synchronizes the live tray badge and menu.
+    #[cfg(target_os = "macos")]
     pub fn set_tray_sink(&mut self, sink: Arc<dyn TraySink>) {
         self.tray_sink = Some(sink);
         self.last_tray_snapshot = None;
@@ -40,11 +41,13 @@ impl NormieApp {
     }
 
     /// Returns the unread `Thread` count across the `Unified Inbox` shown on the menu-bar badge.
+    #[cfg(target_os = "macos")]
     pub fn tray_unread_count(&self) -> usize {
         tray_unread_count(&self.all_rows)
     }
 
     /// Synchronizes the menu-bar tray title and menu items whenever unread count or update readiness changes.
+    #[cfg(target_os = "macos")]
     pub fn sync_tray(&mut self) {
         let Some(ref sink) = self.tray_sink else {
             return;
@@ -60,6 +63,7 @@ impl NormieApp {
     }
 
     /// Forces a refresh of the menu-bar tray context menu (for example on `TrayEvent::MenuOpened`).
+    #[cfg(target_os = "macos")]
     pub fn refresh_tray_menu(&self) {
         let Some(ref sink) = self.tray_sink else {
             return;
@@ -73,6 +77,7 @@ impl NormieApp {
     pub fn on_window_closed(&mut self) {
         self.window_hidden = true;
         self.reader_host.resign_focus();
+        #[cfg(target_os = "macos")]
         if !rune::quitting()
             && let Some(ref handle) = self.app_handle
         {
@@ -84,6 +89,7 @@ impl NormieApp {
     pub fn reopen_main_window(&mut self, _tx: Option<&mut Tx>) {
         self.window_hidden = false;
         if let Some(ref handle) = self.app_handle {
+            #[cfg(target_os = "macos")]
             handle.set_dock_icon(true);
             handle.open();
         }
@@ -93,6 +99,7 @@ impl NormieApp {
     ///
     /// When `is_packaged` is `true`, if the user has not disabled launch-at-login and the system
     /// login item is not yet registered (`Disabled`), registers it while ignoring benign errors.
+    #[cfg(target_os = "macos")]
     pub fn sync_launch_at_login_on_startup(&mut self, is_packaged: bool) {
         if !is_packaged {
             return;
@@ -115,23 +122,27 @@ impl NormieApp {
     }
 
     /// Toggles launch-at-login registration through the configured [`LoginItemBackend`].
+    #[cfg(target_os = "macos")]
     pub fn toggle_launch_at_login(&mut self) -> bool {
         let target = !self.login_item_status.is_enabled();
         self.set_launch_at_login(target)
     }
 
     /// Sets launch-at-login registration to `enabled` (off the UI thread when `app_handle` is live).
+    #[cfg(target_os = "macos")]
     pub fn set_launch_at_login(&mut self, enabled: bool) -> bool {
         self.request_launch_at_login(enabled, false)
     }
 
     /// Toggles launch-at-login from a command, where no Settings row shows the outcome, so a
     /// toast announces it.
+    #[cfg(target_os = "macos")]
     pub fn toggle_launch_at_login_announced(&mut self) -> bool {
         let target = !self.login_item_status.is_enabled();
         self.request_launch_at_login(target, true)
     }
 
+    #[cfg(target_os = "macos")]
     fn request_launch_at_login(&mut self, enabled: bool, announce: bool) -> bool {
         self.login_item_note = None;
         if let Some(handle) = self.app_handle.clone() {
@@ -149,6 +160,7 @@ impl NormieApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn finish_launch_at_login(
         &mut self,
         requested: bool,
@@ -172,6 +184,7 @@ impl NormieApp {
         ok
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn apply_login_item_result(
         &mut self,
         requested: bool,
@@ -196,6 +209,7 @@ impl NormieApp {
     }
 
     /// Opens macOS System Settings -> Login Items when approval is required.
+    #[cfg(target_os = "macos")]
     pub fn open_login_item_settings(&mut self) -> bool {
         if let Some(handle) = self.app_handle.clone() {
             let backend = Arc::clone(&self.login_item_backend);
@@ -292,6 +306,7 @@ impl NormieApp {
     }
 
     /// Handles a [`rune::TrayEvent`] delivered from the menu-bar icon.
+    #[cfg(target_os = "macos")]
     pub fn handle_tray_event(&mut self, event: rune::TrayEvent, tx: Option<&mut Tx>) {
         match event {
             rune::TrayEvent::Activate { .. } => {
@@ -324,6 +339,7 @@ impl NormieApp {
     }
 
     /// Applies an [`UpdateState`] transition to UI state and updates the quiet status note.
+    #[cfg(target_os = "macos")]
     pub fn apply_update_state(&mut self, next: UpdateState, explicit: bool) {
         let current_version = self.updater.config().current_version.clone();
         self.update_note = match &next {
@@ -343,6 +359,7 @@ impl NormieApp {
     }
 
     /// Triggers an update check (async via `AppHandle` in GUI runs, synchronous in headless/test runs).
+    #[cfg(target_os = "macos")]
     pub fn check_for_updates(&mut self, _tx: Option<&mut Tx>) {
         if matches!(self.update_state, UpdateState::ReadyToRestart { .. }) {
             let current_version = self.updater.config().current_version.clone();
@@ -376,6 +393,7 @@ impl NormieApp {
     }
 
     /// Installs and relaunches when ready, or opens the browser download URL on `ManualDownload`.
+    #[cfg(target_os = "macos")]
     pub fn install_or_download_update(&mut self, tx: Option<&mut Tx>) -> bool {
         match self.update_state.clone() {
             UpdateState::ReadyToRestart { .. } => match self.updater.install_and_relaunch() {
@@ -523,6 +541,7 @@ impl NormieApp {
 
     /// Applies debounced filesystem reload events from [`normie_core::watcher::ConfigWatcher`].
     /// Returns `true` if UI-visible state changed.
+    #[cfg(target_os = "macos")]
     pub fn apply_watch_events(&mut self, events: &[WatchEvent], tx: Option<&mut Tx>) -> bool {
         let mut changed = false;
         let mut appearance_or_theme_changed = false;

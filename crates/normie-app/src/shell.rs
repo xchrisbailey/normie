@@ -2,10 +2,15 @@
 //! native notifications, and `SMAppService` launch-at-login backends.
 
 use normie_core::domain::ThreadRow;
+#[cfg(target_os = "macos")]
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
+#[cfg(target_os = "macos")]
 use rune::{Tray, TrayError, TrayIcon, TrayItem};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Quiet window in milliseconds before another notification is emitted for the same `Thread`.
 pub const NOTIFY_QUIET_MS: i64 = 5 * 60_000;
@@ -13,11 +18,14 @@ pub const NOTIFY_QUIET_MS: i64 = 5 * 60_000;
 pub const NOTIFICATION_THREAD_KEY_INFO: &str = "threadKey";
 
 /// Bundled `1x` (16×16) macOS menu-bar template icon.
+#[cfg(target_os = "macos")]
 pub const TRAY_TEMPLATE_1X_PNG: &[u8] = include_bytes!("../../../assets/trayTemplate.png");
 /// Bundled `2x` (32×32) macOS menu-bar template icon.
+#[cfg(target_os = "macos")]
 pub const TRAY_TEMPLATE_2X_PNG: &[u8] = include_bytes!("../../../assets/trayTemplate@2x.png");
 
 /// Builds Normie's multi-resolution macOS template [`TrayIcon`].
+#[cfg(target_os = "macos")]
 pub fn build_tray_icon() -> Result<TrayIcon, TrayError> {
     let icon_1x = TrayIcon::from_png(TRAY_TEMPLATE_1X_PNG)?;
     let icon_2x = TrayIcon::from_png(TRAY_TEMPLATE_2X_PNG)?;
@@ -28,6 +36,7 @@ pub fn build_tray_icon() -> Result<TrayIcon, TrayError> {
 }
 
 /// Counts unread, non-snoozed `Thread`s across the `Unified Inbox`.
+#[cfg(target_os = "macos")]
 pub fn tray_unread_count(rows: &[ThreadRow]) -> usize {
     rows.iter()
         .filter(|r| r.tags.snoozed_until.is_none() && r.unread)
@@ -35,6 +44,7 @@ pub fn tray_unread_count(rows: &[ThreadRow]) -> usize {
 }
 
 /// Formats the live menu-bar title beside the tray icon (`""` when `unread == 0`).
+#[cfg(target_os = "macos")]
 pub fn format_tray_title(unread: usize) -> String {
     if unread == 0 {
         String::new()
@@ -45,6 +55,7 @@ pub fn format_tray_title(unread: usize) -> String {
 
 /// Builds Normie's menu-bar context menu items (`Show Normie`, unread summary,
 /// `Check for Updates` / `Restart to Update`, `Quit Normie`).
+#[cfg(target_os = "macos")]
 pub fn build_tray_menu(unread: usize, update_ready: bool) -> Vec<TrayItem> {
     let unread_label = if unread == 1 {
         "1 unread Thread".to_string()
@@ -72,16 +83,19 @@ pub fn build_tray_menu(unread: usize, update_ready: bool) -> Vec<TrayItem> {
 }
 
 /// Abstract menu-bar tray sink so `NormieApp` badge and menu updates are testable headlessly.
+#[cfg(target_os = "macos")]
 pub trait TraySink: Send + Sync {
     fn set_title(&self, title: &str);
     fn set_menu(&self, items: Vec<TrayItem>);
 }
 
 /// Live [`rune::Tray`] implementation of [`TraySink`].
+#[cfg(target_os = "macos")]
 pub struct RuneTraySink {
     tray: Arc<Tray>,
 }
 
+#[cfg(target_os = "macos")]
 impl RuneTraySink {
     pub fn new(tray: Arc<Tray>) -> Self {
         Self { tray }
@@ -92,6 +106,7 @@ impl RuneTraySink {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl TraySink for RuneTraySink {
     fn set_title(&self, title: &str) {
         self.tray.set_title(title);
@@ -103,12 +118,14 @@ impl TraySink for RuneTraySink {
 }
 
 /// In-memory [`TraySink`] recording title and menu snapshots for unit and smoke tests.
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct RecordingTraySink {
     titles: Mutex<Vec<String>>,
     menus: Mutex<Vec<Vec<TrayItem>>>,
 }
 
+#[cfg(target_os = "macos")]
 impl RecordingTraySink {
     pub fn latest_title(&self) -> String {
         self.titles
@@ -136,6 +153,7 @@ impl RecordingTraySink {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl TraySink for RecordingTraySink {
     fn set_title(&self, title: &str) {
         if let Ok(mut guard) = self.titles.lock() {
@@ -226,6 +244,7 @@ impl NotificationSink for RecordingNotificationSink {
 
 /// Abstract launch-at-login backend (`SMAppService` on macOS) so unit and headless tests
 /// can exercise state transitions cleanly outside a signed `.app` bundle.
+#[cfg(target_os = "macos")]
 pub trait LoginItemBackend: Send + Sync {
     fn status(&self) -> LoginItemStatus;
     fn set_enabled(&self, enabled: bool) -> Result<LoginItemStatus, LoginItemError>;
@@ -233,9 +252,11 @@ pub trait LoginItemBackend: Send + Sync {
 }
 
 /// Live `rune::login_item` (`SMAppService.mainAppService`) backend.
+#[cfg(target_os = "macos")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RuneLoginItemBackend;
 
+#[cfg(target_os = "macos")]
 impl LoginItemBackend for RuneLoginItemBackend {
     fn status(&self) -> LoginItemStatus {
         login_item::status()
@@ -251,12 +272,14 @@ impl LoginItemBackend for RuneLoginItemBackend {
 }
 
 /// In-memory [`LoginItemBackend`] for deterministic unit, app, and smoke tests.
+#[cfg(target_os = "macos")]
 pub struct MemoryLoginItemBackend {
     status: Mutex<LoginItemStatus>,
     next_enable_result: Mutex<Option<Result<LoginItemStatus, LoginItemError>>>,
     open_settings_calls: AtomicUsize,
 }
 
+#[cfg(target_os = "macos")]
 impl MemoryLoginItemBackend {
     pub fn new(initial: LoginItemStatus) -> Self {
         Self {
@@ -284,6 +307,7 @@ impl MemoryLoginItemBackend {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl LoginItemBackend for MemoryLoginItemBackend {
     fn status(&self) -> LoginItemStatus {
         self.current_status()
@@ -324,6 +348,7 @@ impl LoginItemBackend for MemoryLoginItemBackend {
 }
 
 /// Formats the helper note shown under Settings -> General -> Launch at login.
+#[cfg(target_os = "macos")]
 pub fn login_item_note(status: LoginItemStatus, error: Option<&str>) -> String {
     if let Some(err) = error.filter(|s| !s.trim().is_empty()) {
         return err.to_string();

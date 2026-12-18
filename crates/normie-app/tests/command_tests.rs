@@ -1,7 +1,7 @@
 use normie_app::app::NormieApp;
-use normie_app::commands::{
-    build_menu_spec, dispatch_command, shortcut_of_key, token_of_key_event,
-};
+#[cfg(target_os = "macos")]
+use normie_app::commands::{build_menu_spec, shortcut_of_key};
+use normie_app::commands::{dispatch_command, token_of_key_event};
 use normie_core::config::{Appearance, ColorMode};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::store::Store;
@@ -103,11 +103,14 @@ fn maps_key_events_and_shortcuts_consistently() {
         Some("ArrowDown")
     );
 
-    assert!(shortcut_of_key("Cmd-K").is_some());
-    assert!(shortcut_of_key("Cmd-Shift-N").is_some());
-    assert!(shortcut_of_key("Cmd-,").is_some());
-    assert!(shortcut_of_key("g i").is_none());
-    assert!(shortcut_of_key("j").is_none());
+    #[cfg(target_os = "macos")]
+    {
+        assert!(shortcut_of_key("Cmd-K").is_some());
+        assert!(shortcut_of_key("Cmd-Shift-N").is_some());
+        assert!(shortcut_of_key("Cmd-,").is_some());
+        assert!(shortcut_of_key("g i").is_none());
+        assert!(shortcut_of_key("j").is_none());
+    }
 }
 
 #[test]
@@ -149,14 +152,18 @@ fn dispatches_sequences_and_reloads_keymap_dynamically() {
     assert_eq!(app.last_command.as_deref(), Some("thread.done"));
 
     // Menu spec reflects the updated "Cmd-P" binding for Command Palette.
-    let spec = build_menu_spec(&app.actions);
-    let palette_entry = spec
-        .iter()
-        .find(|item| item.id == "palette.open")
-        .expect("palette menu item");
-    assert_eq!(palette_entry.key_equivalent.as_deref(), Some("Cmd-P"));
+    #[cfg(target_os = "macos")]
+    {
+        let spec = build_menu_spec(&app.actions);
+        let palette_entry = spec
+            .iter()
+            .find(|item| item.id == "palette.open")
+            .expect("palette menu item");
+        assert_eq!(palette_entry.key_equivalent.as_deref(), Some("Cmd-P"));
+    }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn native_menu_items_dispatch_through_the_same_command_path_and_update_on_reload() {
     use normie_app::app::{NormieApp, app_spec};
@@ -306,13 +313,19 @@ fn every_registered_action_has_a_dispatch_handler() {
 
 #[test]
 fn vip_and_login_item_commands_change_state_and_say_so() {
+    #[cfg(target_os = "macos")]
     use normie_app::shell::MemoryLoginItemBackend;
+    #[cfg(target_os = "macos")]
     use rune::login_item::LoginItemStatus;
 
     let mut tmp = seeded_app();
+    #[cfg(target_os = "macos")]
     let backend = std::sync::Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
-    tmp.app.login_item_backend = backend.clone();
-    tmp.app.login_item_status = LoginItemStatus::Disabled;
+    #[cfg(target_os = "macos")]
+    {
+        tmp.app.login_item_backend = backend.clone();
+        tmp.app.login_item_status = LoginItemStatus::Disabled;
+    }
     let app = &mut tmp.app;
     let last_toast = |app: &NormieApp| app.toasts.last().map(|t| t.text.clone());
 
@@ -344,20 +357,23 @@ fn vip_and_login_item_commands_change_state_and_say_so() {
         Some(format!("{sender} is no longer a VIP"))
     );
 
-    assert!(dispatch_command(app, "app.loginItem", None));
-    assert_eq!(backend.current_status(), LoginItemStatus::Enabled);
-    assert_eq!(last_toast(app).as_deref(), Some("Start at login is on"));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(dispatch_command(app, "app.loginItem", None));
+        assert_eq!(backend.current_status(), LoginItemStatus::Enabled);
+        assert_eq!(last_toast(app).as_deref(), Some("Start at login is on"));
 
-    assert!(dispatch_command(app, "app.loginItem", None));
-    assert_eq!(backend.current_status(), LoginItemStatus::Disabled);
-    assert_eq!(last_toast(app).as_deref(), Some("Start at login is off"));
+        assert!(dispatch_command(app, "app.loginItem", None));
+        assert_eq!(backend.current_status(), LoginItemStatus::Disabled);
+        assert_eq!(last_toast(app).as_deref(), Some("Start at login is off"));
 
-    // macOS can accept the request but hold it for approval: that is not "on".
-    backend.set_next_enable_result(Ok(LoginItemStatus::RequiresApproval));
-    dispatch_command(app, "app.loginItem", None);
-    assert!(
-        last_toast(app).is_some_and(|t| t.contains("System Settings")),
-        "expected the approval hint, got {:?}",
-        last_toast(app)
-    );
+        // macOS can accept the request but hold it for approval: that is not "on".
+        backend.set_next_enable_result(Ok(LoginItemStatus::RequiresApproval));
+        dispatch_command(app, "app.loginItem", None);
+        assert!(
+            last_toast(app).is_some_and(|t| t.contains("System Settings")),
+            "expected the approval hint, got {:?}",
+            last_toast(app)
+        );
+    }
 }

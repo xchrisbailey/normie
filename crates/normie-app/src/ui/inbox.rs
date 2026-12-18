@@ -4,6 +4,7 @@ use crate::app::NormieApp;
 use crate::commands::dispatch_command;
 use crate::ui::settings::SettingsTab;
 use crate::ui::theme::ThemePalette;
+#[cfg(target_os = "macos")]
 use crate::ui::update_badge;
 use crate::ui::{icons, splits, sync_badge};
 use normie_core::when::describe_when_ms;
@@ -47,6 +48,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     };
 
     let mut tools = row().gap(6.0).center_y();
+    #[cfg(target_os = "macos")]
     if let Some(badge) = update_badge::view(state, palette) {
         tools = tools.child(badge);
     }

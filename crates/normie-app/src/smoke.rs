@@ -5,12 +5,15 @@ use crate::app::{NormieApp, app_spec};
 use crate::attachments::{
     AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
 };
-use crate::commands::{configure_app_menus, dispatch_command};
+#[cfg(target_os = "macos")]
+use crate::commands::configure_app_menus;
+use crate::commands::dispatch_command;
 use crate::credentials::RuneCredentialStore;
-use crate::shell::{
-    MemoryLoginItemBackend, RecordingNotificationSink, RecordingTraySink, build_tray_icon,
-};
+use crate::shell::RecordingNotificationSink;
+#[cfg(target_os = "macos")]
+use crate::shell::{MemoryLoginItemBackend, RecordingTraySink, build_tray_icon};
 use crate::ui::palette;
+#[cfg(target_os = "macos")]
 use crate::updater::{
     CodeSignPolicy, DEFAULT_UPDATE_FEED_URL, UPDATE_FEED_ENV, UpdateState, Updater, UpdaterConfig,
     sha256_file_hex,
@@ -19,24 +22,30 @@ use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
+#[cfg(target_os = "macos")]
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
 use normie_core::snippets::load_snippets_file;
 use normie_core::splits::load_splits_file;
 use normie_core::store::{MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
+#[cfg(target_os = "macos")]
 use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
 use normie_sync::accounts::AccountManager;
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
+#[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
-#[cfg(any(debug_assertions, feature = "tooling"))]
+#[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(target_os = "macos")]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,6 +156,7 @@ fn placeholder_init() -> NormieApp {
     unreachable!("App::init overrides AppSpec::init")
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StubFeedMode {
     Current,
@@ -154,6 +164,7 @@ enum StubFeedMode {
     Valid,
 }
 
+#[cfg(target_os = "macos")]
 struct StubUpdateFeed {
     url: String,
     mode: Arc<Mutex<StubFeedMode>>,
@@ -161,6 +172,7 @@ struct StubUpdateFeed {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "macos")]
 impl StubUpdateFeed {
     fn start(zip_bytes: Vec<u8>, zip_sha256: String) -> Result<Self, String> {
         let listener =
@@ -255,6 +267,7 @@ impl StubUpdateFeed {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for StubUpdateFeed {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -264,6 +277,7 @@ impl Drop for StubUpdateFeed {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn build_smoke_app_bundle(parent: &Path, version: &str) -> Result<PathBuf, String> {
     let app = parent.join("Normie.app");
     let contents = app.join("Contents");
@@ -420,40 +434,44 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .with_temp_root(tmp.dir.join("open-tmp"));
 
     // Prepare local NORMIE_UPDATE_FEED stub server and isolated target Normie.app bundle.
-    let apps_dir = tmp.dir.join("Applications");
-    let build_dir = tmp.dir.join("build-update");
-    std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
-    std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
-    let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
-    let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
-    let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
-    let zip_status = Command::new("/usr/bin/ditto")
-        .args(["-ck", "--keepParent"])
-        .arg(&smoke_new_app)
-        .arg(&smoke_zip)
-        .status()
-        .map_err(|e| format!("ditto smoke zip: {e}"))?;
-    if !zip_status.success() {
-        return Err(format!("ditto smoke zip failed ({zip_status})"));
-    }
-    let zip_bytes = std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
-    let zip_sha =
-        sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
-    let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
-    let env_feed = std::env::var(UPDATE_FEED_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
-    if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
-        return Err("default updater feed URL mismatch".to_string());
-    }
-    let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
-    updater_cfg.target_app = smoke_target_app;
-    updater_cfg.code_sign_policy =
-        CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
-    updater_cfg.background_enabled = false;
-    let smoke_updater = Updater::new(updater_cfg);
+    #[cfg(target_os = "macos")]
+    let (stub_feed, smoke_updater) = {
+        let apps_dir = tmp.dir.join("Applications");
+        let build_dir = tmp.dir.join("build-update");
+        std::fs::create_dir_all(&apps_dir).map_err(|e| format!("create smoke apps dir: {e}"))?;
+        std::fs::create_dir_all(&build_dir).map_err(|e| format!("create smoke build dir: {e}"))?;
+        let smoke_target_app = build_smoke_app_bundle(&apps_dir, "0.2.0")?;
+        let smoke_new_app = build_smoke_app_bundle(&build_dir, "99.0.0")?;
+        let smoke_zip = tmp.dir.join("Normie-99.0.0-arm64-mac.zip");
+        let zip_status = Command::new("/usr/bin/ditto")
+            .args(["-ck", "--keepParent"])
+            .arg(&smoke_new_app)
+            .arg(&smoke_zip)
+            .status()
+            .map_err(|e| format!("ditto smoke zip: {e}"))?;
+        if !zip_status.success() {
+            return Err(format!("ditto smoke zip failed ({zip_status})"));
+        }
+        let zip_bytes =
+            std::fs::read(&smoke_zip).map_err(|e| format!("read smoke update zip: {e}"))?;
+        let zip_sha =
+            sha256_file_hex(&smoke_zip).map_err(|e| format!("sha256 smoke update zip: {e}"))?;
+        let stub_feed = StubUpdateFeed::start(zip_bytes, zip_sha)?;
+        let env_feed = std::env::var(UPDATE_FEED_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let effective_feed = env_feed.unwrap_or_else(|| stub_feed.url.clone());
+        if UpdaterConfig::with_feed_override(None).feed_url != DEFAULT_UPDATE_FEED_URL {
+            return Err("default updater feed URL mismatch".to_string());
+        }
+        let mut updater_cfg = UpdaterConfig::with_feed_override(Some(effective_feed));
+        updater_cfg.target_app = smoke_target_app;
+        updater_cfg.code_sign_policy =
+            CodeSignPolicy::Requirement(r#"identifier "dev.normie.app""#.to_string());
+        updater_cfg.background_enabled = false;
+        (stub_feed, Updater::new(updater_cfg))
+    };
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
@@ -462,7 +480,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
                 fake_account_id.to_string(),
                 "Sign-in expired or migration failed".to_string(),
             );
-            NormieApp::with_config(
+            let app = NormieApp::with_config(
                 store,
                 Vec::new(),
                 Appearance::default(),
@@ -493,8 +511,10 @@ pub fn run_smoke_suite() -> Result<(), String> {
             .with_snippets_path(init_snippets_path)
             .with_sign_in_errors(errors)
             .with_credential_store(cred_store)
-            .with_attachment_service(smoke_att_service)
-            .with_updater(smoke_updater)
+            .with_attachment_service(smoke_att_service);
+            #[cfg(target_os = "macos")]
+            let app = app.with_updater(smoke_updater);
+            app
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
@@ -1222,106 +1242,107 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
 
     // Verify self-updater via local NORMIE_UPDATE_FEED stub server in rune-headless:
-    // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
-    stub_feed.serve(StubFeedMode::Current);
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    if rt.find("palette-item-update.check").is_none() {
-        return Err("Command Palette missing 'update.check'".to_string());
-    }
-    send_key(&mut rt, Key::Enter);
-    if rt.state.update_state != UpdateState::Idle
-        || !rt
+    #[cfg(target_os = "macos")]
+    {
+        // 1) Up to date (204) via Command Palette (rebound to Cmd-P).
+        stub_feed.serve(StubFeedMode::Current);
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        if rt.find("palette-item-update.check").is_none() {
+            return Err("Command Palette missing 'update.check'".to_string());
+        }
+        send_key(&mut rt, Key::Enter);
+        if rt.state.update_state != UpdateState::Idle
+            || !rt
+                .state
+                .update_note
+                .as_deref()
+                .is_some_and(|n| n.contains("is the latest version"))
+            || rt.find("update-note").is_none()
+        {
+            return Err("Check for Updates (204) did not report latest version".to_string());
+        }
+
+        // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
+        stub_feed.serve(StubFeedMode::Broken);
+        rt.try_click("settings-open-btn")
+            .map_err(|e| format!("open settings for update check: {e}"))?;
+        rt.try_click("settings-tab-general")
+            .map_err(|e| format!("open settings general tab: {e}"))?;
+        rt.try_click("settings-update-check")
+            .map_err(|e| format!("click settings-update-check: {e}"))?;
+        send_key(&mut rt, Key::Escape);
+        if !matches!(rt.state.update_state, UpdateState::Error { .. })
+            || rt.find("update-badge-error").is_none()
+            || rt.find("update-badge-ready").is_some()
+        {
+            return Err("broken update feed did not surface Error state and badge".to_string());
+        }
+
+        // 3) Restart to Update when nothing is ready shows "No update is ready" note.
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        send_key(&mut rt, Key::Enter);
+        if !rt
             .state
             .update_note
             .as_deref()
-            .is_some_and(|n| n.contains("is the latest version"))
-        || rt.find("update-note").is_none()
-    {
-        return Err("Check for Updates (204) did not report latest version".to_string());
-    }
+            .is_some_and(|n| n.contains("No update is ready"))
+        {
+            return Err(
+                "Restart to Update with no update ready did not report status note".to_string(),
+            );
+        }
 
-    // 2) Broken download via Settings -> General -> Check for Updates -> Error badge (no Ready mark).
-    stub_feed.serve(StubFeedMode::Broken);
-    rt.try_click("settings-open-btn")
-        .map_err(|e| format!("open settings for update check: {e}"))?;
-    rt.try_click("settings-tab-general")
-        .map_err(|e| format!("open settings general tab: {e}"))?;
-    rt.try_click("settings-update-check")
-        .map_err(|e| format!("click settings-update-check: {e}"))?;
-    send_key(&mut rt, Key::Escape);
-    if !matches!(rt.state.update_state, UpdateState::Error { .. })
-        || rt.find("update-badge-error").is_none()
-        || rt.find("update-badge-ready").is_some()
-    {
-        return Err("broken update feed did not surface Error state and badge".to_string());
+        // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
+        rt.state.update_history.clear();
+        stub_feed.serve(StubFeedMode::Valid);
+        send_cmd(&mut rt, 'p');
+        for ch in [
+            "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
+        ] {
+            send_text(&mut rt, ch);
+        }
+        send_key(&mut rt, Key::Enter);
+        let saw_checking = rt
+            .state
+            .update_history
+            .iter()
+            .any(|s| matches!(s, UpdateState::Checking));
+        let saw_available =
+            rt.state.update_history.iter().any(
+                |s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"),
+            );
+        let saw_downloading =
+            rt.state.update_history.iter().any(
+                |s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"),
+            );
+        if !saw_checking
+            || !saw_available
+            || !saw_downloading
+            || !matches!(
+                rt.state.update_state,
+                UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
+            )
+            || rt.find("update-badge-ready").is_none()
+        {
+            return Err(format!(
+                "valid stub update did not exercise expected UpdateState transitions: {:?}",
+                rt.state.update_history
+            ));
+        }
+        rt.state.apply_update_state(UpdateState::Idle, false);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
     }
-
-    // 3) Restart to Update when nothing is ready shows "No update is ready" note.
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "r", "e", "s", "t", "a", "r", "t", " ", "u", "p", "d", "a", "t", "e",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    send_key(&mut rt, Key::Enter);
-    if !rt
-        .state
-        .update_note
-        .as_deref()
-        .is_some_and(|n| n.contains("No update is ready"))
-    {
-        return Err(
-            "Restart to Update with no update ready did not report status note".to_string(),
-        );
-    }
-
-    // 4) Valid signed release transitions Checking -> Available -> Downloading -> ReadyToRestart.
-    rt.state.update_history.clear();
-    stub_feed.serve(StubFeedMode::Valid);
-    send_cmd(&mut rt, 'p');
-    for ch in [
-        "c", "h", "e", "c", "k", " ", "u", "p", "d", "a", "t", "e", "s",
-    ] {
-        send_text(&mut rt, ch);
-    }
-    send_key(&mut rt, Key::Enter);
-    let saw_checking = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Checking));
-    let saw_available = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Available { version, .. } if version == "99.0.0"));
-    let saw_downloading = rt
-        .state
-        .update_history
-        .iter()
-        .any(|s| matches!(s, UpdateState::Downloading { version, .. } if version == "99.0.0"));
-    if !saw_checking
-        || !saw_available
-        || !saw_downloading
-        || !matches!(
-            rt.state.update_state,
-            UpdateState::ReadyToRestart { ref version, .. } if version == "99.0.0"
-        )
-        || rt.find("update-badge-ready").is_none()
-    {
-        return Err(format!(
-            "valid stub update did not exercise expected UpdateState transitions: {:?}",
-            rt.state.update_history
-        ));
-    }
-    rt.state.apply_update_state(UpdateState::Idle, false);
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
 
     // Verify Split tabs, unread counts, Account filter bar, overflow fitting, and Settings Splits CRUD.
     if rt.find("split-tab-inbox").is_none() || rt.find("account-filter-bar").is_none() {
@@ -1823,33 +1844,46 @@ pub fn run_smoke_suite() -> Result<(), String> {
     send_key(&mut rt, Key::Escape);
 
     // Snippets live-reload from snippets.json via ConfigWatcher + Settings Mail tab + Composer expansion.
-    let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let watch_cb = Arc::clone(&watch_events);
-    let _smoke_watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
-        if let Ok(mut g) = watch_cb.lock() {
-            g.extend(batch);
+    #[cfg(target_os = "macos")]
+    let _smoke_watcher = {
+        let watch_events: Arc<Mutex<Vec<WatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let watch_cb = Arc::clone(&watch_events);
+        let watcher = ConfigWatcher::start(&tmp.dir, DEFAULT_DEBOUNCE, move |batch| {
+            if let Ok(mut g) = watch_cb.lock() {
+                g.extend(batch);
+            }
+        })
+        .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
+        std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+            .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+        let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < watch_deadline {
+            let batch: Vec<WatchEvent> = watch_events
+                .lock()
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default();
+            if !batch.is_empty() {
+                rt.state.apply_watch_events(&batch, None);
+                rt.frame(1.0 / 60.0);
+            }
+            if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    })
-    .map_err(|e| format!("start smoke ConfigWatcher: {e}"))?;
-    std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
-        .map_err(|e| format!("write smoke snippets.json: {e}"))?;
-    let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < watch_deadline {
-        let batch: Vec<WatchEvent> = watch_events
-            .lock()
-            .map(|mut g| g.drain(..).collect())
-            .unwrap_or_default();
-        if !batch.is_empty() {
-            rt.state.apply_watch_events(&batch, None);
-            rt.frame(1.0 / 60.0);
+        if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
+            return Err(
+                "ConfigWatcher did not live-reload snippets.json into NormieApp".to_string(),
+            );
         }
-        if rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !rt.state.snippets.iter().any(|s| s.trigger == "thanks") {
-        return Err("ConfigWatcher did not live-reload snippets.json into NormieApp".to_string());
+        watcher
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::write(&snippets_path, r#"{"thanks":"Thanks so much!"}"#)
+            .map_err(|e| format!("write smoke snippets.json: {e}"))?;
+        rt.state.reload_snippets_from_path(&snippets_path);
+        rt.frame(1.0 / 60.0);
     }
 
     // Create a second snippet in Settings -> Mail -> Snippets.
@@ -2033,6 +2067,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     let persisted_split_accounts = rt.state.split_accounts();
 
     // Drop Runtime (and its Store) so we can verify persistence on a fresh open + --tree / --script run.
+    #[cfg(target_os = "macos")]
     drop(_smoke_watcher);
     drop(rt);
 
@@ -2069,7 +2104,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Exercise Rune's full headless CLI pipeline (`App::try_run` with `--script` + `--tree` + native menus)
     // in debug/tooling builds; release binaries intentionally omit Rune agent tooling (`--script`/`--tree`),
     // so verify reopened UI + native menus directly via `headless_runtime`.
-    #[cfg(any(debug_assertions, feature = "tooling"))]
+    #[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
     {
         let tree_path = tmp.dir.join("tree.json");
         let tree_arg = tree_path
@@ -2129,12 +2164,16 @@ pub fn run_smoke_suite() -> Result<(), String> {
         }
     }
 
-    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    #[cfg(not(all(target_os = "macos", any(debug_assertions, feature = "tooling"))))]
     {
-        let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
         let app = App::new(app_spec(placeholder_init));
         let handle = app.handle();
-        let mut reopened_rt = configure_app_menus(app, &actions)
+        #[cfg(target_os = "macos")]
+        let app = {
+            let actions = merge_keymap(DEFAULT_ACTIONS, None).actions;
+            configure_app_menus(app, &actions)
+        };
+        let mut reopened_rt = app
             .init(move || {
                 NormieApp::with_config(
                     reopened,
@@ -2172,6 +2211,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
 }
 
 fn verify_desktop_shell_smoke() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     build_tray_icon().map_err(|e| format!("decode bundled trayTemplate PNGs: {e}"))?;
 
     let tmp = TempSmokeDir::new()?;
@@ -2195,11 +2235,15 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
         })
         .map_err(|e| format!("seed vip sender in shell smoke: {e}"))?;
 
+    #[cfg(target_os = "macos")]
     let tray_sink = Arc::new(RecordingTraySink::default());
+    #[cfg(target_os = "macos")]
     let tray_sink_check = Arc::clone(&tray_sink);
     let notify_sink = Arc::new(RecordingNotificationSink::default());
     let notify_sink_check = Arc::clone(&notify_sink);
+    #[cfg(target_os = "macos")]
     let login_backend = Arc::new(MemoryLoginItemBackend::new(LoginItemStatus::Disabled));
+    #[cfg(target_os = "macos")]
     let login_backend_check = Arc::clone(&login_backend);
 
     let settings_path = tmp.dir.join("settings.json");
@@ -2208,7 +2252,7 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
 
     let mut rt = App::new(app_spec(placeholder_init))
         .init(move || {
-            NormieApp::with_config(
+            let app = NormieApp::with_config(
                 store,
                 Vec::new(),
                 Appearance::default(),
@@ -2218,40 +2262,46 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
                 themes_dir,
             )
             .expect("init shell smoke NormieApp")
-            .with_tray_sink(tray_sink)
-            .with_notification_sink(notify_sink)
-            .with_login_item_backend(login_backend)
+            .with_notification_sink(notify_sink);
+            #[cfg(target_os = "macos")]
+            let app = app
+                .with_tray_sink(tray_sink)
+                .with_login_item_backend(login_backend);
+            app
         })
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
 
     rt.frame(0.0);
 
     // 1. Live tray unread badge matches initial unread Inbox rows and updates on triage.
-    let initial_unread = rt.state.tray_unread_count();
-    if initial_unread == 0 {
-        return Err("expected non-zero unread count in shell smoke".to_string());
-    }
-    if tray_sink_check.latest_title() != initial_unread.to_string() {
-        return Err(format!(
-            "tray badge mismatch: expected {}, got {:?}",
-            initial_unread,
-            tray_sink_check.latest_title()
-        ));
-    }
-    let first_unread_idx = rt
-        .state
-        .rows
-        .iter()
-        .position(|r| r.unread)
-        .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
-    rt.state.select_index(first_unread_idx, None);
-    rt.state.mark_selected_done(None);
-    rt.frame(1.0 / 60.0);
-    if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
-        return Err(format!(
-            "tray badge did not decrement after marking unread thread Done: got {:?}",
-            tray_sink_check.latest_title()
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        let initial_unread = rt.state.tray_unread_count();
+        if initial_unread == 0 {
+            return Err("expected non-zero unread count in shell smoke".to_string());
+        }
+        if tray_sink_check.latest_title() != initial_unread.to_string() {
+            return Err(format!(
+                "tray badge mismatch: expected {}, got {:?}",
+                initial_unread,
+                tray_sink_check.latest_title()
+            ));
+        }
+        let first_unread_idx = rt
+            .state
+            .rows
+            .iter()
+            .position(|r| r.unread)
+            .ok_or_else(|| "expected an unread row in shell smoke".to_string())?;
+        rt.state.select_index(first_unread_idx, None);
+        rt.state.mark_selected_done(None);
+        rt.frame(1.0 / 60.0);
+        if tray_sink_check.latest_title() != (initial_unread - 1).to_string() {
+            return Err(format!(
+                "tray badge did not decrement after marking unread thread Done: got {:?}",
+                tray_sink_check.latest_title()
+            ));
+        }
     }
 
     // 2. Notification routing for notifying Split + click opening the target Thread.
@@ -2288,23 +2338,26 @@ fn verify_desktop_shell_smoke() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
 
     // 3. Settings General Launch at Login toggle.
-    rt.try_click("settings-open-btn")
-        .map_err(|e| format!("open settings in shell smoke: {e}"))?;
-    rt.try_click("settings-tab-general")
-        .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
-    rt.try_click("settings-launch-at-login")
-        .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
-    if rt.state.login_item_status != LoginItemStatus::Enabled
-        || login_backend_check.current_status() != LoginItemStatus::Enabled
+    #[cfg(target_os = "macos")]
     {
-        return Err("Launch at login toggle did not enable SMAppService backend".to_string());
-    }
-    rt.try_click("settings-launch-at-login")
-        .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
-    if rt.state.login_item_status != LoginItemStatus::Disabled
-        || login_backend_check.current_status() != LoginItemStatus::Disabled
-    {
-        return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+        rt.try_click("settings-open-btn")
+            .map_err(|e| format!("open settings in shell smoke: {e}"))?;
+        rt.try_click("settings-tab-general")
+            .map_err(|e| format!("open General tab in shell smoke: {e}"))?;
+        rt.try_click("settings-launch-at-login")
+            .map_err(|e| format!("toggle Launch at login ON in shell smoke: {e}"))?;
+        if rt.state.login_item_status != LoginItemStatus::Enabled
+            || login_backend_check.current_status() != LoginItemStatus::Enabled
+        {
+            return Err("Launch at login toggle did not enable SMAppService backend".to_string());
+        }
+        rt.try_click("settings-launch-at-login")
+            .map_err(|e| format!("toggle Launch at login OFF in shell smoke: {e}"))?;
+        if rt.state.login_item_status != LoginItemStatus::Disabled
+            || login_backend_check.current_status() != LoginItemStatus::Disabled
+        {
+            return Err("Launch at login toggle did not disable SMAppService backend".to_string());
+        }
     }
 
     Ok(())

@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 use normie_app::updater::{
     CodeSignPolicy, UpdateState, Updater, UpdaterConfig, extract_zip_with_ditto, find_app_bundle,
     install_app_bundle, is_destination_writable, is_newer_version, parse_update_manifest,
