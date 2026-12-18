@@ -21,6 +21,11 @@ fn rune_headless_smoke_suite_passes() {
     smoke::run_smoke_suite().expect("rune-headless smoke suite should pass");
 }
 
+#[test]
+fn mobile_inbox_renders_at_iphone_dimensions_with_safe_area() {
+    smoke::verify_mobile_inbox_smoke().expect("mobile inbox smoke should pass");
+}
+
 #[cfg(not(target_os = "ios"))]
 #[test]
 fn startup_accounts_migration_uses_rune_credential_store_without_crashing() {
