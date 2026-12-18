@@ -204,6 +204,23 @@ fn xcodeproj_wires_entitlements_privacy_manifest_and_oauth_build_setting() {
         pbxproj.contains("PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app;"),
         "project.pbxproj must preserve PRODUCT_BUNDLE_IDENTIFIER = dev.normie.app"
     );
+    assert!(
+        pbxproj.contains("GoogleOAuthPresenter.swift in Sources"),
+        "GoogleOAuthPresenter.swift must be included in PBXSourcesBuildPhase"
+    );
+
+    let header_path = repo_root().join("crates/normie-ios/include/normie_ios.h");
+    let header = std::fs::read_to_string(&header_path).expect("read normie_ios.h");
+    for sym in [
+        "normie_ios_set_google_oauth_client",
+        "normie_ios_register_oauth_handler",
+        "normie_ios_complete_gmail_oauth",
+    ] {
+        assert!(
+            header.contains(sym),
+            "normie_ios.h missing OAuth C FFI symbol `{sym}`"
+        );
+    }
 }
 
 #[test]

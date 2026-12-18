@@ -313,9 +313,14 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
 
     match f.mode {
         AddAccountMode::Gmail => {
+            let help_copy = if state.uses_external_oauth() {
+                "Sign in with Google to connect your Gmail Account. Normie uses PKCE and never sees your Google password."
+            } else {
+                "Sign in with Google in your browser. Normie uses PKCE with a local loopback redirect."
+            };
             form_body = form_body
                 .child(
-                    text("Sign in with Google in your browser. Normie uses PKCE with a local loopback redirect.")
+                    text(help_copy)
                         .key("add-account-gmail-help")
                         .font(note_style)
                         .color(palette.fg2)
@@ -325,7 +330,11 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
                     col()
                         .key("add-account-gmail-hint-row")
                         .gap(4.0)
-                        .child(text("Email (optional hint)").font(note_style).color(palette.fg2))
+                        .child(
+                            text("Email (optional hint)")
+                                .font(note_style)
+                                .color(palette.fg2),
+                        )
                         .child(input_field(
                             "add-account-email",
                             &f.email,

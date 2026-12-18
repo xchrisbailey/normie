@@ -28,6 +28,31 @@ void normie_ios_scene_will_enter_foreground(void);
 // Reports device network reachability (`true` when offline) to the UI status indicator.
 void normie_ios_set_network_offline(bool offline);
 
+// Callback invoked by Rust on iOS when Gmail OAuth needs ASWebAuthenticationSession.
+// `auth_url_utf8` and `callback_scheme_utf8` are NUL-terminated UTF-8 strings valid
+// only for the duration of this callback invocation.
+typedef void (*normie_ios_oauth_present_fn)(
+    const char *auth_url_utf8,
+    const char *callback_scheme_utf8
+);
+
+// Configures the Google iOS OAuth public client from Info.plist before `normie_ios_create_view` runs.
+// Either `client_id_utf8` or `reversed_scheme_utf8` may be NULL if the other is provided.
+void normie_ios_set_google_oauth_client(
+    const char *client_id_utf8,
+    const char *reversed_scheme_utf8
+);
+
+// Registers the Swift handler that presents `ASWebAuthenticationSession`.
+void normie_ios_register_oauth_handler(normie_ios_oauth_present_fn handler);
+
+// Delivers the ASWebAuthenticationSession callback URL (or error/cancellation message)
+// back to Rust. Pass `callback_url_utf8` on success or `error_utf8` on failure/cancellation.
+void normie_ios_complete_gmail_oauth(
+    const char *callback_url_utf8,
+    const char *error_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -3048,6 +3048,7 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
 
     for key in [
+        "onboarding-add-gmail",
         "onboarding-add-icloud",
         "onboarding-add-imap",
         "settings-open-btn",
@@ -3061,6 +3062,39 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
             ));
         }
     }
+
+    // Open Gmail onboarding with simulated keyboard inset and verify >= 44pt touch targets.
+    rt.try_click("onboarding-add-gmail")
+        .map_err(|e| format!("click onboarding-add-gmail: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "add-account-mode-gmail",
+        "add-account-mode-icloud",
+        "add-account-mode-imap",
+        "add-account-email",
+        "add-account-cancel",
+        "add-account-submit",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for Gmail modal {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!(
+                "Gmail modal control {key} height {} < 44pt",
+                rect[3]
+            ));
+        }
+        if rect[1] < safe_area[0] || rect[1] + rect[3] > 852.0 - 310.0 {
+            return Err(format!(
+                "Gmail modal control {key} rect {rect:?} obscured by safe area / keyboard inset"
+            ));
+        }
+    }
+    rt.try_click("add-account-cancel")
+        .map_err(|e| format!("close Gmail Add Account modal: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
 
     // Open iCloud onboarding and verify keyboard inset clearance.
     rt.try_click("onboarding-add-icloud")
@@ -3112,6 +3146,7 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
     for key in [
         "settings-close-btn",
         "settings-tab-accounts",
+        "settings-add-gmail",
         "settings-add-icloud",
         "settings-add-imap",
     ] {
@@ -3151,6 +3186,44 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
         .contains("Sync status: Synced")
     {
         return Err("mobile sync-badge did not recover to Sync status: Synced".to_string());
+    }
+
+    // Verify revoked Gmail Account surfaces a >= 44pt one-tap re-auth banner at 393x852.
+    let gmail_id = "gmail:mobile@gmail.com".to_string();
+    rt.state.accounts.push(Account {
+        id: gmail_id.clone(),
+        kind: AccountKind::Gmail,
+        email: "mobile@gmail.com".to_string(),
+        status: AccountStatus::Connected,
+        identities: Vec::new(),
+    });
+    rt.state.set_sync_status(
+        &gmail_id,
+        AccountSyncStatus::Error(
+            "Sign-in required: Token has been expired or revoked.".to_string(),
+        ),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let retry_key = format!("retry-sign-in-{gmail_id}");
+    let (retry_rect, _) = rt
+        .presented(&retry_key)
+        .ok_or_else(|| "missing mobile Gmail needs-sign-in retry button".to_string())?;
+    if retry_rect[3] < 44.0 || retry_rect[1] + retry_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "mobile Gmail retry button rect {retry_rect:?} violates >= 44pt or safe area"
+        ));
+    }
+    let banner_warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    if !banner_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings on mobile Gmail re-auth banner: {banner_warnings:?}"
+        ));
     }
 
     Ok(())

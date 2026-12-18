@@ -22,7 +22,47 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 normie_ios_set_user_data_dir(cstr)
             }
         }
+        configureGoogleOAuthClient()
+        GoogleOAuthPresenter.shared.register()
         return true
+    }
+
+    private func configureGoogleOAuthClient() {
+        let clientID = (Bundle.main.object(forInfoDictionaryKey: "GoogleOAuthClientID") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let reversedScheme = oauthCallbackSchemeFromBundle()
+
+        switch (clientID, reversedScheme) {
+        case let (.some(cid), .some(scheme)) where !cid.isEmpty && !scheme.isEmpty:
+            cid.withCString { cidPtr in
+                scheme.withCString { schemePtr in
+                    normie_ios_set_google_oauth_client(cidPtr, schemePtr)
+                }
+            }
+        case let (.some(cid), _) where !cid.isEmpty:
+            cid.withCString { cidPtr in
+                normie_ios_set_google_oauth_client(cidPtr, nil)
+            }
+        case let (_, .some(scheme)) where !scheme.isEmpty:
+            scheme.withCString { schemePtr in
+                normie_ios_set_google_oauth_client(nil, schemePtr)
+            }
+        default:
+            normie_ios_set_google_oauth_client(nil, nil)
+        }
+    }
+
+    private func oauthCallbackSchemeFromBundle() -> String? {
+        guard let urlTypes = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] else {
+            return nil
+        }
+        if let oauthEntry = urlTypes.first(where: { ($0["CFBundleURLName"] as? String) == "dev.normie.app.oauth" }),
+           let schemes = oauthEntry["CFBundleURLSchemes"] as? [String],
+           let first = schemes.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        {
+            return first.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
     }
 
     func application(

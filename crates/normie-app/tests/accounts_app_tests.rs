@@ -12,7 +12,7 @@ use normie_sync::accounts::{
     AccountManager, AccountSetupError, AccountVerifier, PasswordAccountSettings,
 };
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
-use normie_sync::oauth::GoogleClientConfig;
+use normie_sync::oauth::{GoogleClientConfig, OAuthTokenSet};
 use rune::{App, Env, Key, KeyEvent, Mods};
 use rusqlite::params;
 use std::collections::HashMap;
@@ -494,4 +494,326 @@ fn needs_sign_in_banner_stacks_multiple_accounts_within_column_bounds() {
             "{col_width:?} sign-in rows must stack vertically without overlapping: {b1:?} vs {b2:?}"
         );
     }
+}
+
+#[test]
+fn mobile_external_gmail_oauth_onboards_and_handles_cancel_without_client_secret() {
+    use std::sync::Mutex;
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap(),
+    );
+
+    let captured_token_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_token_bodies_c = Arc::clone(&captured_token_bodies);
+    let base_url = rt_tokio.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let bodies = Arc::clone(&captured_token_bodies_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = req.lines().next().unwrap_or("");
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    let body = if line.starts_with("POST /token") {
+                        bodies.lock().unwrap().push(body_part);
+                        serde_json::json!({
+                            "access_token": "ios-at",
+                            "refresh_token": "ios-rt",
+                            "expires_in": 3600
+                        })
+                        .to_string()
+                    } else if line.starts_with("GET /gmail/v1/users/me/profile") {
+                        serde_json::json!({ "emailAddress": "ios.grace@gmail.com" }).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    });
+
+    let tmp = TempAppDir::new("mobile-gmail-onboard");
+    let store = Store::open(&tmp.db).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let client =
+        GoogleClientConfig::from_ios_reversed_scheme("com.googleusercontent.apps.ios-app-1")
+            .unwrap()
+            .with_base_url(&base_url);
+    let mgr = AccountManager::new(&tmp.dir, cred_store.clone(), store.clone())
+        .unwrap()
+        .with_google_client(client.clone());
+
+    let launched_auth: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launched_auth_c = Arc::clone(&launched_auth);
+
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+    let cred_init = cred_store.clone();
+    let mgr_init = mgr.clone();
+    let rt_init = Arc::clone(&rt_tokio);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::System,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .unwrap()
+            .with_credential_store(cred_init)
+            .with_account_manager(mgr_init)
+            .with_google_client(client)
+            .with_sync_runtime(rt_init)
+            .with_external_oauth_starter(Arc::new(move |auth_url, scheme| {
+                launched_auth_c
+                    .lock()
+                    .unwrap()
+                    .push((auth_url.to_string(), scheme.to_string()));
+                Ok(())
+            }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let (gmail_btn_rect, _) = rt
+        .presented("onboarding-add-gmail")
+        .expect("onboarding-add-gmail button");
+    assert!(gmail_btn_rect[3] >= 44.0);
+    rt.try_click("onboarding-add-gmail").unwrap();
+    assert!(rt.find("add-account-modal").is_some());
+
+    // First attempt: user cancels ASWebAuthenticationSession.
+    rt.try_click("add-account-submit").unwrap();
+    assert_eq!(launched_auth.lock().unwrap().len(), 1);
+    let (auth_url_1, scheme_1) = launched_auth.lock().unwrap()[0].clone();
+    assert_eq!(scheme_1, "com.googleusercontent.apps.ios-app-1");
+    assert!(auth_url_1.contains("com.googleusercontent.apps.ios-app-1%3A%2Foauthredirect"));
+    assert!(rt.state.add_account.busy);
+
+    rt.state
+        .complete_external_gmail_oauth(Err("Google sign-in was cancelled."));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.add_account.busy);
+    assert!(rt.state.add_account.open);
+    assert!(rt.find("add-account-error").is_some());
+
+    // Second attempt: user signs in and callback URL completes exchange without client_secret.
+    rt.try_click("add-account-submit").unwrap();
+    assert_eq!(launched_auth.lock().unwrap().len(), 2);
+    let (auth_url_2, _) = launched_auth.lock().unwrap()[1].clone();
+    let parsed = url::Url::parse(&auth_url_2).unwrap();
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let state = params.get("state").unwrap().clone();
+
+    let cb = format!(
+        "com.googleusercontent.apps.ios-app-1:/oauthredirect?code=ios-code-77&state={state}"
+    );
+    assert!(rt.state.complete_external_gmail_oauth(Ok(&cb)));
+    rt.state.poll_pending_account_tasks();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.add_account.open);
+    assert_eq!(rt.state.accounts.len(), 1);
+    assert_eq!(rt.state.accounts[0].email, "ios.grace@gmail.com");
+    assert_eq!(rt.state.accounts[0].status, AccountStatus::Connected);
+    assert!(
+        cred_store
+            .read(&account_service_name("gmail:ios.grace@gmail.com"))
+            .unwrap()
+            .is_some()
+    );
+
+    let bodies = captured_token_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("client_secret"));
+}
+
+#[test]
+fn mobile_revoked_gmail_banner_one_tap_reauth_at_iphone_dimensions() {
+    use std::sync::Mutex;
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap(),
+    );
+
+    let base_url = rt_tokio.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let body = if line.starts_with("POST /token") {
+                        serde_json::json!({
+                            "access_token": "reauth-at",
+                            "refresh_token": "reauth-rt",
+                            "expires_in": 3600
+                        })
+                        .to_string()
+                    } else if line.starts_with("GET /gmail/v1/users/me/profile") {
+                        serde_json::json!({ "emailAddress": "grace@gmail.com" }).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    });
+
+    let tmp = TempAppDir::new("mobile-gmail-reauth");
+    let store = Store::open(&tmp.db).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let client =
+        GoogleClientConfig::from_ios_reversed_scheme("com.googleusercontent.apps.ios-reauth")
+            .unwrap()
+            .with_base_url(&base_url);
+    let mgr = AccountManager::new(&tmp.dir, cred_store.clone(), store.clone())
+        .unwrap()
+        .with_google_client(client.clone());
+    let rec = mgr
+        .upsert_gmail_tokens(
+            "grace@gmail.com",
+            OAuthTokenSet {
+                access_token: "old-at".to_string(),
+                refresh_token: "revoked-rt".to_string(),
+                expires_at: 1_000,
+            },
+        )
+        .unwrap();
+
+    let launched_auth: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launched_auth_c = Arc::clone(&launched_auth);
+
+    let settings_path = tmp.settings_path.clone();
+    let themes_dir = tmp.themes_dir.clone();
+    let cred_init = cred_store.clone();
+    let mgr_init = mgr.clone();
+    let rt_init = Arc::clone(&rt_tokio);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::System,
+                "normie".to_string(),
+                Some(settings_path),
+                themes_dir,
+            )
+            .unwrap()
+            .with_credential_store(cred_init)
+            .with_account_manager(mgr_init)
+            .with_google_client(client)
+            .with_sync_runtime(rt_init)
+            .with_external_oauth_starter(Arc::new(move |auth_url, scheme| {
+                launched_auth_c
+                    .lock()
+                    .unwrap()
+                    .push((auth_url.to_string(), scheme.to_string()));
+                Ok(())
+            }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Simulate SyncEngine reporting Sign-in required (invalid_grant).
+    rt.state.set_sync_status(
+        &rec.id,
+        normie_sync::sync_engine::AccountSyncStatus::Error(
+            "Sign-in required: Token has been expired or revoked.".to_string(),
+        ),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.accounts[0].status, AccountStatus::NeedsSignIn);
+    let retry_key = format!("retry-sign-in-{}", rec.id);
+    let (retry_rect, _) = rt
+        .presented(&retry_key)
+        .expect("mobile needs-sign-in retry button");
+    assert!(
+        retry_rect[3] >= 44.0,
+        "mobile retry button height {} < 44pt",
+        retry_rect[3]
+    );
+    assert!(
+        retry_rect[1] + retry_rect[3] <= 852.0 - safe_area[2],
+        "mobile retry button overlaps bottom safe area"
+    );
+    let warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    assert!(
+        warnings.is_empty(),
+        "unexpected overflow warnings: {warnings:?}"
+    );
+
+    // One-tap reconnect directly launches external OAuth with login_hint.
+    rt.try_click(&retry_key).unwrap();
+    let (auth_url, _) = launched_auth.lock().unwrap()[0].clone();
+    let parsed = url::Url::parse(&auth_url).unwrap();
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("login_hint").map(String::as_str),
+        Some("grace@gmail.com")
+    );
+    let state = params.get("state").unwrap().clone();
+    let cb = format!(
+        "com.googleusercontent.apps.ios-reauth:/oauthredirect?code=reauth-ok&state={state}"
+    );
+    assert!(rt.state.complete_external_gmail_oauth(Ok(&cb)));
+    rt.state.poll_pending_account_tasks();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.accounts[0].status, AccountStatus::Connected);
+    assert!(rt.find("needs-sign-in-banner").is_none());
 }
