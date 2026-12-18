@@ -625,6 +625,7 @@ impl NormieApp {
         self.palette.selected = 0;
         self.key_help_open = false;
         self.search.reset(false);
+        self.reader_more_open = false;
         self.when_picker.open_mode(
             WhenPickerMode::Snooze { thread_key },
             normie_core::current_epoch_ms(),

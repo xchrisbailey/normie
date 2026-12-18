@@ -934,3 +934,356 @@ fn composer_modal_centers_in_window_and_fits_footer_buttons_inside_card() {
         }
     }
 }
+
+#[test]
+fn mobile_inbox_floating_compose_button_clears_safe_area_and_opens_composer() {
+    let tmp = TempDir::new("mobile-fab");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let (fab_rect, _) = rt
+        .presented("tool-compose-btn")
+        .expect("floating Compose button on mobile inbox");
+    assert!(
+        fab_rect[2] >= 44.0 && fab_rect[3] >= 44.0,
+        "floating Compose button must be >= 44pt target: {fab_rect:?}"
+    );
+    assert!(
+        fab_rect[0] >= 300.0 && fab_rect[1] >= 700.0,
+        "Compose button must float at bottom-right on mobile inbox: {fab_rect:?}"
+    );
+    assert!(
+        fab_rect[1] + fab_rect[3] <= 852.0 - safe_area[2],
+        "floating Compose button overlaps bottom safe area: {fab_rect:?}"
+    );
+
+    rt.try_click("tool-compose-btn").unwrap();
+    assert!(rt.state.composer.is_some());
+    assert!(rt.find("composer-modal").is_some());
+}
+
+#[test]
+fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_reply_identity() {
+    let tmp = TempDir::new("mobile-composer");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Seed an incoming message addressed to secondary Identity `work@example.com`
+    let acct_id = "fake:me@example.com";
+    store
+        .set_identities(
+            acct_id,
+            &["me@example.com".to_string(), "work@example.com".to_string()],
+        )
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .unwrap();
+    let raw = concat!(
+        "From: Ada <ada@example.com>\r\n",
+        "To: Work Alias <work@example.com>\r\n",
+        "Subject: Mobile Reply Thread\r\n",
+        "Message-ID: <mobile-reply-1@example.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Please reply to my work alias.\r\n"
+    );
+    let batch = ApplyChangesBatch {
+        state: Some(SyncState {
+            uid_validity: "1".to_string(),
+            uid_next: 501,
+            highest_modseq: Some("100".to_string()),
+        }),
+        reset: false,
+        headers: vec![RemoteHeader {
+            uid: 500,
+            remote_id: "500".to_string(),
+            thread_id: Some("th-mobile-reply".to_string()),
+            message_id: Some("<mobile-reply-1@example.com>".to_string()),
+            in_reply_to: None,
+            references: None,
+            from: Some(Address {
+                name: Some("Ada".to_string()),
+                address: "ada@example.com".to_string(),
+            }),
+            to: vec![Address {
+                name: Some("Work Alias".to_string()),
+                address: "work@example.com".to_string(),
+            }],
+            subject: "Mobile Reply Thread".to_string(),
+            date: 1_700_000_050_000,
+            flags: vec![],
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        }],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    store
+        .apply_changes(acct_id, "INBOX", &batch, 1_700_000_050_000)
+        .unwrap();
+    store
+        .put_bodies(
+            acct_id,
+            "INBOX",
+            &[BodyInput {
+                uid: 500,
+                raw: raw.as_bytes().to_vec(),
+                text: "Please reply to my work alias.".to_string(),
+            }],
+        )
+        .unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: vec![
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Personal".to_string()),
+                            address: "me@example.com".to_string(),
+                        },
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Work Alias".to_string()),
+                            address: "work@example.com".to_string(),
+                        },
+                    ],
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Tap floating Compose button and raise 310pt soft keyboard.
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+
+    let kb_top = 852.0 - 310.0;
+    for key in [
+        "composer-close-btn",
+        "composer-send-btn",
+        "composer-from-btn",
+        "composer-copies-btn",
+        "composer-attach-btn",
+        "composer-snippets-btn",
+        "composer-remind-btn",
+        "composer-send-later-btn",
+        "composer-discard-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing presented rect for {key}"));
+        assert!(
+            rect[3] >= 44.0,
+            "mobile composer control {key} height {} < 44pt",
+            rect[3]
+        );
+        assert!(
+            rect[1] >= safe_area[0] && rect[1] + rect[3] <= kb_top,
+            "mobile composer control {key} rect {rect:?} obscured by safe_top={} or keyboard_top={kb_top}",
+            safe_area[0]
+        );
+    }
+
+    let (body_rect, _) = rt
+        .presented("composer-body")
+        .expect("missing composer-body");
+    assert!(
+        body_rect[3] >= 80.0
+            && body_rect[1] >= safe_area[0]
+            && body_rect[1] + body_rect[3] <= kb_top,
+        "composer-body rect {body_rect:?} unusable above keyboard_top={kb_top}"
+    );
+    let warnings = rt.overflow_warnings();
+    assert!(
+        warnings.is_empty(),
+        "unexpected overflow warnings in mobile composer: {warnings:?}"
+    );
+
+    // Expand Cc/Bcc while keyboard is open: Send/Cancel/footer remain above keyboard without overflow.
+    rt.try_click("composer-copies-btn").unwrap();
+    assert!(rt.find("composer-cc").is_some());
+    assert!(rt.find("composer-bcc").is_some());
+    for key in ["composer-close-btn", "composer-send-btn", "composer-footer"] {
+        let (rect, _) = rt.presented(key).unwrap();
+        assert!(
+            rect[1] >= safe_area[0] && rect[1] + rect[3] <= kb_top,
+            "expanded Cc/Bcc pushed {key} outside [{}, {kb_top}]: {rect:?}",
+            safe_area[0]
+        );
+    }
+    let warnings = rt.overflow_warnings();
+    assert!(
+        warnings.is_empty(),
+        "unexpected overflow warnings with Cc/Bcc expanded: {warnings:?}"
+    );
+
+    // Type recipient, subject, Markdown body and tap Send.
+    rt.try_click("composer-to").unwrap();
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject").unwrap();
+    for ch in "Mobile Hello".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body").unwrap();
+    for ch in "Hi **mobile**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-send-btn").unwrap();
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.composer.is_none());
+    let (toast_rect, _) = rt.presented("outbox-toast").expect("outbox-toast");
+    let (undo_rect, _) = rt.presented("outbox-undo-btn").expect("outbox-undo-btn");
+    let (fab_rect, _) = rt.presented("tool-compose-btn").expect("tool-compose-btn");
+    assert!(
+        undo_rect[3] >= 44.0,
+        "outbox-undo-btn height {} < 44pt",
+        undo_rect[3]
+    );
+    assert!(
+        toast_rect[1] + toast_rect[3] <= 852.0 - safe_area[2],
+        "outbox-toast obscured by bottom safe area: {toast_rect:?}"
+    );
+    assert!(
+        toast_rect[0] + toast_rect[2] <= fab_rect[0] - 2.0,
+        "outbox-toast {toast_rect:?} overlaps Compose FAB {fab_rect:?}"
+    );
+
+    // Undo Send restores draft in Composer.
+    rt.try_click("outbox-undo-btn").unwrap();
+    let restored = rt.state.composer.as_ref().expect("restored composer");
+    assert_eq!(restored.body.text, "Hi **mobile**");
+    rt.try_click("composer-discard-btn").unwrap();
+    assert!(rt.state.composer.is_none());
+
+    // 2. Reply on thread addressed to secondary Identity defaults From to `work@example.com`.
+    assert_eq!(rt.state.rows[0].thread_key, "th-mobile-reply");
+    rt.state.open_compose_reply(false, None);
+    rt.frame(1.0 / 60.0);
+    let reply_c = rt.state.composer.as_ref().expect("reply composer");
+    assert_eq!(reply_c.from.address, "work@example.com");
+
+    rt.try_click("composer-from-btn").unwrap();
+    let (opt0_rect, _) = rt
+        .presented("composer-identity-option-0")
+        .expect("identity option 0");
+    assert!(
+        opt0_rect[3] >= 44.0,
+        "identity option height {} < 44pt",
+        opt0_rect[3]
+    );
+    rt.try_click("composer-identity-option-0").unwrap();
+    assert_eq!(
+        rt.state.composer.as_ref().unwrap().from.address,
+        "me@example.com"
+    );
+}
+
+#[test]
+fn mobile_composer_flushes_dirty_draft_on_background_rest_before_autosave_debounce() {
+    let tmp = TempDir::new("mobile-draft-rest");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+    let store_check = store.clone();
+
+    let drafts_requested = Arc::new(AtomicUsize::new(0));
+    let drafts_req_clone = Arc::clone(&drafts_requested);
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .on_rest(normie_app::app::on_rest)
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_draft_save_ms(800)
+                .with_drafts_requester(Arc::new(move |_| {
+                    drafts_req_clone.fetch_add(1, Ordering::Relaxed);
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.try_click("composer-to").unwrap();
+    for ch in "sam@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body").unwrap();
+    for ch in "Suspend safe draft".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    // Debounce has not elapsed yet -> SQLite is still empty.
+    assert!(store_check.list_drafts().unwrap().is_empty());
+
+    // Simulate Rune backgrounding / on_rest flush before suspension.
+    let changed = rt.update_if(normie_app::app::on_rest);
+    assert!(!changed);
+
+    let drafts = store_check.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    let saved = store_check.get_draft(drafts[0].id).unwrap().unwrap();
+    assert_eq!(saved.to, "sam@example.com");
+    assert_eq!(saved.body, "Suspend safe draft");
+    assert_eq!(drafts_requested.load(Ordering::Relaxed), 1);
+    assert!(!rt.state.composer.as_ref().unwrap().dirty);
+}

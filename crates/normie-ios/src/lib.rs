@@ -4,11 +4,19 @@
 pub mod keychain;
 
 use crate::keychain::IosKeychainCredentialStore;
-use normie_app::app::{ExternalOAuthStarter, NormieApp, ServerSearchCallback, app_spec};
-use normie_app::attachments::RawMessageFetcher;
+use normie_app::app::{
+    ExternalOAuthStarter, NormieApp, OutboxBgTaskHandler, ServerSearchCallback, app_spec,
+    has_pending_immediate_outbox_items,
+};
+use normie_app::attachments::{IosAttachmentOps, RawMessageFetcher, register_ios_attachment_ops};
 use normie_app::commands::color_scheme_of;
 use normie_app::credentials::{StartupAccounts, load_startup_accounts};
-use normie_core::config::load_settings_or_default;
+use normie_app::reader::webview_ios::{
+    IosWebViewOps, dispatch_bridge_message, dispatch_edge_back, dispatch_open_url,
+    register_webview_ops,
+};
+use normie_app::reader::{LinkDecision, USER_BRIDGE_JS, classify_navigation_url};
+use normie_core::config::{ColorMode, load_settings_or_default};
 use normie_core::credentials::CredentialStore;
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
@@ -41,6 +49,61 @@ type OauthPresentFn = unsafe extern "C" fn(*const std::ffi::c_char, *const std::
 static OAUTH_PRESENT_HANDLER: Mutex<Option<OauthPresentFn>> = Mutex::new(None);
 static ACTIVE_CONTROLLER: Mutex<Option<Arc<IosSyncController>>> = Mutex::new(None);
 
+/// C callback signature registered by Swift to acquire/release a `UIApplication` background task
+/// during the 5-second Undo Send `Outbox` window.
+pub type OutboxBackgroundTaskFn = unsafe extern "C" fn(active: bool);
+
+static OUTBOX_BG_TASK_HANDLER: Mutex<Option<OutboxBackgroundTaskFn>> = Mutex::new(None);
+
+struct OutboxBgTaskBridge {
+    active: AtomicBool,
+    custom: Option<OutboxBgTaskHandler>,
+}
+
+impl OutboxBgTaskBridge {
+    fn new(custom: Option<OutboxBgTaskHandler>) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            custom,
+        }
+    }
+
+    fn set_active(&self, want: bool) {
+        let prev = self.active.swap(want, Ordering::AcqRel);
+        if prev == want {
+            return;
+        }
+        if let Some(ref cb) = self.custom {
+            cb(want);
+        } else if let Some(cb) = *OUTBOX_BG_TASK_HANDLER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            // SAFETY: `cb` is a thread-safe C callback registered by Swift's AppDelegate.
+            #[allow(unsafe_code)]
+            unsafe {
+                cb(want)
+            };
+        }
+    }
+
+    fn mark_expired(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn as_normie_handler(self: &Arc<Self>) -> OutboxBgTaskHandler {
+        let bridge = Arc::clone(self);
+        Arc::new(move |active| bridge.set_active(active))
+    }
+}
+
+fn has_pending_immediate_outbox(store: &Store) -> bool {
+    store
+        .list_outbox()
+        .map(|items| has_pending_immediate_outbox_items(&items))
+        .unwrap_or(false)
+}
+
 /// Errors returned while bootstrapping Normie's iOS runtime.
 #[derive(Debug, Error)]
 pub enum IosBootstrapError {
@@ -62,6 +125,7 @@ pub struct IosBootstrapConfig {
     pub cred_store: Option<Arc<dyn CredentialStore>>,
     pub account_verifier: Option<Arc<dyn AccountVerifier>>,
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
+    pub outbox_bg_task_handler: Option<OutboxBgTaskHandler>,
     pub google_client: Option<GoogleClientConfig>,
     pub oauth_presenter: Option<ExternalOAuthStarter>,
 }
@@ -75,6 +139,7 @@ impl IosBootstrapConfig {
             cred_store: None,
             account_verifier: None,
             sync_runtime: None,
+            outbox_bg_task_handler: None,
             google_client: None,
             oauth_presenter: None,
         }
@@ -100,6 +165,11 @@ impl IosBootstrapConfig {
         self
     }
 
+    pub fn with_outbox_bg_task_handler(mut self, handler: OutboxBgTaskHandler) -> Self {
+        self.outbox_bg_task_handler = Some(handler);
+        self
+    }
+
     pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
         self.google_client = Some(client);
         self
@@ -119,8 +189,9 @@ pub struct IosSyncController {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     app_handle: AppHandle<NormieApp>,
     smtp_router: Option<Arc<MapSmtpRouter>>,
-    scheduler_handle: Mutex<Option<SchedulerHandle>>,
-    paused: AtomicBool,
+    scheduler_handle: Arc<Mutex<Option<SchedulerHandle>>>,
+    paused: Arc<AtomicBool>,
+    bg_task_bridge: Arc<OutboxBgTaskBridge>,
 }
 
 impl IosSyncController {
@@ -139,6 +210,11 @@ impl IosSyncController {
     /// Returns the attached [`AccountManager`], if running in real-account mode.
     pub fn account_manager(&self) -> Option<&AccountManager> {
         self.account_manager.as_ref()
+    }
+
+    /// Returns the shared [`MapSmtpRouter`], if running in real-account mode.
+    pub fn smtp_router(&self) -> Option<&Arc<MapSmtpRouter>> {
+        self.smtp_router.as_ref()
     }
 
     /// Returns the shared Tokio sync runtime, if running in real-account mode.
@@ -162,32 +238,12 @@ impl IosSyncController {
         });
     }
 
-    /// Pauses live foreground IMAP `IDLE` connections and stops background scheduler timers when
-    /// the app enters the background (`sceneDidEnterBackground`).
+    /// Pauses live foreground IMAP `IDLE` connections when entering background, keeping the
+    /// `Outbox` scheduler alive while an immediate Undo Send window is active.
     pub fn pause_foreground_sync(&self) {
         self.paused.store(true, Ordering::SeqCst);
-        if self.use_fake {
-            return;
-        }
-        let sched = self
-            .scheduler_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(rt) = &self.runtime {
-            if let Some(handle) = sched {
-                rt.block_on(async {
-                    let _ = tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, handle.stop()).await;
-                });
-            }
-            if let Some(mgr) = &self.account_manager {
-                rt.block_on(async {
-                    let _ =
-                        tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, mgr.stop_all_syncs()).await;
-                });
-            }
-        }
         self.app_handle.update(|app, _| {
+            let _ = app.flush_composer_draft();
             for status in app.sync_states.values_mut() {
                 if matches!(status, AccountSyncStatus::Syncing) {
                     *status = AccountSyncStatus::Idle;
@@ -195,6 +251,66 @@ impl IosSyncController {
             }
             app.version = app.version.wrapping_add(1);
         });
+        if self.use_fake {
+            return;
+        }
+        if let Some(rt) = &self.runtime {
+            if let Some(mgr) = &self.account_manager {
+                let engines = mgr.active_engines();
+                for engine in engines {
+                    let has_dirty_drafts = !self
+                        .store
+                        .drafts_to_sync(engine.account_id())
+                        .unwrap_or_default()
+                        .is_empty();
+                    if has_dirty_drafts {
+                        rt.block_on(async {
+                            let _ =
+                                tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, engine.sync_drafts())
+                                    .await;
+                        });
+                    }
+                }
+                rt.block_on(async {
+                    let _ =
+                        tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, mgr.stop_all_syncs()).await;
+                });
+            }
+            if has_pending_immediate_outbox(&self.store) {
+                self.bg_task_bridge.set_active(true);
+            } else {
+                self.bg_task_bridge.set_active(false);
+                let sched = self
+                    .scheduler_handle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(handle) = sched {
+                    rt.block_on(async {
+                        let _ = tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, handle.stop()).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Stops paused background `Outbox` delivery when UIKit's background task expiration handler
+    /// fires, preserving queued SQLite `Outbox` items for the next refresh or launch.
+    pub fn handle_outbox_background_task_expired(&self) {
+        self.bg_task_bridge.mark_expired();
+        if !self.is_paused() {
+            return;
+        }
+        let sched = self
+            .scheduler_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let (Some(rt), Some(handle)) = (&self.runtime, sched) {
+            rt.block_on(async {
+                let _ = tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, handle.stop()).await;
+            });
+        }
     }
 
     /// Resumes live foreground IMAP `IDLE` + `CONDSTORE` sync and the scheduler when the app
@@ -217,7 +333,16 @@ impl IosSyncController {
         if sched_guard.is_none()
             && let Some(router) = &self.smtp_router
         {
-            let sched = spawn_scheduler(&self.store, Arc::clone(router), mgr, &self.app_handle, rt);
+            let sched = spawn_scheduler(
+                &self.store,
+                Arc::clone(router),
+                mgr,
+                &self.app_handle,
+                rt,
+                Arc::clone(&self.paused),
+                Arc::clone(&self.scheduler_handle),
+                Arc::clone(&self.bg_task_bridge),
+            );
             let notifier = sched.notifier();
             *sched_guard = Some(sched);
             self.app_handle.update(move |app, _| {
@@ -228,6 +353,7 @@ impl IosSyncController {
 
         self.app_handle.update(|app, _| {
             let _ = app.refresh_inbox();
+            app.refresh_outbox();
         });
     }
 
@@ -303,18 +429,28 @@ fn start_sync_for_records(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_scheduler(
     store: &Store,
     smtp_router: Arc<MapSmtpRouter>,
     mgr: &AccountManager,
     app_handle: &AppHandle<NormieApp>,
     rt: &tokio::runtime::Runtime,
+    paused: Arc<AtomicBool>,
+    sched_slot: Arc<Mutex<Option<SchedulerHandle>>>,
+    bg_task_bridge: Arc<OutboxBgTaskBridge>,
 ) -> SchedulerHandle {
     let _guard = rt.enter();
     let sched_app_handle = app_handle.clone();
     let mgr_replay = mgr.clone();
+    let store_cb = store.clone();
+    let rt_handle_cb = rt.handle().clone();
     let scheduler = Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default())
         .with_event_callback(Arc::new(move |ev| {
+            let is_outbox_done = matches!(
+                ev,
+                SchedulerEvent::OutboxSent { .. } | SchedulerEvent::OutboxFailed { .. }
+            );
             sched_app_handle.update(move |app, _| match ev {
                 SchedulerEvent::SnoozeWoke { .. } | SchedulerEvent::ReminderFired { .. } => {
                     let _ = app.refresh_inbox();
@@ -326,6 +462,21 @@ fn spawn_scheduler(
                     app.refresh_outbox();
                 }
             });
+            if is_outbox_done && !has_pending_immediate_outbox(&store_cb) {
+                bg_task_bridge.set_active(false);
+                if paused.load(Ordering::SeqCst) {
+                    let handle_opt = sched_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(handle) = handle_opt {
+                        rt_handle_cb.spawn(async move {
+                            let _ =
+                                tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, handle.stop()).await;
+                        });
+                    }
+                }
+            }
         }))
         .with_replay_callback(Arc::new(move |account_id| {
             mgr_replay.trigger_replay(account_id);
@@ -365,7 +516,7 @@ pub fn bootstrap_app_with_controller(
     let settings = load_settings_or_default(&settings_path);
     let store = Store::open(&db_path)?;
 
-    let app = App::new(app_spec(placeholder_init));
+    let app = App::new(app_spec(placeholder_init)).on_rest(normie_app::app::on_rest);
     let handle = app.handle();
     handle.set_color_scheme(color_scheme_of(settings.color_mode));
     let initial_families = settings.appearance.font_families();
@@ -375,6 +526,8 @@ pub fn bootstrap_app_with_controller(
     });
     let init_handle = handle.clone();
     let accounts_path = accounts_file_path(user_data_dir);
+    let bg_task_bridge = Arc::new(OutboxBgTaskBridge::new(config.outbox_bg_task_handler));
+    let outbox_bg_handler = bg_task_bridge.as_normie_handler();
 
     if config.use_fake {
         seed_fake_store_if_empty(&store, FakeSeedOptions::default())?;
@@ -398,8 +551,9 @@ pub fn bootstrap_app_with_controller(
             runtime: None,
             app_handle: handle,
             smtp_router: None,
-            scheduler_handle: Mutex::new(None),
-            paused: AtomicBool::new(false),
+            scheduler_handle: Arc::new(Mutex::new(None)),
+            paused: Arc::new(AtomicBool::new(false)),
+            bg_task_bridge,
         });
         let configured = app.init(move || {
             let mut normie = NormieApp::with_config(
@@ -415,6 +569,7 @@ pub fn bootstrap_app_with_controller(
             .with_accounts(accounts)
             .with_accounts_path(accounts_path)
             .with_credential_store(cred_store)
+            .with_outbox_bg_task_handler(outbox_bg_handler)
             .with_app_handle(init_handle)
             .with_keymap_path(keymap_path.clone())
             .with_splits_path(splits_path)
@@ -441,9 +596,23 @@ pub fn bootstrap_app_with_controller(
     let smtp_router = Arc::new(MapSmtpRouter::new());
     mgr.set_smtp_router(Arc::clone(&smtp_router));
 
+    let paused = Arc::new(AtomicBool::new(false));
+    let scheduler_slot: Arc<Mutex<Option<SchedulerHandle>>> = Arc::new(Mutex::new(None));
     start_sync_for_records(&sync_rt, &mgr, &startup_accounts.records, &handle);
-    let sched_handle = spawn_scheduler(&store, Arc::clone(&smtp_router), &mgr, &handle, &sync_rt);
+    let sched_handle = spawn_scheduler(
+        &store,
+        Arc::clone(&smtp_router),
+        &mgr,
+        &handle,
+        &sync_rt,
+        Arc::clone(&paused),
+        Arc::clone(&scheduler_slot),
+        Arc::clone(&bg_task_bridge),
+    );
     let outbox_notifier = sched_handle.notifier();
+    *scheduler_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sched_handle);
 
     let server_searcher: ServerSearchCallback = {
         let rt_handle = sync_rt.handle().clone();
@@ -498,8 +667,9 @@ pub fn bootstrap_app_with_controller(
         runtime: Some(Arc::clone(&sync_rt)),
         app_handle: handle,
         smtp_router: Some(smtp_router),
-        scheduler_handle: Mutex::new(Some(sched_handle)),
-        paused: AtomicBool::new(false),
+        scheduler_handle: scheduler_slot,
+        paused,
+        bg_task_bridge,
     });
 
     let verifier_override = config.account_verifier;
@@ -527,6 +697,7 @@ pub fn bootstrap_app_with_controller(
         .with_server_searcher(server_searcher)
         .with_attachment_fetcher(attachment_fetcher)
         .with_outbox_notifier(outbox_notifier)
+        .with_outbox_bg_task_handler(outbox_bg_handler)
         .with_replay_requester(replay_requester)
         .with_drafts_requester(drafts_requester)
         .with_sync_requester(sync_requester)
@@ -681,6 +852,214 @@ pub extern "C" fn normie_ios_set_network_offline(offline: bool) {
     }
 }
 
+/// Registers the Swift `WKWebView` bridge implementation used by Reader `NativeView`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_webview_ops(ops: IosWebViewOps) {
+    register_webview_ops(ops);
+}
+
+/// Registers the Swift attachment preview/share implementation (`QLPreviewController` / `UIActivityViewController`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_attachment_ops(ops: IosAttachmentOps) {
+    register_ios_attachment_ops(ops);
+}
+
+/// Returns a static NUL-terminated UTF-8 pointer to [`USER_BRIDGE_JS`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_reader_user_bridge_js() -> *const std::ffi::c_char {
+    static JS_CSTR: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    JS_CSTR
+        .get_or_init(|| {
+            std::ffi::CString::new(USER_BRIDGE_JS)
+                .expect("USER_BRIDGE_JS must not contain interior NUL")
+        })
+        .as_ptr()
+}
+
+/// Evaluates Normie's Reader link policy for `url_utf8`:
+/// `0 = AllowInitialAboutBlank`, `1 = OpenExternally`, `2 = BlockAndLog`.
+///
+/// # Safety
+/// `url_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_classify_url(
+    url_utf8: *const std::ffi::c_char,
+    is_initial_about_blank: bool,
+) -> i32 {
+    if url_utf8.is_null() {
+        return 2;
+    }
+    // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
+    let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_utf8) }.to_str() else {
+        return 2;
+    };
+    match classify_navigation_url(url, is_initial_about_blank) {
+        LinkDecision::AllowInitialAboutBlank => 0,
+        LinkDecision::OpenExternally => 1,
+        LinkDecision::BlockAndLog => 2,
+    }
+}
+
+/// Delivers a `WKScriptMessageHandler` (`normie`) JSON payload from Swift to Rust.
+///
+/// # Safety
+/// `json_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_webview_on_message(
+    ctx_id: u64,
+    json_utf8: *const std::ffi::c_char,
+) {
+    if json_utf8.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `json_utf8` is a valid NUL-terminated C string for this call.
+    if let Ok(json) = unsafe { std::ffi::CStr::from_ptr(json_utf8) }.to_str() {
+        dispatch_bridge_message(ctx_id, json);
+    }
+}
+
+/// Delivers an external link tap from Swift `WKNavigationDelegate` / `WKUIDelegate` to Rust.
+///
+/// # Safety
+/// `url_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_webview_on_open_url(
+    ctx_id: u64,
+    url_utf8: *const std::ffi::c_char,
+) {
+    if url_utf8.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
+    if let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_utf8) }.to_str() {
+        dispatch_open_url(ctx_id, url);
+    }
+}
+
+/// Delivers a left-edge swipe back gesture over `WKWebView` from Swift to Rust.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_webview_on_edge_back(ctx_id: u64) {
+    dispatch_edge_back(ctx_id);
+}
+
+/// Simulator selftest helper: opens the first Inbox `Thread` in the Reader.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_open_first_thread() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, tx| {
+        let _ = app.open_thread_at(0, Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: closes the active Reader.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_close_reader() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, tx| {
+        app.close_reader(Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: unlocks remote images for the open `Thread`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_load_images() -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(|app, _| {
+        let _ = app.load_reader_images(false);
+    });
+    true
+}
+
+/// Simulator selftest helper: switches `Theme` and `ColorMode`.
+///
+/// # Safety
+/// `theme_utf8` must be null or a valid NUL-terminated UTF-8 C string for the duration of this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_selftest_set_theme(
+    theme_utf8: *const std::ffi::c_char,
+    dark: bool,
+) -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    if theme_utf8.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `theme_utf8` is a valid NUL-terminated C string for this call.
+    let Ok(theme) = unsafe { std::ffi::CStr::from_ptr(theme_utf8) }.to_str() else {
+        return false;
+    };
+    let theme_owned = theme.to_string();
+    let mode = if dark {
+        ColorMode::Dark
+    } else {
+        ColorMode::Light
+    };
+    controller.app_handle.update(move |app, tx| {
+        app.choose_theme(&theme_owned, mode, dark, Some(tx));
+    });
+    true
+}
+
+/// Simulator selftest helper: opens or closes the mobile Reader `More` sheet.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_set_more_sheet(open: bool) -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    controller.app_handle.update(move |app, tx| {
+        if open {
+            app.open_reader_more(Some(tx));
+        } else {
+            app.close_reader_more(Some(tx));
+        }
+    });
+    true
+}
+
+/// Registers the Swift `UIApplication.beginBackgroundTask` bridge callback for protecting the
+/// 5-second Undo Send `Outbox` window across app backgrounding.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_set_outbox_background_task_handler(
+    handler: Option<OutboxBackgroundTaskFn>,
+) {
+    *OUTBOX_BG_TASK_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = handler;
+}
+
+/// Notifies Rust that the OS `UIBackgroundTask` expiration handler fired so paused background
+/// `Outbox` delivery stops cleanly while preserving SQLite `Outbox` rows.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_outbox_background_task_expired() {
+    if let Some(controller) = active_controller() {
+        controller.handle_outbox_background_task_expired();
+    }
+}
 #[cfg(target_os = "ios")]
 unsafe fn cstr_opt(ptr: *const std::ffi::c_char) -> Option<String> {
     if ptr.is_null() {

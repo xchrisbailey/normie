@@ -345,6 +345,9 @@ impl WebViewBridge {
             }
         }
     }
+
+    /// No-op on macOS (status-bar `scrollsToTop` conflict is iOS-specific).
+    pub fn set_scrolls_to_top(&self, _active: bool) {}
 }
 
 impl Drop for WebViewBridge {

@@ -15,6 +15,7 @@ use accounts::PendingExternalOAuth;
 pub use accounts::{
     AccountTaskEvent, ExternalOAuthStarter, MailCheck, MailCheckOutcome, ServerSearchCallback,
 };
+pub use composer::has_pending_immediate_outbox_items;
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
@@ -23,6 +24,10 @@ pub use triage::{
     ReplayRequester, RowSwipeState, SWIPE_DONE_THRESHOLD, SWIPE_LEFT_TRAY_W,
     SWIPE_REVEAL_THRESHOLD, SWIPE_SNOOZE_FULL_THRESHOLD, SyncRequester, UndoEntry,
 };
+
+/// Callback invoked when the 5-second Undo Send (`Outbox`) background grace period starts (`true`)
+/// or completes/cancels (`false`).
+pub type OutboxBgTaskHandler = Arc<dyn Fn(bool) + Send + Sync>;
 
 use crate::attachments::{
     AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
@@ -215,6 +220,7 @@ pub struct NormieApp {
     pub last_command: Option<String>,
     pub reader: Option<OpenReader>,
     pub reader_host: ReaderHost,
+    pub reader_more_open: bool,
     pub composer: Option<ComposerState>,
     pub when_picker: WhenPickerState,
     pub drafts: Vec<DraftSummary>,
@@ -225,6 +231,7 @@ pub struct NormieApp {
     pub outbox_clock_ms: i64,
     pub outbox_seq: u64,
     pub outbox_notifier: Option<Arc<Notify>>,
+    pub outbox_bg_task_handler: Option<OutboxBgTaskHandler>,
     pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
     #[cfg(target_os = "macos")]
@@ -258,13 +265,27 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.handle_key(ev, Some(tx))
 }
 
+/// Flushes any dirty Composer draft to SQLite when Rune rests or enters background.
+pub fn on_rest(state: &mut NormieApp, _tx: &mut Tx) -> bool {
+    let _ = state.flush_composer_draft();
+    false
+}
+
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
     let pull_changed = state.poll_pull_refresh(tx);
     let outbox_changed = state.poll_outbox_clock(tx);
     let draft_changed = state.poll_draft_autosave(tx);
     let mail_check_changed = state.poll_mail_check(tx);
     let toast_changed = state.poll_toasts();
-    pull_changed || outbox_changed || draft_changed || mail_check_changed || toast_changed
+    let reader_attach_ready = state.reader.is_some()
+        && !state.has_modal_overlay()
+        && state.reader_host.needs_window_attach_sync();
+    pull_changed
+        || outbox_changed
+        || draft_changed
+        || mail_check_changed
+        || toast_changed
+        || reader_attach_ready
 }
 
 /// Top-level view builder passed to [`AppSpec`].
@@ -277,7 +298,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
         return settings::view(state, cx, palette, system_dark, titlebar_inset);
     }
     let mut root = if let Some(open) = &state.reader {
-        reader_ui::view(state, open, palette, titlebar_inset)
+        reader_ui::view(state, cx, open, palette, titlebar_inset)
     } else {
         let mut inbox_el = inbox_ui::view(state, cx, palette);
         if let Some(toast_el) = toasts::view(state, cx, palette) {
@@ -286,8 +307,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
         inbox_el
     };
     if let Some(composer) = &state.composer {
-        root = root.child(composer_ui::view(state, composer, palette));
-    } else if let Some(toast) = composer_ui::outbox_toast_view(state, palette) {
+        root = root.child(composer_ui::view(state, cx, composer, palette));
+    } else if let Some(toast) = composer_ui::outbox_toast_view(state, cx, palette) {
         root = root.child(toast);
     }
     if state.add_account.open {
@@ -463,6 +484,7 @@ impl NormieApp {
             last_command: None,
             reader: None,
             reader_host: ReaderHost::new(),
+            reader_more_open: false,
             composer: None,
             when_picker: WhenPickerState::default(),
             drafts,
@@ -473,6 +495,7 @@ impl NormieApp {
             outbox_clock_ms: normie_core::current_epoch_ms(),
             outbox_seq: 1,
             outbox_notifier: None,
+            outbox_bg_task_handler: None,
             attachments: AttachmentService::default(),
             app_handle: None,
             #[cfg(target_os = "macos")]
@@ -636,6 +659,13 @@ impl NormieApp {
         self
     }
 
+    /// Attaches a platform callback invoked when an immediate Undo Send `Outbox` hold window is
+    /// active (`true`) or finished/cancelled (`false`).
+    pub fn with_outbox_bg_task_handler(mut self, handler: OutboxBgTaskHandler) -> Self {
+        self.outbox_bg_task_handler = Some(handler);
+        self
+    }
+
     /// Overrides the [`AttachmentService`] used for Open/Save actions in tests or custom hosts.
     pub fn with_attachment_service(mut self, service: AttachmentService) -> Self {
         let existing_fetcher = self.attachments.remote_fetcher().cloned();
@@ -721,7 +751,7 @@ impl NormieApp {
         self
     }
 
-    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, `WhenPicker`, or mobile swipe `More` menu) currently covers the base view.
+    /// Whether any modal overlay (`Palette`, `LabelPicker`, `Search`, `KeyHelp`, `Settings`, `AddAccount`, `Composer`, `WhenPicker`, mobile Reader `More` sheet, or mobile swipe `More` menu) currently covers the base view.
     pub fn has_modal_overlay(&self) -> bool {
         self.palette.open
             || self.label_picker.open
@@ -731,6 +761,7 @@ impl NormieApp {
             || self.add_account.open
             || self.composer.is_some()
             || self.when_picker.open
+            || self.reader_more_open
             || self.row_swipe.more_menu_key.is_some()
     }
 
@@ -812,6 +843,14 @@ impl NormieApp {
         if self.when_picker.open {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
                 self.close_when_picker(tx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.reader_more_open {
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && matches!(ev.key, Key::Escape) {
+                self.close_reader_more(tx);
                 return true;
             }
             return false;
