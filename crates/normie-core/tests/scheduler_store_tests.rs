@@ -2,7 +2,9 @@ use normie_core::domain::{
     AccountKind, Address, Mailbox, MailboxRole, OutgoingMessage, RemoteHeader, SyncState,
     ThreadAction, thread_row_key,
 };
-use normie_core::store::{ApplyChangesBatch, DELETE_HOLD_MS, FiredReminder, Store};
+use normie_core::store::{
+    ApplyChangesBatch, DELETE_HOLD_MS, FiredReminder, ScheduledAlertKind, Store,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -582,4 +584,156 @@ fn sent_thread_reminder_lookup_upsert_and_fire_returns_to_inbox() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn list_future_scheduled_alerts_merges_snoozes_and_reminders_sorted_with_outbox_fallback() {
+    let tmp = TempDb::new("scheduled_alerts");
+    let store = Store::open(&tmp.db).unwrap();
+    let base_ms = 1_700_000_000_000i64;
+    let (acct, old_key) = seed_gmail_thread(&store, base_ms);
+
+    // 1. Seed a sent message in a thread for a synced Reminder.
+    store
+        .apply_changes(
+            &acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "100".to_string(),
+                    uid_next: 4,
+                    highest_modseq: Some("3".to_string()),
+                }),
+                reset: false,
+                headers: vec![RemoteHeader {
+                    uid: 3,
+                    remote_id: "gm-3".to_string(),
+                    thread_id: Some("thr-sent-rem".to_string()),
+                    message_id: Some("<sent-synced@example.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Synced Follow-up".to_string(),
+                    from: Some(Address {
+                        name: Some("Me".to_string()),
+                        address: "me@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: Some("Grace".to_string()),
+                        address: "grace@example.com".to_string(),
+                    }],
+                    date: base_ms - 5_000,
+                    flags: vec!["\\Seen".to_string()],
+                    labels: vec!["\\Sent".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            base_ms,
+        )
+        .unwrap();
+
+    // Past snooze (due <= base_ms) must be excluded.
+    store
+        .record_action(
+            &thread_row_key(&acct, "thr-newer"),
+            &ThreadAction::Snooze {
+                until: base_ms - 1_000,
+            },
+            base_ms,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+
+    // Future snooze on thr-old at base_ms + 30_000.
+    store
+        .record_action(
+            &old_key,
+            &ThreadAction::Snooze {
+                until: base_ms + 30_000,
+            },
+            base_ms,
+            DELETE_HOLD_MS,
+        )
+        .unwrap();
+
+    // Future synced reminder at base_ms + 20_000.
+    store
+        .upsert_reminder(&acct, "<sent-synced@example.com>", base_ms + 20_000)
+        .unwrap();
+
+    // Past reminder (<= base_ms) must be excluded.
+    store
+        .add_reminder(&acct, "<past-rem@example.com>", base_ms)
+        .unwrap();
+
+    // Future outbox reply reminder (not yet in `messages`, but `in_reply_to` links via `thread_refs` to `thr-old`).
+    let outbox_reply = OutgoingMessage {
+        account_id: acct.clone(),
+        from: Address {
+            name: Some("Me".to_string()),
+            address: "me@example.com".to_string(),
+        },
+        to: vec![Address {
+            name: Some("Ada".to_string()),
+            address: "ada@example.com".to_string(),
+        }],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Re: Old Thread".to_string(),
+        body: "Checking back".to_string(),
+        in_reply_to: Some("<old@example.com>".to_string()),
+        references: None,
+        attachments: Vec::new(),
+        remind_at: Some(base_ms + 10_000),
+    };
+    store
+        .enqueue_outbox(
+            &outbox_reply,
+            "<outbox-reply@example.com>",
+            base_ms + 5_000,
+            base_ms,
+        )
+        .unwrap();
+
+    // Future fallback reminder (neither in `messages` nor `outbox`).
+    store
+        .add_reminder(&acct, "<orphan-rem@example.com>", base_ms + 40_000)
+        .unwrap();
+
+    let all = store.list_future_scheduled_alerts(base_ms, 64).unwrap();
+    assert_eq!(all.len(), 4);
+
+    // 1. Outbox reply reminder (nearest: +10s) resolves subject, recipient label, and parent thread_key.
+    assert_eq!(all[0].kind, ScheduledAlertKind::Reminder);
+    assert_eq!(all[0].due_at_ms, base_ms + 10_000);
+    assert_eq!(all[0].subject, "Re: Old Thread");
+    assert_eq!(all[0].participant, "Ada");
+    assert_eq!(all[0].thread_key.as_deref(), Some(old_key.as_str()));
+
+    // 2. Synced reminder (+20s) resolves thread_key and subject.
+    assert_eq!(all[1].kind, ScheduledAlertKind::Reminder);
+    assert_eq!(all[1].due_at_ms, base_ms + 20_000);
+    assert_eq!(all[1].subject, "Synced Follow-up");
+    assert_eq!(
+        all[1].thread_key.as_deref(),
+        Some(thread_row_key(&acct, "thr-sent-rem").as_str())
+    );
+
+    // 3. Future snooze (+30s) resolves subject, sender, and thread_key.
+    assert_eq!(all[2].kind, ScheduledAlertKind::Snooze);
+    assert_eq!(all[2].due_at_ms, base_ms + 30_000);
+    assert_eq!(all[2].subject, "Old Thread");
+    assert_eq!(all[2].participant, "Ada");
+    assert_eq!(all[2].thread_key.as_deref(), Some(old_key.as_str()));
+
+    // 4. Orphan reminder (+40s) still surfaces with empty fallback metadata.
+    assert_eq!(all[3].kind, ScheduledAlertKind::Reminder);
+    assert_eq!(all[3].due_at_ms, base_ms + 40_000);
+    assert_eq!(all[3].thread_key, None);
+
+    // Limit truncates to the nearest N.
+    let top2 = store.list_future_scheduled_alerts(base_ms, 2).unwrap();
+    assert_eq!(top2.len(), 2);
+    assert_eq!(top2[0].due_at_ms, base_ms + 10_000);
+    assert_eq!(top2[1].due_at_ms, base_ms + 20_000);
 }

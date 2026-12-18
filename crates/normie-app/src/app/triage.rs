@@ -203,6 +203,7 @@ impl NormieApp {
         if is_snooze && let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
         }
+        let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
 
         if left_view {
@@ -704,6 +705,7 @@ impl NormieApp {
         if let Some(ref notifier) = self.outbox_notifier {
             notifier.notify_one();
         }
+        let _ = self.reconcile_scheduled_notifications();
         let now_ms = normie_core::current_epoch_ms();
         let when_label = normie_core::when::describe_when_ms(due_at_ms, now_ms, true);
         let note = format!("Reminder set for {when_label} if nobody replies");

@@ -1,7 +1,9 @@
 //! Snoozes and reminders that resurface `Thread`s into the Inbox.
 
-use crate::domain::{AccountId, Address};
-use crate::store::actor::{DueSnooze, FiredReminder, ReminderItem, Store, StoreError};
+use crate::domain::{AccountId, Address, OutgoingMessage, thread_row_key};
+use crate::store::actor::{
+    DueSnooze, FiredReminder, ReminderItem, ScheduledAlert, ScheduledAlertKind, Store, StoreError,
+};
 use crate::store::queries::my_addresses;
 use crate::store::triage::undo_changes_tx;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -283,6 +285,194 @@ impl Store {
             Ok(fired)
         })
     }
+
+    /// Queries all active future `Snooze`s (`wake_at > now_ms`) and `Reminder`s (`due_at > now_ms`),
+    /// resolving `Thread` metadata (with `Outbox` fallback for unsynced sent messages), sorted by
+    /// `due_at_ms` ascending and truncated to `limit`.
+    pub fn list_future_scheduled_alerts(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ScheduledAlert>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(move |conn| {
+            let mut alerts = Vec::new();
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT s.account_id, s.thread_key, s.wake_at, coalesce(t.subject, ''), coalesce(t.from_label, '')
+                     FROM snoozes s
+                     LEFT JOIN threads t
+                       ON t.account_id = s.account_id AND t.thread_key = s.thread_key
+                     WHERE s.wake_at > ?1
+                     ORDER BY s.wake_at ASC, s.account_id ASC, s.thread_key ASC",
+                )?;
+                let rows = stmt.query_map(params![now_ms], |r| {
+                    let account_id: String = r.get(0)?;
+                    let raw_thread_key: String = r.get(1)?;
+                    let full_key = thread_row_key(&account_id, &raw_thread_key);
+                    Ok(ScheduledAlert {
+                        kind: ScheduledAlertKind::Snooze,
+                        account_id,
+                        target_id: full_key.clone(),
+                        thread_key: Some(full_key),
+                        due_at_ms: r.get(2)?,
+                        subject: r.get(3)?,
+                        participant: r.get(4)?,
+                    })
+                })?;
+                for row in rows {
+                    alerts.push(row?);
+                }
+            }
+
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, account_id, message_id, due_at
+                     FROM reminders
+                     WHERE due_at > ?1
+                     ORDER BY due_at ASC, id ASC",
+                )?;
+                let rem_rows = stmt.query_map(params![now_ms], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                for row in rem_rows {
+                    let (_id, account_id, message_id, due_at_ms) = row?;
+                    let (thread_key, subject, participant) =
+                        resolve_reminder_metadata(conn, &account_id, &message_id)?;
+                    let norm_msg_id = message_id.trim().trim_matches(|c| c == '<' || c == '>');
+                    let target_id = thread_row_key(&account_id, norm_msg_id);
+                    alerts.push(ScheduledAlert {
+                        kind: ScheduledAlertKind::Reminder,
+                        account_id,
+                        target_id,
+                        thread_key,
+                        due_at_ms,
+                        subject,
+                        participant,
+                    });
+                }
+            }
+
+            alerts.sort_by(|a, b| {
+                a.due_at_ms
+                    .cmp(&b.due_at_ms)
+                    .then_with(|| a.target_id.cmp(&b.target_id))
+            });
+            alerts.truncate(limit);
+            Ok(alerts)
+        })
+    }
+}
+
+fn resolve_reminder_metadata(
+    conn: &Connection,
+    account_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<(Option<String>, String, String)> {
+    let from_messages: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT m.thread_key, coalesce(nullif(t.subject, ''), m.subject), coalesce(t.from_label, '')
+             FROM messages m
+             LEFT JOIN threads t
+               ON t.account_id = m.account_id AND t.thread_key = m.thread_key
+             WHERE m.account_id = ?1
+               AND (m.message_id = ?2 OR trim(m.message_id, '<>') = trim(?2, '<>'))
+             ORDER BY m.date ASC, m.id ASC
+             LIMIT 1",
+            params![account_id, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((raw_thread_key, subject, participant)) = from_messages {
+        return Ok((
+            Some(thread_row_key(account_id, &raw_thread_key)),
+            subject,
+            participant,
+        ));
+    }
+
+    let outbox_json: Option<String> = conn
+        .query_row(
+            "SELECT message_json
+             FROM outbox
+             WHERE account_id = ?1
+               AND (message_id = ?2 OR trim(message_id, '<>') = trim(?2, '<>'))
+             ORDER BY id DESC
+             LIMIT 1",
+            params![account_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(json) = outbox_json
+        && let Ok(msg) = serde_json::from_str::<OutgoingMessage>(&json)
+    {
+        let participant = outbox_recipient_summary(&msg);
+        let parent_key = resolve_reply_thread_key(conn, account_id, &msg)?
+            .map(|raw| thread_row_key(account_id, &raw));
+        return Ok((parent_key, msg.subject, participant));
+    }
+
+    Ok((None, String::new(), String::new()))
+}
+
+fn outbox_recipient_summary(msg: &OutgoingMessage) -> String {
+    let first = msg.to.first().or_else(|| msg.cc.first());
+    first
+        .map(|addr| addr.label().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn resolve_reply_thread_key(
+    conn: &Connection,
+    account_id: &str,
+    msg: &OutgoingMessage,
+) -> rusqlite::Result<Option<String>> {
+    let candidates = msg
+        .in_reply_to
+        .iter()
+        .chain(msg.references.iter().flatten());
+    for raw_ref in candidates {
+        let trimmed = raw_ref.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let via_msg: Option<String> = conn
+            .query_row(
+                "SELECT thread_key FROM messages
+                 WHERE account_id = ?1
+                   AND (message_id = ?2 OR trim(message_id, '<>') = trim(?2, '<>'))
+                 ORDER BY date ASC, id ASC
+                 LIMIT 1",
+                params![account_id, trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if via_msg.is_some() {
+            return Ok(via_msg);
+        }
+        let bracketed = format!("<{}>", trimmed.trim_matches(|c| c == '<' || c == '>'));
+        let via_refs: Option<String> = conn
+            .query_row(
+                "SELECT thread_key FROM thread_refs
+                 WHERE account_id = ?1 AND (message_id = ?2 OR message_id = ?3)
+                 LIMIT 1",
+                params![account_id, trimmed, bracketed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if via_refs.is_some() {
+            return Ok(via_refs);
+        }
+    }
+    Ok(None)
 }
 
 fn has_external_reply_after(

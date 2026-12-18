@@ -137,6 +137,25 @@ pub struct FiredReminder {
     pub thread_key: String,
 }
 
+/// Kind of future scheduled local alert queried from `Store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledAlertKind {
+    Snooze,
+    Reminder,
+}
+
+/// Active future `Snooze` or `Reminder` entry with resolved `Thread` or `Outbox` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledAlert {
+    pub kind: ScheduledAlertKind,
+    pub account_id: AccountId,
+    pub target_id: String,
+    pub thread_key: Option<String>,
+    pub due_at_ms: i64,
+    pub subject: String,
+    pub participant: String,
+}
+
 /// Errors produced by [`Store`] operations.
 #[derive(Debug, Error)]
 pub enum StoreError {

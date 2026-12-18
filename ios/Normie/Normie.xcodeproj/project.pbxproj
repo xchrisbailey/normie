@@ -15,6 +15,8 @@
 		A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* GoogleOAuthPresenter.swift */; };
 		A10000070000000000000001 /* NormieReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* NormieReaderTests.swift */; };
 		A10000080000000000000001 /* ReaderWebViewBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B0000000000000001 /* ReaderWebViewBridge.swift */; };
+		A10000090000000000000001 /* ScheduledNotificationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* ScheduledNotificationBridge.swift */; };
+		A100000A0000000000000001 /* NormieScheduledNotificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -39,6 +41,8 @@
 		A20000090000000000000001 /* NormieTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NormieTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000A0000000000000001 /* NormieReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NormieReaderTests.swift; sourceTree = "<group>"; };
 		A200000B0000000000000001 /* ReaderWebViewBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderWebViewBridge.swift; sourceTree = "<group>"; };
+		A200000C0000000000000001 /* ScheduledNotificationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduledNotificationBridge.swift; sourceTree = "<group>"; };
+		A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NormieScheduledNotificationTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -71,6 +75,7 @@
 				A20000080000000000000001 /* GoogleOAuthPresenter.swift */,
 				A20000030000000000000001 /* SceneDelegate.swift */,
 				A200000B0000000000000001 /* ReaderWebViewBridge.swift */,
+				A200000C0000000000000001 /* ScheduledNotificationBridge.swift */,
 				A20000040000000000000001 /* Info.plist */,
 				A20000060000000000000001 /* Normie.entitlements */,
 				A20000070000000000000001 /* PrivacyInfo.xcprivacy */,
@@ -82,6 +87,7 @@
 			isa = PBXGroup;
 			children = (
 				A200000A0000000000000001 /* NormieReaderTests.swift */,
+				A200000D0000000000000001 /* NormieScheduledNotificationTests.swift */,
 			);
 			path = NormieTests;
 			sourceTree = "<group>";
@@ -204,6 +210,7 @@
 				A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */,
 				A10000020000000000000001 /* SceneDelegate.swift in Sources */,
 				A10000080000000000000001 /* ReaderWebViewBridge.swift in Sources */,
+				A10000090000000000000001 /* ScheduledNotificationBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -212,6 +219,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000070000000000000001 /* NormieReaderTests.swift in Sources */,
+				A100000A0000000000000001 /* NormieScheduledNotificationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

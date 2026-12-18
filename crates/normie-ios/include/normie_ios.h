@@ -142,6 +142,25 @@ bool normie_ios_bg_refresh_run(const NormieIosBgCancelToken *token);
 bool normie_ios_selftest_tap_notification(const char *thread_key_utf8);
 bool normie_ios_selftest_tap_nth_notification(uintptr_t index);
 
+// Callback invoked by Rust whenever the 64-cap list of future `Snooze` / `Reminder`
+// local notifications is reconciled against SQLite.
+// `desired_json_utf8` is a NUL-terminated JSON array of scheduled notification objects
+// valid only for the duration of this callback invocation.
+typedef void (*normie_ios_scheduled_reconcile_fn)(const char *desired_json_utf8);
+
+// Registers the Swift `UNUserNotificationCenter` scheduled-notification reconciliation handler.
+void normie_ios_register_scheduled_notification_handler(
+    normie_ios_scheduled_reconcile_fn handler
+);
+
+// Simulator selftest helpers for 64-cap scheduled `Snooze` / `Reminder` reconciliation.
+bool normie_ios_selftest_schedule_snoozes(
+    uintptr_t count,
+    int64_t first_due_ms,
+    int64_t step_ms
+);
+bool normie_ios_selftest_clear_snoozes(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -129,6 +129,7 @@ impl NormieApp {
         }
         self.prefetcher
             .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
         Ok(self.rows.len())
     }
@@ -556,6 +557,7 @@ impl NormieApp {
         self.recompute_visible_rows();
         self.prefetcher
             .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx {
             if changed {
@@ -625,6 +627,7 @@ impl NormieApp {
         self.recompute_visible_rows();
         self.prefetcher
             .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
         if let Some(tx) = tx
             && let Some(row) = self.selected_row()

@@ -77,6 +77,28 @@ impl NormieApp {
         self.sync_badge();
     }
 
+    /// Attaches or replaces the [`ScheduledNotificationSink`] and reconciles pending `Snooze` / `Reminder` alerts.
+    pub fn set_scheduled_notification_sink(&mut self, sink: Arc<dyn ScheduledNotificationSink>) {
+        self.scheduled_notification_sink = sink;
+        let _ = self.reconcile_scheduled_notifications();
+    }
+
+    /// Reconciles the 64 nearest active future `Snooze` and `Reminder` notifications from SQLite.
+    pub fn reconcile_scheduled_notifications(&self) -> usize {
+        self.reconcile_scheduled_notifications_at(normie_core::current_epoch_ms())
+    }
+
+    /// Clock-injected variant of [`NormieApp::reconcile_scheduled_notifications`] for tests.
+    pub fn reconcile_scheduled_notifications_at(&self, now_ms: i64) -> usize {
+        reconcile_scheduled_notifications(
+            &self.store,
+            now_ms,
+            self.scheduled_notification_sink.as_ref(),
+        )
+        .map(|items| items.len())
+        .unwrap_or(0)
+    }
+
     /// Returns the unread non-snoozed `Thread` count across the `Unified Inbox`.
     pub fn unread_badge_count(&self) -> usize {
         unread_badge_count(&self.all_rows)

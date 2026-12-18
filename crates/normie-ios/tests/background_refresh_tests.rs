@@ -1,4 +1,7 @@
-use normie_app::shell::{RecordingBadgeSink, RecordingNotificationSink};
+use normie_app::shell::{
+    MAX_IOS_SCHEDULED_NOTIFICATIONS, RecordingBadgeSink, RecordingNotificationSink,
+    RecordingScheduledNotificationSink, ScheduledNotificationKind,
+};
 use normie_core::credentials::{
     CredentialStore, CredentialStoreError, InMemoryCredentialStore, StoredCredential,
     account_service_name,
@@ -770,4 +773,161 @@ fn notification_tap_deep_links_to_thread_reader_on_cold_and_warm_launch() {
         "warm-launch notification tap must deep-link straight to the Thread Reader"
     );
     assert!(rt.state.reader_host.last_html_snapshot().is_some());
+}
+
+#[test]
+fn background_refresh_reconciles_64_nearest_scheduled_notifications_and_drops_answered_reminders() {
+    let rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+    let mut imap_state = MockImapState::generic_imap();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("pw".to_string());
+    let imap = rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+    let smtp = rt
+        .block_on(MockSmtpServer::start(MockSmtpConfig {
+            auth: MockSmtpAuthMode::PlainOrLogin {
+                user: "ada@example.com".to_string(),
+                password: "pw".to_string(),
+            },
+        }))
+        .unwrap();
+
+    let tmp = TempDir::new("normie-bg-scheduled-cap");
+    let db_path = tmp.dir.join("normie.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let acct_id = "imap:ada@example.com@127.0.0.1";
+    let rec = imap_account_record(
+        acct_id,
+        "ada@example.com",
+        imap.port(),
+        smtp.port(),
+        cred_store.as_ref(),
+    );
+    write_accounts_file(&accounts_file_path(&tmp.dir), std::slice::from_ref(&rec)).unwrap();
+    store
+        .upsert_account(acct_id, AccountKind::Imap, "ada@example.com")
+        .unwrap();
+
+    let t0 = now_ms();
+    // Deliver 75 messages: 40 inbound for Snoozes, 35 sent for future Reminders.
+    for i in 0..75u32 {
+        let is_snooze = i < 40;
+        let from = if is_snooze {
+            format!("Sender {i} <s{i}@example.com>")
+        } else {
+            "ada@example.com".to_string()
+        };
+        let to = if is_snooze {
+            "ada@example.com".to_string()
+        } else {
+            format!("peer{i}@example.com")
+        };
+        let raw = rfc5322(
+            &from,
+            &to,
+            &format!("Item {i:02}"),
+            t0 - 100_000 + i64::from(i) * 100,
+            &format!("<bg-cap-{i}@example.com>"),
+            "Body",
+        );
+        let mailbox = if is_snooze { "INBOX" } else { "Sent" };
+        rt.block_on(imap.deliver_message(
+            mailbox,
+            raw,
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            t0 - 100_000,
+        ));
+    }
+
+    // Baseline sync so all 75 threads/messages exist locally.
+    let mgr = AccountManager::new(&tmp.dir, Arc::clone(&cred_store), store.clone()).unwrap();
+    let imap_cfg = mgr.imap_config_for_record(&rec, None, None).unwrap();
+    let baseline = SyncEngine::new(
+        SyncEngineConfig::new(acct_id, AccountKind::Imap, "ada@example.com"),
+        Box::new(normie_sync::imap_provider::ImapProvider::new(imap_cfg)),
+        store.clone(),
+        SyncObserver::default(),
+    );
+    rt.block_on(baseline.start()).unwrap();
+    rt.block_on(baseline.sync_once()).unwrap();
+    rt.block_on(baseline.close());
+
+    // Snooze the 40 inbox threads and add 35 future reminders.
+    let inbox_rows = store.unified_inbox(100).unwrap();
+    assert_eq!(inbox_rows.len(), 40);
+    for (idx, row) in inbox_rows.iter().enumerate() {
+        let wake_at = t0 + 60_000 + (idx as i64) * 10_000;
+        store
+            .record_action(&row.key, &ThreadAction::Snooze { until: wake_at }, t0, 0)
+            .unwrap();
+    }
+    for i in 40..75u32 {
+        let due_at = t0 + 65_000 + i64::from(i - 40) * 10_000;
+        store
+            .upsert_reminder(acct_id, &format!("<bg-cap-{i}@example.com>"), due_at)
+            .unwrap();
+    }
+
+    // Deliver an inbound reply to <bg-cap-40@example.com> into INBOX so background refresh
+    // auto-cancels that reminder during sync before reconciling.
+    let reply_raw = rfc5322(
+        "Peer 40 <peer40@example.com>",
+        "ada@example.com",
+        "Re: Item 40",
+        t0 + 1_000,
+        "<reply-40@example.com>",
+        "Got it!",
+    );
+    let reply_with_irt = format!(
+        "In-Reply-To: <bg-cap-40@example.com>\r\n{}",
+        String::from_utf8(reply_raw).unwrap()
+    )
+    .into_bytes();
+    rt.block_on(imap.deliver_message("INBOX", reply_with_irt, vec![], vec![], None, t0 + 1_000));
+    store.close().unwrap();
+
+    let sched_sink = Arc::new(RecordingScheduledNotificationSink::default());
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+    let badge_sink = Arc::new(RecordingBadgeSink::default());
+    let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let outcome = run_background_refresh(
+        BackgroundRefreshConfig::new(tmp.dir.clone())
+            .with_credential_store(cred_store)
+            .with_sync_runtime(rt)
+            .with_notification_sink(notify_sink)
+            .with_badge_sink(badge_sink)
+            .with_scheduled_notification_sink(sched_sink.clone())
+            .with_now_ms(t0 + 2_000),
+        &cancel_rx,
+    )
+    .unwrap();
+
+    assert_eq!(
+        outcome.scheduled_notifications,
+        MAX_IOS_SCHEDULED_NOTIFICATIONS
+    );
+    let pending = sched_sink.pending();
+    assert_eq!(pending.len(), 64);
+    assert!(
+        pending
+            .iter()
+            .all(|n| !n.id.contains("bg-cap-40@example.com")),
+        "auto-cancelled reminder must be excluded from scheduled notifications"
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|n| n.kind == ScheduledNotificationKind::Snooze)
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|n| n.kind == ScheduledNotificationKind::Reminder)
+    );
+    assert!(pending.windows(2).all(|w| w[0].due_at_ms <= w[1].due_at_ms));
 }

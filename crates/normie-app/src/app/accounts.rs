@@ -109,8 +109,12 @@ impl NormieApp {
             self.sign_in_errors
                 .insert(account_id.to_string(), msg.clone());
         }
+        let finished_idle = matches!(status, AccountSyncStatus::Idle);
         self.note_mail_check_status(account_id, &status, normie_core::current_epoch_ms());
         self.sync_states.insert(account_id.to_string(), status);
+        if finished_idle {
+            let _ = self.reconcile_scheduled_notifications();
+        }
         self.version = self.version.wrapping_add(1);
     }
 
