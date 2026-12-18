@@ -342,12 +342,7 @@ fn spawn_background_sync(
     store: &Store,
     app_handle: AppHandle<NormieApp>,
 ) -> BackgroundSync {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(2)
-        .thread_name("normie-sync")
-        .build()
-    {
+    let rt = match normie_sync::runtime::build_default_sync_runtime() {
         Ok(rt) => Arc::new(rt),
         Err(err) => {
             eprintln!("normie: failed to start sync runtime: {err}");

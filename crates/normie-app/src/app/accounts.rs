@@ -264,11 +264,7 @@ impl NormieApp {
             return Arc::clone(rt);
         }
         let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .thread_name("normie-sync")
-                .build()
+            normie_sync::runtime::build_default_sync_runtime()
                 .expect("failed to build Tokio sync runtime"),
         );
         self.sync_runtime = Some(Arc::clone(&rt));
