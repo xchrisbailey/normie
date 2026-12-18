@@ -2218,6 +2218,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_composer_and_undo_send_smoke()?;
     verify_mobile_composer_attachments_smoke()?;
     verify_mobile_search_and_labels_smoke()?;
+    verify_mobile_settings_smoke()?;
 
     Ok(())
 }
@@ -4117,6 +4118,358 @@ Older orbital smoke-telemetry-needle record.\r\n"
     rt.frame(1.0 / 60.0);
     if rt.state.rows.iter().any(|r| r.key == ic_row.key) {
         return Err("single-move to Projects did not remove iCloud row from Inbox".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Settings at iPhone `393×852 @3x`: Appearance (`Theme` & `Color Mode` updating
+/// Reader CSS), `Splits` notification toggles & reordering reflected in the top pill strip, and
+/// `Accounts` removal cleaning SQLite, `accounts.json`, `CredentialStore`, and badge count.
+pub fn verify_mobile_settings_smoke() -> Result<(), String> {
+    use crate::shell::{BadgeSink, NotificationSink, RecordingBadgeSink};
+    use normie_core::safe_storage::{AccountRecord, ElectronAccountStatus, write_accounts_file};
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile settings store: {e}"))?;
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(RuneCredentialStore::memory());
+    let badge_sink = Arc::new(RecordingBadgeSink::default());
+    let notify_sink = Arc::new(RecordingNotificationSink::default());
+
+    let keep_id = "gmail:keep@gmail.com";
+    let victim_id = "icloud:bye@icloud.com";
+    let accounts_path = accounts_file_path(&tmp.dir);
+    write_accounts_file(
+        &accounts_path,
+        &[
+            AccountRecord {
+                id: keep_id.to_string(),
+                kind: AccountKind::Gmail,
+                email: "keep@gmail.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+            AccountRecord {
+                id: victim_id.to_string(),
+                kind: AccountKind::Imap,
+                email: "bye@icloud.com".to_string(),
+                status: ElectronAccountStatus::Ok,
+                identities: None,
+                settings: None,
+            },
+        ],
+    )
+    .map_err(|e| format!("write mobile settings accounts.json: {e}"))?;
+    for id in [keep_id, victim_id] {
+        cred_store
+            .write(&account_service_name(id), id, br#"{"secret":"ok"}"#)
+            .map_err(|e| format!("write credential {id}: {e}"))?;
+    }
+    store
+        .upsert_account(keep_id, AccountKind::Gmail, "keep@gmail.com")
+        .map_err(|e| format!("upsert keep account: {e}"))?;
+    store
+        .upsert_account(victim_id, AccountKind::Imap, "bye@icloud.com")
+        .map_err(|e| format!("upsert victim account: {e}"))?;
+    store
+        .set_mailboxes(
+            keep_id,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .map_err(|e| format!("set keep mailboxes: {e}"))?;
+    store
+        .set_mailboxes(
+            victim_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .map_err(|e| format!("set victim mailboxes: {e}"))?;
+    store
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO contacts(address, name, sent_count, seen_count, last_at)
+                 VALUES ('vip@example.com', 'VIP', 1, 1, 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| format!("seed vip contact: {e}"))?;
+    store
+        .apply_changes(
+            keep_id,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                headers: vec![
+                    RemoteHeader {
+                        uid: 1,
+                        remote_id: "gm-1".to_string(),
+                        thread_id: Some("t-keep-imp".to_string()),
+                        message_id: Some("<k-imp@ex>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Keep Imp".to_string(),
+                        from: Some(Address {
+                            name: Some("VIP".to_string()),
+                            address: "vip@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "keep@gmail.com".to_string(),
+                        }],
+                        date: 6000,
+                        flags: vec![],
+                        labels: vec!["\\Inbox".to_string()],
+                        is_list: Some(false),
+                    },
+                    RemoteHeader {
+                        uid: 2,
+                        remote_id: "gm-2".to_string(),
+                        thread_id: Some("t-keep-news".to_string()),
+                        message_id: Some("<k-news@ex>".to_string()),
+                        in_reply_to: None,
+                        references: None,
+                        subject: "Keep News".to_string(),
+                        from: Some(Address {
+                            name: Some("News".to_string()),
+                            address: "news@example.com".to_string(),
+                        }),
+                        to: vec![Address {
+                            name: None,
+                            address: "keep@gmail.com".to_string(),
+                        }],
+                        date: 5000,
+                        flags: vec![],
+                        labels: vec!["\\Inbox".to_string()],
+                        is_list: Some(true),
+                    },
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            6000,
+        )
+        .map_err(|e| format!("seed keep headers: {e}"))?;
+    store
+        .apply_changes(
+            victim_id,
+            "INBOX",
+            &ApplyChangesBatch {
+                headers: vec![RemoteHeader {
+                    uid: 1,
+                    remote_id: "ic-1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<b@ex>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Bye Thread".to_string(),
+                    from: Some(Address {
+                        name: Some("Bye".to_string()),
+                        address: "b@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "bye@icloud.com".to_string(),
+                    }],
+                    date: 4000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            4000,
+        )
+        .map_err(|e| format!("seed victim headers: {e}"))?;
+
+    let imp_key = normie_core::domain::thread_row_key(keep_id, "t-keep-imp");
+    let news_key = normie_core::domain::thread_row_key(keep_id, "t-keep-news");
+
+    let settings_path = tmp.dir.join("settings.json");
+    let splits_path = tmp.dir.join("splits.json");
+    let themes_dir = tmp.dir.join("themes");
+    std::fs::create_dir_all(&themes_dir).map_err(|e| format!("create themes dir: {e}"))?;
+    let store_check = store.clone();
+    let badge_init = Arc::clone(&badge_sink) as Arc<dyn BadgeSink>;
+    let notify_init = Arc::clone(&notify_sink) as Arc<dyn NotificationSink>;
+    let cred_init = Arc::clone(&cred_store);
+    let splits_init = splits_path.clone();
+    let accounts_init = accounts_path.clone();
+    let settings_init = settings_path.clone();
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::with_config(
+                store,
+                Vec::new(),
+                Appearance::default(),
+                ColorMode::Dark,
+                "normie".to_string(),
+                Some(settings_init),
+                themes_dir,
+            )
+            .expect("init mobile settings smoke NormieApp")
+            .with_accounts(vec![
+                Account {
+                    id: keep_id.to_string(),
+                    kind: AccountKind::Gmail,
+                    email: "keep@gmail.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: victim_id.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "bye@icloud.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_accounts_path(accounts_init)
+            .with_splits_path(splits_init)
+            .with_credential_store(cred_init)
+            .with_badge_sink(badge_init)
+            .with_notification_sink(notify_init)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Appearance: Theme & Color Mode switch updates Reader CSS and persists
+    rt.try_click("settings-open-btn")
+        .map_err(|e| format!("open mobile Settings: {e}"))?;
+    rt.try_click("settings-tab-appearance")
+        .map_err(|e| format!("open Appearance tab: {e}"))?;
+    if !rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect::<Vec<_>>()
+        .is_empty()
+    {
+        return Err("overflow warnings in mobile Settings -> Appearance".to_string());
+    }
+    rt.try_click("settings-mode-light")
+        .map_err(|e| format!("click Light mode: {e}"))?;
+    rt.try_click("theme-tile-catppuccin")
+        .map_err(|e| format!("click Catppuccin theme: {e}"))?;
+
+    // 2. Splits: toggle notifications and reorder
+    rt.try_click("settings-tab-splits")
+        .map_err(|e| format!("open Splits tab: {e}"))?;
+    if !rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect::<Vec<_>>()
+        .is_empty()
+    {
+        return Err("overflow warnings in mobile Settings -> Splits".to_string());
+    }
+    rt.try_click("split-notify-newsletters")
+        .map_err(|e| format!("toggle newsletters notify: {e}"))?;
+    rt.try_click("split-notify-important")
+        .map_err(|e| format!("toggle important notify: {e}"))?;
+    rt.try_click("split-up-newsletters")
+        .map_err(|e| format!("move newsletters up: {e}"))?;
+    rt.try_click("split-up-newsletters")
+        .map_err(|e| format!("move newsletters up twice: {e}"))?;
+    let emitted = rt
+        .state
+        .on_arrived_threads_at(&[imp_key, news_key.clone()], 1_700_000_000_000);
+    if emitted != 1
+        || notify_sink.posted().len() != 1
+        || notify_sink.posted()[0].thread_key != news_key
+    {
+        return Err("mobile Split notification toggles did not filter arrived threads".to_string());
+    }
+
+    // 3. Accounts: remove victim account and verify SQLite + accounts.json + Keychain + badge cleanup
+    rt.try_click("settings-tab-accounts")
+        .map_err(|e| format!("open Accounts tab: {e}"))?;
+    rt.try_click(&format!("settings-account-remove-{victim_id}"))
+        .map_err(|e| format!("tap Remove on victim account: {e}"))?;
+    if !rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect::<Vec<_>>()
+        .is_empty()
+    {
+        return Err("overflow warnings in mobile Account removal confirmation".to_string());
+    }
+    rt.try_click(&format!("settings-account-remove-confirm-{victim_id}"))
+        .map_err(|e| format!("confirm Remove victim account: {e}"))?;
+
+    if rt.state.accounts.len() != 1 || badge_sink.latest() != Some(2) {
+        return Err(
+            "mobile Account removal did not update accounts or unread badge count".to_string(),
+        );
+    }
+    if cred_store
+        .read(&account_service_name(victim_id))
+        .map_err(|e| format!("read cred store: {e}"))?
+        .is_some()
+    {
+        return Err("mobile Account removal did not delete Keychain credential".to_string());
+    }
+    if read_accounts_file(&accounts_path)
+        .map_err(|e| format!("read accounts.json: {e}"))?
+        .iter()
+        .any(|r| r.id == victim_id)
+    {
+        return Err("mobile Account removal did not remove entry from accounts.json".to_string());
+    }
+    let remaining_rows = store_check
+        .unified_inbox(100)
+        .map_err(|e| format!("query unified_inbox after removal: {e}"))?;
+    if remaining_rows.iter().any(|r| r.account_id == victim_id) {
+        return Err("mobile Account removal left threads in SQLite".to_string());
+    }
+
+    // Close Settings -> check reordered Split pill strip & Reader CSS palette
+    rt.try_click("settings-close-btn")
+        .map_err(|e| format!("close Settings: {e}"))?;
+    let news_x = rt
+        .presented("split-tab-newsletters")
+        .ok_or_else(|| "missing split-tab-newsletters".to_string())?
+        .0[0];
+    let imp_x = rt
+        .presented("split-tab-important")
+        .ok_or_else(|| "missing split-tab-important".to_string())?
+        .0[0];
+    if news_x >= imp_x {
+        return Err(format!(
+            "mobile Split reordering not reflected in top pill strip: news={news_x}, imp={imp_x}"
+        ));
+    }
+
+    let first_row_key = format!(
+        "row-{}-{}",
+        rt.state.rows[0].account_id, rt.state.rows[0].thread_key
+    );
+    rt.try_click(&first_row_key)
+        .map_err(|e| format!("open Reader after Theme switch: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing Reader HTML snapshot".to_string())?;
+    if !html.contains(":root { color-scheme: light; }") || !html.contains("background: #eff1f5;") {
+        return Err("mobile Theme/ColorMode change did not update Reader CSS".to_string());
+    }
+    let persisted_settings = load_settings_or_default(&settings_path);
+    if persisted_settings.theme != "catppuccin" || persisted_settings.color_mode != ColorMode::Light
+    {
+        return Err("mobile Settings did not persist theme/color_mode".to_string());
     }
 
     Ok(())

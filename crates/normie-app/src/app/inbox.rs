@@ -730,6 +730,21 @@ impl NormieApp {
         self.apply_and_persist_split_entries(next).is_ok()
     }
 
+    /// Toggles `SplitEntry.notify` for `id` and persists `splits.json` atomically.
+    pub fn toggle_split_notify(&mut self, id: &str) -> bool {
+        let Some(pos) = self.split_entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let mut next = self.split_entries.clone();
+        let cur = next[pos].notify.unwrap_or(id == "important");
+        let next_notify = !cur;
+        next[pos].notify = Some(next_notify);
+        if self.split_editor.editing_id.as_deref() == Some(id) {
+            self.split_editor.notify = next_notify;
+        }
+        self.apply_and_persist_split_entries(next).is_ok()
+    }
+
     /// Removes `Split` `id` from `splits.json` (`inbox` and `snoozed` cannot be deleted).
     pub fn delete_split(&mut self, id: &str) -> bool {
         if id == "inbox" || id == "snoozed" {
