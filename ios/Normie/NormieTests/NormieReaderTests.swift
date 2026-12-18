@@ -269,4 +269,26 @@ final class NormieReaderTests: XCTestCase {
         }
         XCTAssertTrue(lightApplied, "Normie Light theme CSS was not applied to WKWebView")
     }
+
+    func testBackgroundRefreshTaskRegisteredAndNotificationTapDeepLinksToReader() throws {
+        let appDelegate = try XCTUnwrap(UIApplication.shared.delegate as? AppDelegate)
+        XCTAssertTrue(
+            appDelegate.bgRefreshRegistered,
+            "BGTaskScheduler must register dev.normie.app.refresh before didFinishLaunchingWithOptions returns"
+        )
+
+        let runeView = try activeRuneView()
+        pumpMain(seconds: 0.2)
+        XCTAssertTrue(ReaderSelftestHost.tapNthNotification(1))
+        let webView = try waitForVisibleWebView(in: runeView)
+
+        let ready = try waitUntil {
+            let count = try self.evalClientJS(
+                webView,
+                "document.querySelectorAll('article[data-message-id]').length"
+            ) as? Int
+            return (count ?? 0) >= 1
+        }
+        XCTAssertTrue(ready, "Notification tap deep-link did not render Thread in WKWebView Reader")
+    }
 }

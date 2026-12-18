@@ -1601,10 +1601,12 @@ name = "normie-ios"
 version = "0.2.6"
 dependencies = [
  "async-trait",
+ "chrono",
  "normie-app",
  "normie-core",
  "normie-sync",
  "rune",
+ "rune-notify",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

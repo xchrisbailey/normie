@@ -53,6 +53,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
         }
         normie_ios_scene_did_enter_background()
+        (UIApplication.shared.delegate as? AppDelegate)?.scheduleAppRefresh()
         if bgTask != .invalid {
             UIApplication.shared.endBackgroundTask(bgTask)
             bgTask = .invalid

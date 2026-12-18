@@ -1,13 +1,29 @@
+import BackgroundTasks
 import Foundation
 import NormieCoreBinary
 import UIKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    static let appRefreshTaskIdentifier = "dev.normie.app.refresh"
+    private(set) var bgRefreshRegistered = false
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        normie_ios_prepare_notifications()
+        bgRefreshRegistered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: Self.appRefreshTaskIdentifier,
+            using: nil
+        ) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self?.handleAppRefresh(task: refreshTask)
+        }
+
         ReaderWebViewBridge.registerWithRust()
         let isXCTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         if isXCTest
@@ -33,7 +49,70 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         configureGoogleOAuthClient()
         GoogleOAuthPresenter.shared.register()
+        if !isXCTest {
+            normie_ios_request_notification_permission()
+        }
         return true
+    }
+
+    func scheduleAppRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: Self.appRefreshTaskIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch let error as BGTaskScheduler.Error where error.code == .unavailable {
+            // Simulator and non-background-capable environments report `.unavailable`.
+        } catch {
+            NSLog("Normie BGAppRefreshTask schedule failed: %@", error.localizedDescription)
+        }
+    }
+
+    private func handleAppRefresh(task: BGAppRefreshTask) {
+        scheduleAppRefresh()
+
+        let stateLock = NSLock()
+        var token: OpaquePointer? = normie_ios_bg_refresh_cancel_new()
+        var completed = false
+
+        let finish: (Bool) -> Void = { success in
+            stateLock.lock()
+            let alreadyCompleted = completed
+            completed = true
+            stateLock.unlock()
+            if !alreadyCompleted {
+                task.setTaskCompleted(success: success)
+            }
+        }
+
+        task.expirationHandler = {
+            stateLock.lock()
+            let activeToken = token
+            stateLock.unlock()
+            if let activeToken {
+                normie_ios_bg_refresh_cancel(activeToken)
+            }
+        }
+
+        DispatchQueue.global(qos: .utility).async {
+            let ok: Bool
+            if normie_ios_is_fake_mode() {
+                ok = true
+            } else {
+                stateLock.lock()
+                let activeToken = token
+                stateLock.unlock()
+                ok = activeToken.map { normie_ios_bg_refresh_run($0) } ?? false
+            }
+
+            stateLock.lock()
+            let toFree = token
+            token = nil
+            stateLock.unlock()
+            if let toFree {
+                normie_ios_bg_refresh_cancel_free(toFree)
+            }
+            finish(ok)
+        }
     }
 
     private func configureGoogleOAuthClient() {

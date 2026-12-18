@@ -314,6 +314,12 @@ impl Store {
         Ok(())
     }
 
+    /// Checkpoints committed WAL frames into the main SQLite database file so background
+    /// execution can exit cleanly without leaving un-checkpointed WAL state.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.with_writer(|conn| conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);"))
+    }
+
     /// Runs a serialized write closure on the dedicated writer actor thread.
     pub fn with_writer<T: Send + 'static>(
         &self,

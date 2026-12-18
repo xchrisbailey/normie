@@ -6,7 +6,9 @@ use normie_app::app::{NormieApp, app_spec};
 use normie_app::shell::{
     MemoryLoginItemBackend, RecordingTraySink, build_tray_icon, format_tray_title,
 };
-use normie_app::shell::{NOTIFY_QUIET_MS, RecordingNotificationSink};
+use normie_app::shell::{
+    NOTIFY_QUIET_MS, RecordingBadgeSink, RecordingNotificationSink, unread_badge_count,
+};
 #[cfg(target_os = "macos")]
 use normie_app::ui::settings::SettingsTab;
 #[cfg(target_os = "macos")]
@@ -265,6 +267,71 @@ fn notifications_filter_by_notifying_split_dedup_and_click_opens_thread() {
     assert_eq!(
         app.reader.as_ref().map(|r| r.key.as_str()),
         Some(key_alert.as_str())
+    );
+}
+
+#[test]
+fn badge_sink_tracks_unread_count_and_notification_click_refreshes_store_threads() {
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let acct = "gmail:badge@example.com";
+    let key_1 = seed_inbox_thread(
+        &store,
+        acct,
+        1,
+        "t-1",
+        "ada@example.com",
+        "Initial Unread",
+        true,
+    );
+
+    let badge_sink = Arc::new(RecordingBadgeSink::default());
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::System)
+        .unwrap()
+        .with_badge_sink(badge_sink.clone());
+
+    assert_eq!(unread_badge_count(&app.all_rows), 1);
+    assert_eq!(badge_sink.latest(), Some(1));
+
+    // New unread thread written directly into SQLite (e.g. by background refresh).
+    let key_2 = seed_inbox_thread(
+        &store,
+        acct,
+        2,
+        "t-2",
+        "grace@example.com",
+        "Background Synced Thread",
+        true,
+    );
+    app.refresh_inbox().unwrap();
+    assert_eq!(badge_sink.latest(), Some(2));
+
+    // Marking one Done decrements the badge count.
+    app.select_index(0, None);
+    app.mark_selected_done(None);
+    assert_eq!(badge_sink.latest(), Some(1));
+
+    // Seed a 3rd thread into Store without calling refresh_inbox() yet;
+    // tapping its notification still deep-links straight to its Reader.
+    let key_3 = seed_inbox_thread(
+        &store,
+        acct,
+        3,
+        "t-3",
+        "lin@example.com",
+        "Cold Synced Notification",
+        true,
+    );
+    assert!(app.on_notification_clicked(&key_3, None));
+    assert_eq!(
+        app.reader.as_ref().map(|r| r.key.as_str()),
+        Some(key_3.as_str())
+    );
+    assert!(app.all_rows.iter().any(|r| r.key == key_3));
+    assert!(
+        app.all_rows
+            .iter()
+            .any(|r| r.key == key_2 || r.key == key_1)
     );
 }
 
