@@ -2,8 +2,121 @@
 //! Palette, Search, and Settings modal triggers.
 
 use super::*;
+use rune::{Haptic, ImpactStrength, Live, LiveText, ScrollPos, ScrollSource};
+
+/// Vertical overscroll distance (logical pt) required to trigger pull-to-refresh.
+pub const PULL_REFRESH_THRESHOLD: f32 = 44.0;
+
+#[derive(Debug)]
+struct PullRefreshInner {
+    armed: AtomicBool,
+    pending_trigger: AtomicBool,
+    checking: AtomicBool,
+}
+
+impl Default for PullRefreshInner {
+    fn default() -> Self {
+        Self {
+            armed: AtomicBool::new(true),
+            pending_trigger: AtomicBool::new(false),
+            checking: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Live UI & trigger state for mobile pull-to-refresh on the active `Thread` list.
+#[derive(Clone, Debug)]
+pub struct PullRefreshState {
+    inner: Arc<PullRefreshInner>,
+    pub height: Live<f32>,
+    pub opacity: Live<f32>,
+    pub label: LiveText,
+}
+
+impl Default for PullRefreshState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(PullRefreshInner::default()),
+            height: Live::new(0.0),
+            opacity: Live::new(0.0),
+            label: LiveText::new(""),
+        }
+    }
+}
+
+impl PullRefreshState {
+    /// Updates live indicator geometry and arms/fires a foreground sync trigger on direct pull.
+    pub fn on_scroll_offset(&self, pos: ScrollPos, app_handle: Option<&AppHandle<NormieApp>>) {
+        let checking = self.inner.checking.load(Ordering::Relaxed);
+        if pos.source == ScrollSource::Direct {
+            if pos.offset[1] < -1.0 {
+                let pull = -pos.offset[1];
+                let progress = (pull / PULL_REFRESH_THRESHOLD).clamp(0.0, 1.0);
+                self.height.set(pull.min(36.0));
+                self.opacity.set(progress);
+                if pull >= PULL_REFRESH_THRESHOLD {
+                    if self.inner.armed.swap(false, Ordering::Relaxed) {
+                        self.inner.pending_trigger.store(true, Ordering::Relaxed);
+                        if let Some(handle) = app_handle {
+                            handle.wake();
+                        }
+                    }
+                    self.label.set("Checking…");
+                } else {
+                    self.label.set(if checking {
+                        "Checking…"
+                    } else {
+                        "Pull to refresh"
+                    });
+                }
+            } else if !checking {
+                self.height.set(0.0);
+                self.opacity.set(0.0);
+                self.label.set("");
+            }
+        } else if pos.offset[1] >= -1.0 {
+            self.inner.armed.store(true, Ordering::Relaxed);
+            if !checking {
+                self.height.set(0.0);
+                self.opacity.set(0.0);
+                self.label.set("");
+            }
+        }
+    }
+}
 
 impl NormieApp {
+    /// Drains any pending pull-to-refresh trigger and keeps the mobile refresh indicator
+    /// synchronized with active foreground sync state.
+    pub fn poll_pull_refresh(&mut self, tx: &mut Tx) -> bool {
+        let triggered = self
+            .pull_refresh
+            .inner
+            .pending_trigger
+            .swap(false, Ordering::Relaxed);
+        if triggered {
+            tx.haptic(Haptic::Impact(ImpactStrength::Light));
+            self.check_for_new_mail();
+        }
+        let is_checking = matches!(self.mail_check, MailCheck::Checking { .. })
+            || matches!(self.sync_status(), AccountSyncStatus::Syncing);
+        let was_checking = self
+            .pull_refresh
+            .inner
+            .checking
+            .swap(is_checking, Ordering::Relaxed);
+        if is_checking {
+            self.pull_refresh.height.set(36.0);
+            self.pull_refresh.opacity.set(1.0);
+            self.pull_refresh.label.set("Checking…");
+        } else if was_checking {
+            self.pull_refresh.height.set(0.0);
+            self.pull_refresh.opacity.set(0.0);
+            self.pull_refresh.label.set("");
+        }
+        triggered || was_checking != is_checking
+    }
+
     /// Re-queries `Unified Inbox` rows from SQLite after background sync persists updates.
     pub fn refresh_inbox(&mut self) -> Result<usize, StoreError> {
         let selected_key = self.selected_row().map(|r| r.key.clone());
@@ -401,6 +514,7 @@ impl NormieApp {
         if !self.splits.iter().any(|s| s.id == id) {
             return false;
         }
+        let changed = self.active_split_id != id;
         self.close_reader(tx.as_deref_mut());
         self.active_split_id = id.to_string();
         self.split_more_open = false;
@@ -409,13 +523,17 @@ impl NormieApp {
         self.prefetcher
             .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
         self.version = self.version.wrapping_add(1);
-        if let Some(tx) = tx
-            && let Some(row) = self.selected_row()
-        {
-            tx.scroll_into_view_in(
-                "inbox-scroll",
-                format!("row-{}-{}", row.account_id, row.thread_key),
-            );
+        if let Some(tx) = tx {
+            if changed {
+                tx.haptic(rune::Haptic::Selection);
+            }
+            tx.scroll_into_view_in("split-room", format!("split-tab-{id}"));
+            if let Some(row) = self.selected_row() {
+                tx.scroll_into_view_in(
+                    "inbox-scroll",
+                    format!("row-{}-{}", row.account_id, row.thread_key),
+                );
+            }
         }
         true
     }
@@ -433,6 +551,24 @@ impl NormieApp {
         let len = self.splits.len() as isize;
         let next = (cur + delta).rem_euclid(len) as usize;
         let next_id = self.splits[next].id.clone();
+        self.open_split(&next_id, tx)
+    }
+
+    /// Switches to an adjacent `Split` on horizontal swipe without wrapping past either end.
+    pub fn swipe_split(&mut self, delta: isize, tx: Option<&mut Tx>) -> bool {
+        if self.splits.is_empty() || delta == 0 {
+            return false;
+        }
+        let cur = self
+            .splits
+            .iter()
+            .position(|s| s.id == self.active_split_id)
+            .unwrap_or(0) as isize;
+        let next = cur + delta;
+        if next < 0 || next >= self.splits.len() as isize {
+            return false;
+        }
+        let next_id = self.splits[next as usize].id.clone();
         self.open_split(&next_id, tx)
     }
 

@@ -1,8 +1,9 @@
 //! Floating toast notifications for rollback alerts and short status notes.
 
 use crate::app::NormieApp;
+use crate::ui::inbox::is_compact_viewport;
 use crate::ui::theme::ThemePalette;
-use rune::{Cursor, El, Family, TextStyle, col, el, row, text};
+use rune::{Cursor, Cx, El, Family, TextStyle, col, el, row, text};
 
 /// Kind of floating toast displayed at the bottom of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,11 +21,17 @@ pub struct ToastMessage {
 }
 
 /// Renders up to 3 active toasts centered at the foot of the window.
-pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
+pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> Option<El> {
     if state.toasts.is_empty() {
         return None;
     }
 
+    let is_compact = is_compact_viewport(cx);
+    let bottom_offset = if is_compact {
+        cx.safe_area()[2].max(cx.keyboard_inset()) + 12.0
+    } else {
+        20.0
+    };
     let base_size = f32::from(state.appearance.size);
     let body_style = TextStyle::new((base_size - 1.0).max(12.0), 500.0).family(Family::Sans);
     let close_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
@@ -61,28 +68,33 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> Option<El> {
                     .wrap()
                     .grow(1.0),
             )
-            .child(
-                el().key(format!("toast-close-{toast_id}"))
+            .child({
+                let mut close_btn = el()
+                    .key(format!("toast-close-{toast_id}"))
                     .role("button")
                     .label("Dismiss")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
+                    .center()
                     .fill(palette.well)
                     .on_press(move |app: &mut NormieApp| {
                         app.dismiss_toast(toast_id);
                     })
-                    .child(text("×").font(close_style).color(palette.fg2)),
-            );
+                    .child(text("×").font(close_style).color(palette.fg2));
+                if is_compact {
+                    close_btn = close_btn.size(44.0, 44.0).radius(8.0);
+                } else {
+                    close_btn = close_btn.px(6.0).py(2.0).radius(4.0);
+                }
+                close_btn
+            });
 
         stack = stack.child(card);
     }
 
     Some(
         el().key("toasts-region")
-            .pin(Some(0.0), None, Some(0.0), Some(20.0))
+            .pin(Some(0.0), None, Some(0.0), Some(bottom_offset))
             .child(row().w_full().justify_center().child(stack)),
     )
 }

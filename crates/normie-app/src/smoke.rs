@@ -1,7 +1,7 @@
 //! Extensible `rune-headless` smoke suite verifying fonts, virtualized `Unified Inbox`,
 //! `j`/`k` navigation, `Done` persistence, Appearance/Themes, Command Palette, and `--tree`.
 
-use crate::app::{NormieApp, app_spec};
+use crate::app::{MailCheck, MailCheckOutcome, NormieApp, app_spec};
 use crate::attachments::{
     AttachmentOpenChooser, AttachmentOpener, AttachmentSaveChooser, AttachmentService,
 };
@@ -36,7 +36,7 @@ use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 #[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
-use rune::{App, Env, Family, Key, KeyEvent, Mods, TextStyle};
+use rune::{App, Env, Family, Haptic, ImpactStrength, Key, KeyEvent, Mods, TextStyle, TouchPhase};
 #[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -2618,8 +2618,28 @@ fn verify_account_onboarding_and_removal_smoke() -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies the `Unified Inbox` renders seeded fake `Thread`s at iPhone 393×852 @3x
-/// dimensions while respecting `Cx::safe_area()` top/bottom insets without overflow.
+fn mobile_touch_swipe(
+    rt: &mut rune::Runtime<NormieApp>,
+    id: u64,
+    start: (f32, f32),
+    end: (f32, f32),
+    t0: f64,
+) {
+    rt.touch(id, TouchPhase::Started, start.0, start.1, t0);
+    rt.frame(1.0 / 60.0);
+    let mid_x = start.0 + (end.0 - start.0) * 0.5;
+    let mid_y = start.1 + (end.1 - start.1) * 0.5;
+    rt.touch(id, TouchPhase::Moved, mid_x, mid_y, t0 + 0.02);
+    rt.frame(1.0 / 60.0);
+    rt.touch(id, TouchPhase::Moved, end.0, end.1, t0 + 0.04);
+    rt.frame(1.0 / 60.0);
+    rt.touch(id, TouchPhase::Ended, end.0, end.1, t0 + 0.06);
+    rt.frame(1.0 / 60.0);
+}
+
+/// Verifies the `Unified Inbox` and `Splits` mobile navigation at iPhone 393×852 @3x
+/// dimensions: safe areas, >=44 pt touch targets, Split pill tap & horizontal swipe,
+/// pull-to-refresh foreground sync, and status-bar scroll-to-top.
 pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
     let tmp = TempSmokeDir::new()?;
     let store = Store::open(&tmp.db).map_err(|e| format!("open mobile smoke store: {e}"))?;
@@ -2632,10 +2652,13 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
     )
     .map_err(|e| format!("seed mobile smoke store: {e}"))?;
 
-    let mut rt = App::new(app_spec(placeholder_init))
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
         .init(move || {
             NormieApp::from_store(store, Appearance::default(), ColorMode::System)
                 .expect("init mobile smoke NormieApp")
+                .with_app_handle(handle)
         })
         .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
 
@@ -2658,11 +2681,39 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         return Err("missing top-bar, inbox-scroll, or inbox-rows at 393x852".to_string());
     }
 
-    let first = &rt.state.rows[0];
+    if rt.find("split-more-btn").is_some() {
+        return Err("mobile Split pill strip should not collapse into split-more-btn".to_string());
+    }
+
+    for key in [
+        "split-tab-inbox",
+        "split-tab-important",
+        "tool-search-btn",
+        "tool-compose-btn",
+        "settings-open-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for mobile target {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!(
+                "mobile touch target {key} smaller than 44x44 pt: {}x{}",
+                rect[2], rect[3]
+            ));
+        }
+    }
+
+    let first = rt.state.rows[0].clone();
     let first_key = format!("row-{}-{}", first.account_id, first.thread_key);
     let (first_rect, _) = rt
         .presented(&first_key)
         .ok_or_else(|| format!("missing presented rect for first fake thread {first_key}"))?;
+    if first_rect[3] < 43.9 {
+        return Err(format!(
+            "mobile thread row {first_key} height {} < 44 pt",
+            first_rect[3]
+        ));
+    }
     if first_rect[1] < safe_area[0] || first_rect[1] + first_rect[3] > 852.0 - safe_area[2] {
         return Err(format!(
             "first thread row {first_key} rect {:?} violates vertical safe area [59..818]",
@@ -2688,6 +2739,145 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
             "inbox-scroll bottom={} overlaps bottom safe area {}",
             scroll_rect[1] + scroll_rect[3],
             852.0 - safe_area[2]
+        ));
+    }
+
+    // 1. Tap Split pill to switch to Newsletters and back to Inbox.
+    let _ = rt.take_haptics();
+    rt.try_click("split-tab-newsletters")
+        .map_err(|e| format!("tap mobile split-tab-newsletters: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_split_id != "newsletters" {
+        return Err(format!(
+            "expected newsletters split after tap, got {}",
+            rt.state.active_split_id
+        ));
+    }
+    if !rt.take_haptics().contains(&Haptic::Selection) {
+        return Err("expected selection haptic on Split pill tap".to_string());
+    }
+    let (strip_rect, _) = rt
+        .presented("split-room")
+        .ok_or_else(|| "missing presented rect for split-room".to_string())?;
+    let strip_y = strip_rect[1] + strip_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 10, (60.0, strip_y), (320.0, strip_y), 0.05);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    rt.try_click("split-tab-inbox")
+        .map_err(|e| format!("tap mobile split-tab-inbox: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_split_id != "inbox" {
+        return Err("failed to return to inbox split via pill tap".to_string());
+    }
+
+    // 2. Horizontal swipe across list switches Splits and back.
+    mobile_touch_swipe(&mut rt, 1, (320.0, 420.0), (140.0, 424.0), 0.1);
+    if rt.state.active_split_id != "important" {
+        return Err(format!(
+            "horizontal swipe left should switch to important, got {}",
+            rt.state.active_split_id
+        ));
+    }
+    mobile_touch_swipe(&mut rt, 2, (80.0, 420.0), (260.0, 420.0), 0.3);
+    if rt.state.active_split_id != "inbox" {
+        return Err(format!(
+            "horizontal swipe right should return to inbox, got {}",
+            rt.state.active_split_id
+        ));
+    }
+
+    // 3. Pull-to-refresh triggers foreground sync and shows/collapses refresh indicator.
+    let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = sync_calls.clone();
+    rt.state.sync_requester = Some(std::sync::Arc::new(move || {
+        calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        vec!["fake:me@example.com".to_string()]
+    }));
+    let _ = rt.take_haptics();
+    let pull_start_y = scroll_rect[1] + 60.0;
+    rt.touch(3, TouchPhase::Started, 196.0, pull_start_y, 0.5);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let y = pull_start_y + 130.0 * (step as f32 / 6.0);
+        rt.touch(3, TouchPhase::Moved, 196.0, y, 0.5 + 0.02 * step as f64);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.frame(1.0 / 60.0);
+    let (ind_rect, _) = rt
+        .presented("pull-refresh-indicator")
+        .ok_or_else(|| "missing pull-refresh-indicator while pulling".to_string())?;
+    if ind_rect[3] < 20.0 {
+        return Err(format!(
+            "pull-refresh-indicator did not expand during pull (h={})",
+            ind_rect[3]
+        ));
+    }
+    rt.touch(3, TouchPhase::Ended, 196.0, pull_start_y + 130.0, 0.66);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    if sync_calls.load(std::sync::atomic::Ordering::Relaxed) != 1
+        || !matches!(rt.state.mail_check, MailCheck::Checking { .. })
+    {
+        return Err(format!(
+            "pull-to-refresh did not start foreground sync (calls={}, mail_check={:?})",
+            sync_calls.load(std::sync::atomic::Ordering::Relaxed),
+            rt.state.mail_check
+        ));
+    }
+    if !rt
+        .take_haptics()
+        .contains(&Haptic::Impact(ImpactStrength::Light))
+    {
+        return Err("expected light impact haptic on pull-to-refresh".to_string());
+    }
+    rt.state
+        .set_sync_status("fake:me@example.com", AccountSyncStatus::Idle);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if !matches!(
+        rt.state.mail_check,
+        MailCheck::Done {
+            outcome: MailCheckOutcome::UpToDate,
+            ..
+        }
+    ) {
+        return Err("pull-to-refresh did not complete on Idle sync status".to_string());
+    }
+
+    // 4. Vertical scroll down + status-bar tap (`scroll_to_top`) restores top of list.
+    mobile_touch_swipe(&mut rt, 4, (196.0, 620.0), (196.0, 220.0), 1.0);
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    if rt
+        .presented(&first_key)
+        .is_some_and(|(r, _)| r[1] + r[3] > scroll_rect[1] + 1.0)
+    {
+        return Err("first thread row stayed at top after vertical scroll".to_string());
+    }
+    if !rt.scroll_to_top() {
+        return Err("scroll_to_top returned false when inbox-scroll was scrolled".to_string());
+    }
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let (restored_rect, _) = rt
+        .presented(&first_key)
+        .ok_or_else(|| "first thread row missing after scroll_to_top".to_string())?;
+    if (restored_rect[1] - first_rect[1]).abs() > 1.5 {
+        return Err(format!(
+            "scroll_to_top did not restore first row y={} (expected {})",
+            restored_rect[1], first_rect[1]
         ));
     }
 
