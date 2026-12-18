@@ -2,6 +2,69 @@ import Foundation
 import NormieCoreBinary
 import UIKit
 
+private final class OutboxBackgroundTaskCoordinator {
+    static let shared = OutboxBackgroundTaskCoordinator()
+
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+    private var wantActive = false
+
+    func setActive(_ active: Bool) {
+        lock.lock()
+        wantActive = active
+        if !active {
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+            return
+        }
+        let alreadyActive = taskId != .invalid
+        lock.unlock()
+        if alreadyActive {
+            return
+        }
+
+        let startBlock = {
+            var newId: UIBackgroundTaskIdentifier = .invalid
+            newId = UIApplication.shared.beginBackgroundTask(withName: "dev.normie.undoSend") {
+                OutboxBackgroundTaskCoordinator.shared.handleExpiration()
+            }
+            if newId == .invalid {
+                return
+            }
+            self.lock.lock()
+            if self.wantActive && self.taskId == .invalid {
+                self.taskId = newId
+                self.lock.unlock()
+            } else {
+                self.lock.unlock()
+                UIApplication.shared.endBackgroundTask(newId)
+            }
+        }
+
+        if Thread.isMainThread {
+            startBlock()
+        } else {
+            DispatchQueue.main.async(execute: startBlock)
+        }
+    }
+
+    private func handleExpiration() {
+        lock.lock()
+        wantActive = false
+        let id = taskId
+        taskId = .invalid
+        lock.unlock()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+        normie_ios_outbox_background_task_expired()
+    }
+}
+
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(
@@ -9,6 +72,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         ReaderWebViewBridge.registerWithRust()
+        normie_ios_set_outbox_background_task_handler { active in
+            OutboxBackgroundTaskCoordinator.shared.setActive(active)
+        }
         let isXCTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         if isXCTest
             || ProcessInfo.processInfo.arguments.contains("--fake")

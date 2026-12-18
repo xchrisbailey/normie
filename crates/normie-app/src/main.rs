@@ -123,7 +123,9 @@ mod desktop {
         };
 
         let rune_args: Vec<String> = args.into_iter().filter(|a| a != "--fake").collect();
-        let app = App::new(app_spec(placeholder_init)).args(rune_args);
+        let app = App::new(app_spec(placeholder_init))
+            .on_rest(normie_app::app::on_rest)
+            .args(rune_args);
         let handle = app.handle();
         handle.set_color_scheme(color_scheme_of(settings.color_mode));
         let app = configure_app_menus(app, &keymap.actions);
