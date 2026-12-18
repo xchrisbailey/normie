@@ -5,6 +5,7 @@ use normie_core::config::{
 use normie_core::domain::{parse_thread_key, thread_row_key};
 use normie_core::paths::{
     PathInputs, is_ignored_legacy_file, resolve_db_path, resolve_user_data_dir,
+    resolve_user_data_dir_for,
 };
 use std::path::PathBuf;
 
@@ -17,7 +18,7 @@ fn resolves_lowercase_normie_user_data_dir_and_honors_overrides() {
         use_fake: false,
     };
     let dir = resolve_user_data_dir(&inputs).expect("user data dir");
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
         assert_eq!(
             dir,
             PathBuf::from("/Users/chris/Library/Application Support/normie")
@@ -53,6 +54,48 @@ fn resolves_lowercase_normie_user_data_dir_and_honors_overrides() {
     assert_eq!(
         resolve_user_data_dir(&user_data_override).unwrap(),
         PathBuf::from("/tmp/normie-test-data"),
+    );
+}
+
+#[test]
+fn resolves_ios_user_data_dir_under_library_application_support_and_honors_injection() {
+    let sandbox_home = PathBuf::from("/var/mobile/Containers/Data/Application/UUID-1234");
+    let inputs = PathInputs {
+        home_dir: Some(sandbox_home.clone()),
+        normie_user_data: None,
+        normie_db: None,
+        use_fake: false,
+    };
+
+    assert_eq!(
+        resolve_user_data_dir_for(&inputs, "ios").expect("ios user data dir"),
+        sandbox_home.join("Library/Application Support/normie")
+    );
+    assert_eq!(
+        resolve_user_data_dir_for(&inputs, "macos").expect("macos user data dir"),
+        sandbox_home.join("Library/Application Support/normie")
+    );
+
+    // Host injection via `PathInputs.normie_user_data` works without `HOME`.
+    let injected = PathInputs {
+        home_dir: None,
+        normie_user_data: Some(PathBuf::from(
+            "/var/mobile/Containers/Data/Application/UUID-1234/Library/Application Support/normie",
+        )),
+        normie_db: None,
+        use_fake: false,
+    };
+    assert_eq!(
+        resolve_user_data_dir_for(&injected, "ios").expect("injected ios user data dir"),
+        PathBuf::from(
+            "/var/mobile/Containers/Data/Application/UUID-1234/Library/Application Support/normie"
+        )
+    );
+    assert_eq!(
+        resolve_user_data_dir(&injected).expect("injected user data dir"),
+        PathBuf::from(
+            "/var/mobile/Containers/Data/Application/UUID-1234/Library/Application Support/normie"
+        )
     );
 }
 

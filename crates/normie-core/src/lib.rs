@@ -15,6 +15,7 @@ pub mod splits;
 pub mod store;
 pub mod themes;
 pub mod time;
+#[cfg(not(target_os = "ios"))]
 pub mod watcher;
 pub mod when;
 

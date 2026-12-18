@@ -1,12 +1,17 @@
 use normie_core::domain::{AccountKind, AccountStatus};
 use normie_core::safe_storage::{
     AccountIdentityRecord, AccountRecord, AccountSecretPayload, ElectronAccountStatus,
-    SafeStorageError, accounts_file_path, decrypt_v10, decrypt_v10_string, derive_v10_key,
-    encrypt_v10, parse_account_secret, read_accounts_file, secret_file_path, secrets_dir,
-    write_accounts_file,
+    accounts_file_path, parse_account_secret, read_accounts_file, write_accounts_file,
 };
+#[cfg(not(target_os = "ios"))]
+use normie_core::safe_storage::{
+    SafeStorageError, decrypt_v10, decrypt_v10_string, derive_v10_key, encrypt_v10,
+    secret_file_path, secrets_dir,
+};
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
 
+#[cfg(not(target_os = "ios"))]
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
     (0..hex.len())
@@ -15,6 +20,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn decrypts_node_generated_electron_v10_oauth_ciphertext() {
     // Generated independently via Node.js `node:crypto`:
@@ -36,6 +42,7 @@ fn decrypts_node_generated_electron_v10_oauth_ciphertext() {
     );
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn decrypts_node_generated_16_byte_aligned_and_password_vectors() {
     let ct16 = decode_hex("7631308062c93cd946eef374d42f0dafda7f6b8691a87822197dabf18a939ab4e9ff66");
@@ -53,6 +60,7 @@ fn decrypts_node_generated_16_byte_aligned_and_password_vectors() {
     );
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn v10_roundtrip_and_error_cases() {
     let pw = b"master-password";
@@ -97,6 +105,7 @@ fn v10_roundtrip_and_error_cases() {
     );
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn resolves_secret_bin_path_with_unpadded_base64url() {
     let user_data = PathBuf::from("/tmp/normie-user-data");

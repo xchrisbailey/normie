@@ -2,10 +2,14 @@
 
 use crate::domain::{AccountId, AccountKind};
 use crate::safe_storage::{
-    AccountRecord, AccountSecretPayload, ELECTRON_SAFE_STORAGE_ALT_SERVICE,
-    ELECTRON_SAFE_STORAGE_SERVICE, ElectronAccountStatus, SafeStorageError, accounts_file_path,
+    AccountRecord, ElectronAccountStatus, SafeStorageError, accounts_file_path, read_accounts_file,
+    write_accounts_file,
+};
+#[cfg(not(target_os = "ios"))]
+use crate::safe_storage::{
+    AccountSecretPayload, ELECTRON_SAFE_STORAGE_ALT_SERVICE, ELECTRON_SAFE_STORAGE_SERVICE,
     decrypt_v10_string, is_valid_electron_safe_storage_account, parse_account_secret,
-    read_accounts_file, secret_file_path, secrets_dir, write_accounts_file,
+    secret_file_path, secrets_dir,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -184,6 +188,7 @@ impl MigrationReport {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn read_electron_master_password(
     store: &dyn CredentialStore,
     cached: &mut Option<Result<Zeroizing<Vec<u8>>, String>>,
@@ -218,6 +223,7 @@ fn read_electron_master_password(
     result
 }
 
+#[cfg(not(target_os = "ios"))]
 fn validate_payload_for_kind(
     kind: AccountKind,
     payload: &AccountSecretPayload,
@@ -235,31 +241,42 @@ fn validate_payload_for_kind(
     }
 }
 
+fn check_native_credential_presence(
+    account: &AccountRecord,
+    store: &dyn CredentialStore,
+) -> Result<Option<AccountMigrationOutcome>, ()> {
+    if account.kind == AccountKind::Fake {
+        return Ok(Some(AccountMigrationOutcome::SkippedFake));
+    }
+
+    let service = account_service_name(&account.id);
+    match store.read(&service) {
+        Ok(Some(_)) => Ok(Some(AccountMigrationOutcome::AlreadyPresent)),
+        Ok(None) => {
+            if account.status == ElectronAccountStatus::NeedsSignIn {
+                Ok(Some(AccountMigrationOutcome::AlreadyNeedsSignIn))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Ok(Some(AccountMigrationOutcome::NeedsSignIn {
+            reason: format!("native credential check failed: {err}"),
+        })),
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 fn migrate_single_account(
     secrets_path: &Path,
     account: &AccountRecord,
     store: &dyn CredentialStore,
     cached_master: &mut Option<Result<Zeroizing<Vec<u8>>, String>>,
 ) -> AccountMigrationOutcome {
-    if account.kind == AccountKind::Fake {
-        return AccountMigrationOutcome::SkippedFake;
+    if let Ok(Some(outcome)) = check_native_credential_presence(account, store) {
+        return outcome;
     }
 
     let service = account_service_name(&account.id);
-    match store.read(&service) {
-        Ok(Some(_)) => return AccountMigrationOutcome::AlreadyPresent,
-        Ok(None) => {}
-        Err(err) => {
-            return AccountMigrationOutcome::NeedsSignIn {
-                reason: format!("native credential check failed: {err}"),
-            };
-        }
-    }
-
-    if account.status == ElectronAccountStatus::NeedsSignIn {
-        return AccountMigrationOutcome::AlreadyNeedsSignIn;
-    }
-
     let bin_path = secret_file_path(secrets_path, &account.id);
     let ciphertext = match std::fs::read(&bin_path) {
         Ok(bytes) => bytes,
@@ -306,19 +323,21 @@ fn migrate_single_account(
     AccountMigrationOutcome::Migrated
 }
 
-/// Silently migrates any `Account` missing a native credential from Electron `safeStorage` `.bin`
-/// files, leaving `.bin` files untouched on disk for `v0.1.x` downgrade continuity.
-pub fn migrate_electron_credentials(
-    user_data_dir: &Path,
+/// Reconciles `Account` statuses against the native credential store without falling back to
+/// Electron `safeStorage` `.bin` files or Keychain master passwords (used on iOS).
+pub fn reconcile_native_accounts(
     accounts: &mut [AccountRecord],
     store: &dyn CredentialStore,
 ) -> MigrationReport {
-    let secrets_path = secrets_dir(user_data_dir);
-    let mut cached_master: Option<Result<Zeroizing<Vec<u8>>, String>> = None;
     let mut report = MigrationReport::default();
 
     for account in accounts.iter_mut() {
-        let outcome = migrate_single_account(&secrets_path, account, store, &mut cached_master);
+        let outcome = match check_native_credential_presence(account, store) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) | Err(()) => AccountMigrationOutcome::NeedsSignIn {
+                reason: "native credential missing (sign in required)".to_string(),
+            },
+        };
         if matches!(outcome, AccountMigrationOutcome::NeedsSignIn { .. })
             && account.status != ElectronAccountStatus::NeedsSignIn
         {
@@ -332,6 +351,46 @@ pub fn migrate_electron_credentials(
     }
 
     report
+}
+
+/// Silently migrates any `Account` missing a native credential from Electron `safeStorage` `.bin`
+/// files, leaving `.bin` files untouched on disk for `v0.1.x` downgrade continuity.
+///
+/// On iOS, Electron `safeStorage` is not compiled or queried; missing native credentials
+/// transition directly to `NeedsSignIn` via [`reconcile_native_accounts`].
+pub fn migrate_electron_credentials(
+    user_data_dir: &Path,
+    accounts: &mut [AccountRecord],
+    store: &dyn CredentialStore,
+) -> MigrationReport {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = user_data_dir;
+        reconcile_native_accounts(accounts, store)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let secrets_path = secrets_dir(user_data_dir);
+        let mut cached_master: Option<Result<Zeroizing<Vec<u8>>, String>> = None;
+        let mut report = MigrationReport::default();
+
+        for account in accounts.iter_mut() {
+            let outcome = migrate_single_account(&secrets_path, account, store, &mut cached_master);
+            if matches!(outcome, AccountMigrationOutcome::NeedsSignIn { .. })
+                && account.status != ElectronAccountStatus::NeedsSignIn
+            {
+                account.status = ElectronAccountStatus::NeedsSignIn;
+                report.accounts_updated = true;
+            }
+            report.entries.push(AccountMigrationEntry {
+                account_id: account.id.clone(),
+                outcome,
+            });
+        }
+
+        report
+    }
 }
 
 /// Loads `accounts.json`, runs [`migrate_electron_credentials`], and persists `accounts.json`
