@@ -482,47 +482,117 @@ impl NormieApp {
         )
     }
 
-    /// Applies or removes a `Label` on the currently selected `Thread` optimistically and queues server replay.
+    /// Applies or removes a `Label` on the active Reader or selected `Thread` optimistically and queues server replay.
     pub fn apply_label_to_selected(&mut self, label: &str, on: bool, tx: Option<&mut Tx>) -> bool {
+        let target_key = self
+            .reader
+            .as_ref()
+            .map(|r| r.key.clone())
+            .or_else(|| self.selected_row().map(|r| r.key.clone()));
+        let Some(key) = target_key else {
+            return false;
+        };
+        self.apply_label_to_key(&key, label, on, tx)
+    }
+
+    /// Applies or removes a `Label` on `Thread` `key` optimistically and queues server replay.
+    pub fn apply_label_to_key(
+        &mut self,
+        key: &str,
+        label: &str,
+        on: bool,
+        mut tx: Option<&mut Tx>,
+    ) -> bool {
         let trimmed = label.trim();
         if trimmed.is_empty() {
             return false;
         }
-        let Some(row) = self.selected_row() else {
+        let Some((account_id, thread_key)) = parse_thread_key(key) else {
             return false;
         };
         let moves = self
             .store
-            .labels(&row.account_id)
+            .labels(&account_id)
             .map(|ls| ls.moves)
             .unwrap_or(false);
         if moves && !on {
             return false;
         }
         let label_owned = trimmed.to_string();
-        self.triage_selected(
-            ThreadAction::Label {
-                label: label_owned.clone(),
-                on,
-            },
-            move |r| {
-                if moves {
-                    None
-                } else {
-                    let mut next = r.clone();
-                    if on {
-                        if !next.tags.labels.iter().any(|l| l == &label_owned) {
-                            next.tags.labels.push(label_owned.clone());
-                        }
+        if self.rows.iter().any(|r| r.key == key) {
+            let is_selected = self.selected_row().is_some_and(|r| r.key == key);
+            return self.triage_key(
+                key,
+                ThreadAction::Label {
+                    label: label_owned.clone(),
+                    on,
+                },
+                move |r| {
+                    if moves {
+                        None
                     } else {
-                        next.tags.labels.retain(|l| l != &label_owned);
+                        let mut next = r.clone();
+                        if on {
+                            if !next.tags.labels.iter().any(|l| l == &label_owned) {
+                                next.tags.labels.push(label_owned.clone());
+                            }
+                        } else {
+                            next.tags.labels.retain(|l| l != &label_owned);
+                        }
+                        Some(next)
                     }
-                    Some(next)
+                },
+                None,
+                tx,
+                is_selected,
+            );
+        }
+
+        let Ok(Some(prev)) = self.store.thread_row(&account_id, &thread_key) else {
+            return false;
+        };
+        let action = ThreadAction::Label {
+            label: label_owned,
+            on,
+        };
+        let Ok(res) = self.store.record_action(
+            key,
+            &action,
+            normie_core::current_epoch_ms(),
+            DELETE_HOLD_MS,
+        ) else {
+            return false;
+        };
+        let change_ids: Vec<i64> = res.changes.into_iter().map(|c| c.id).collect();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        self.undo_stack.push(UndoEntry {
+            key: key.to_string(),
+            prev,
+            change_ids,
+            undo_after: None,
+        });
+        if self.undo_stack.len() > MAX_UNDO_STACK {
+            let overflow = self.undo_stack.len() - MAX_UNDO_STACK;
+            self.undo_stack.drain(..overflow);
+        }
+        self.prefetcher.invalidate(key);
+        if let Some(req) = &self.replay_requester {
+            req(&account_id);
+        }
+        let _ = self.refresh_inbox();
+        self.version = self.version.wrapping_add(1);
+        if self.reader.as_ref().is_some_and(|r| r.key == key) {
+            if moves {
+                if self.rows.is_empty() {
+                    self.close_reader(tx.as_deref_mut());
+                } else {
+                    self.open_selected_thread(tx);
                 }
-            },
-            None,
-            tx,
-        )
+            } else {
+                self.restore_reader_focus_if_needed(tx);
+            }
+        }
+        true
     }
 
     /// Unmutes the currently selected `Thread`.

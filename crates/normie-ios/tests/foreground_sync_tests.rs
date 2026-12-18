@@ -771,6 +771,117 @@ fn real_mode_onboards_gmail_public_client_and_recovers_from_revoked_token() {
     controller.pause_foreground_sync();
 }
 
+#[test]
+fn real_mode_server_search_queries_mock_imap_and_renders_older_results() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("searcher@example.com".to_string());
+    imap_state.expected_password = Some("search-pass".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    // Deliver a recent INBOX message and an older Archive message outside the 90-day initial sync window.
+    let inbox_msg = b"From: Ada <ada@example.com>\r\n\
+To: searcher@example.com\r\n\
+Subject: Recent Inbox Msg\r\n\
+Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n\
+Message-ID: <recent-1@example.com>\r\n\r\n\
+Fresh inbox message.\r\n"
+        .to_vec();
+    sync_rt.block_on(imap.deliver_message("INBOX", inbox_msg, vec![], vec![], None, now_ms()));
+
+    let old_ms = 1_735_689_600_000; // Jan 2025 (before 90-day sync window)
+    let archived_msg = b"From: Katherine <katherine@example.com>\r\n\
+To: searcher@example.com\r\n\
+Subject: Archived Voyager Log\r\n\
+Date: Wed, 01 Jan 2025 10:00:00 +0000\r\n\
+Message-ID: <old-voyager@example.com>\r\n\r\n\
+Contains older-voyager-needle in Archive.\r\n"
+        .to_vec();
+    sync_rt.block_on(imap.deliver_message(
+        "Archive",
+        archived_msg,
+        vec!["\\Seen".to_string()],
+        vec![],
+        None,
+        old_ms,
+    ));
+
+    let tmp = TempIosDir::new("normie-ios-server-search");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard IMAP account cleanly via the UI form.
+    rt.try_click("onboarding-add-imap").unwrap();
+    rt.frame(1.0 / 60.0);
+    clear_and_type(&mut rt, "add-account-email", "searcher@example.com");
+    clear_and_type(&mut rt, "add-account-password", "search-pass");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    let scroll_x = body_rect[0] + body_rect[2] * 0.5;
+    let scroll_y = body_rect[1] + body_rect[3] * 0.5;
+    rt.wheel(scroll_x, scroll_y, 280.0);
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -560.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -200.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && s.rows.iter().any(|r| r.subject == "Recent Inbox Msg")
+    }));
+
+    // Open mobile Search, verify archived message is NOT in local SQLite yet.
+    rt.try_click("tool-search-btn").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    send_text(&mut rt, "older-voyager-needle");
+    assert!(rt.state.search.results.is_empty());
+
+    // Tap explicit "Search server" button -> invokes AccountManager::search_server -> IMAP SEARCH.
+    rt.try_click("search-server-btn").unwrap();
+    assert!(
+        wait_until(&mut rt, Duration::from_secs(5), |s| {
+            matches!(
+                s.search.server,
+                normie_app::ui::search::ServerSearchState::Done { fetched: 1 }
+            ) && s.search.results.len() == 1
+        }),
+        "expected AccountManager::search_server to fetch older archived message from MockImapServer"
+    );
+    assert_eq!(rt.state.search.results[0].subject, "Archived Voyager Log");
+
+    let cmds = sync_rt.block_on(imap.recorded_commands());
+    assert!(
+        cmds.iter().any(|c| c.contains("SEARCH")),
+        "expected IMAP SEARCH command against MockImapServer, got {cmds:?}"
+    );
+
+    controller.pause_foreground_sync();
+}
+
 fn query_param(url: &str, key: &str) -> Option<String> {
     let query = url.split('?').nth(1)?;
     query.split('&').find_map(|pair| {

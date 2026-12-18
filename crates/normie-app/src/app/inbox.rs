@@ -245,9 +245,24 @@ impl NormieApp {
         self.resolver.reset();
     }
 
-    /// Opens the fuzzy-searchable `Label` picker modal overlay (`l`) for the selected `Thread`.
+    /// Opens the fuzzy-searchable `Label` picker modal overlay (`l`) for the active Reader or selected `Thread`.
     pub fn open_label_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
-        let Some(row) = self.selected_row().cloned() else {
+        let target_row = if let Some(open) = self.reader.as_ref() {
+            self.rows
+                .iter()
+                .find(|r| r.key == open.key)
+                .cloned()
+                .or_else(|| self.all_rows.iter().find(|r| r.key == open.key).cloned())
+                .or_else(|| {
+                    self.store
+                        .thread_row(&open.account_id, &open.thread_key)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            self.selected_row().cloned()
+        };
+        let Some(row) = target_row else {
             return false;
         };
         let label_set = self.store.labels(&row.account_id).unwrap_or_default();
@@ -368,6 +383,13 @@ impl NormieApp {
         }
         self.search.generation = self.search.generation.wrapping_add(1);
         let generation = self.search.generation;
+        if self.network_offline {
+            self.finish_server_search(
+                generation,
+                Err("Offline — showing local results only".to_string()),
+            );
+            return true;
+        }
         self.search.server = ServerSearchState::Searching;
         self.version = self.version.wrapping_add(1);
 

@@ -299,7 +299,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     } else if state.label_picker.open {
         root = root.child(label_picker::view(state, cx, palette));
     } else if state.search.open {
-        root = root.child(search::view(state, palette));
+        root = root.child(search::view(state, cx, palette));
     } else if state.key_help_open {
         root = root.child(key_help::view(state, palette));
     } else if let Some(more_key) = state.row_swipe.more_menu_key.as_deref()

@@ -110,7 +110,7 @@ pub fn move_selection(app: &mut NormieApp, direction: ListNavDirection) {
     step_selection_clamped(&mut app.label_picker.selected, count, direction);
 }
 
-/// Applies/toggles/creates `item` on the selected `Thread` and closes the `Label` picker.
+/// Applies/toggles/creates `item` on the target `Thread` and closes the `Label` picker.
 pub fn apply_label_item(
     app: &mut NormieApp,
     item: &LabelPickerItem,
@@ -121,9 +121,14 @@ pub fn apply_label_item(
     } else {
         !item.applied
     };
+    let target_key = app.label_picker.thread_key.clone();
     let label = item.label.clone();
     app.close_overlays(tx.as_deref_mut());
-    let applied = app.apply_label_to_selected(&label, on, tx.as_deref_mut());
+    let applied = if target_key.is_empty() {
+        app.apply_label_to_selected(&label, on, tx.as_deref_mut())
+    } else {
+        app.apply_label_to_key(&target_key, &label, on, tx.as_deref_mut())
+    };
     if applied && let Some(tx_ref) = tx {
         tx_ref.haptic(Haptic::Notify(HapticOutcome::Success));
     }
@@ -178,11 +183,16 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
 
     let moves = state.label_picker.moves;
     let placeholder = if moves {
-        "Add label or create…"
+        "Move to Label or create…"
     } else {
         "Apply or create Label…"
     };
     let dialog_title = if moves { "Move to" } else { "Apply Label" };
+    let max_list_h = if is_compact {
+        (cx.window_size().1 - safe_top - bottom_pad - 180.0).clamp(110.0, 260.0)
+    } else {
+        320.0
+    };
 
     let items = filtered_items(&state.label_picker);
     let selected = if items.is_empty() {
@@ -225,7 +235,7 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .role("listbox")
         .label("Labels")
         .w_full()
-        .max_h(if is_compact { 260.0 } else { 320.0 })
+        .max_h(max_list_h)
         .gap(2.0)
         .focusable(true)
         .scroll(ScrollSpec::default())
@@ -237,12 +247,15 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         list = list.child(
             el().key("label-picker-empty")
                 .w_full()
+                .px(8.0)
                 .py(16.0)
                 .center()
                 .child(
                     text("No Labels yet — type a name to create one")
                         .font(body_style)
-                        .color(palette.fg3),
+                        .color(palette.fg3)
+                        .min_w(0.0)
+                        .wrap(),
                 ),
         );
     } else {
@@ -260,7 +273,7 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
                 item.label.clone()
             };
 
-            let mut left = row().gap(8.0).center_y();
+            let mut left = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
             if item.applied {
                 left = left.child(text("✓").font(bold_style).color(palette.accent));
             }
@@ -275,7 +288,9 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
                         palette.accent
                     } else {
                         palette.fg
-                    }),
+                    })
+                    .min_w(0.0)
+                    .truncate(),
             );
 
             let mut item_row = row()
@@ -358,7 +373,7 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .px(14.0)
         .py(14.0)
         .gap(10.0)
-        .radius(12.0)
+        .radius(if is_compact { 14.0 } else { 12.0 })
         .fill(palette.paper)
         .border(1.0, palette.line2)
         .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
@@ -372,18 +387,23 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
     }
     dialog = dialog.child(input).child(list);
 
-    el().key("label-picker-backdrop")
+    let mut backdrop = col()
+        .key("label-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
         .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
         .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
         .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
-        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,
             b: 0.0,
             a: 0.45,
-        })
-        .child(dialog)
+        });
+    if is_compact {
+        backdrop = backdrop.justify_end().items_center();
+    } else {
+        backdrop = backdrop.center();
+    }
+    backdrop.child(dialog)
 }
