@@ -842,7 +842,7 @@ impl SyncEngine {
         }
     }
 
-    async fn reconnect(&self, cancel: &watch::Receiver<bool>) {
+    async fn reconnect(&self, cancel: &watch::Receiver<bool>) -> bool {
         let mut attempt = 0u32;
         while !*cancel.borrow() {
             let res = {
@@ -851,9 +851,13 @@ impl SyncEngine {
                 prov.connect().await
             };
             match res {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(err) => {
+                    let sign_in_required = err.is_sign_in_required();
                     self.emit_status(AccountSyncStatus::Error(err.to_string()));
+                    if sign_in_required {
+                        return false;
+                    }
                     let shift = attempt.min(6);
                     attempt = attempt.saturating_add(1);
                     let delay = self
@@ -865,11 +869,13 @@ impl SyncEngine {
                 }
             }
         }
+        false
     }
 
     /// Spawns the background Tokio sync + `IDLE` + replay watch loop for this `Account`.
     pub fn spawn_live(self: Arc<Self>) -> SyncEngineHandle {
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let task_stop_tx = stop_tx.clone();
         let wake = Arc::new(Notify::new());
         let wake_replay = Arc::new(Notify::new());
         let wake_drafts = Arc::new(Notify::new());
@@ -888,9 +894,19 @@ impl SyncEngine {
                 if started {
                     break;
                 }
-                if engine.start().await.is_ok() {
-                    let _ = engine.sync_once().await;
-                    break;
+                match engine.start().await {
+                    Ok(()) => {
+                        if let Err(err) = engine.sync_once().await
+                            && err.is_sign_in_required()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(err) if err.is_sign_in_required() => {
+                        return;
+                    }
+                    Err(_) => {}
                 }
                 tokio::select! {
                     res = stop_rx.changed() => {
@@ -927,9 +943,15 @@ impl SyncEngine {
                     if *idle_cancel.borrow() {
                         break;
                     }
-                    if res.is_ok() {
-                        attempt = 0;
-                        continue;
+                    match res {
+                        Ok(()) => {
+                            attempt = 0;
+                            continue;
+                        }
+                        Err(err) if err.is_sign_in_required() => {
+                            break;
+                        }
+                        Err(_) => {}
                     }
                     let shift = attempt.min(6);
                     attempt = attempt.saturating_add(1);
@@ -1003,33 +1025,57 @@ impl SyncEngine {
                         // Debounce bursts of IDLE notifications into one sync pass.
                         tokio::time::sleep(engine.cfg.debounce).await;
                         while ev_rx.try_recv().is_ok() {}
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if let Err(err) = engine.sync_once().await {
+                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
+                            if let Err(err2) = engine.sync_once().await
+                                && err2.is_sign_in_required()
+                            {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                     _ = wake_loop.notified() => {
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if let Err(err) = engine.sync_once().await {
+                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
+                            if let Err(err2) = engine.sync_once().await
+                                && err2.is_sign_in_required()
+                            {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
                         }
                         if replay_deadline.is_none() {
                             arm_next_hold(&engine, &mut replay_deadline);
                         }
                     }
                     _ = wake_replay_loop.notified() => {
-                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
+                        if !run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await {
+                            let _ = task_stop_tx.send(true);
+                            break;
+                        }
                     }
                     _ = wake_drafts_loop.notified() => {
                         drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.draft_debounce);
                     }
                     _ = sleep_until_drafts => {
                         drafts_deadline = None;
-                        if engine.sync_drafts().await.is_err() && !*stop_rx.borrow() {
-                            engine.reconnect(&stop_rx).await;
+                        if let Err(err) = engine.sync_drafts().await
+                            && !*stop_rx.borrow()
+                        {
+                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
                             if engine.sync_drafts().await.is_err() {
                                 drafts_deadline = Some(tokio::time::Instant::now() + engine.cfg.backoff_base);
                             }
@@ -1037,12 +1083,23 @@ impl SyncEngine {
                     }
                     _ = sleep_until_replay => {
                         replay_deadline = None;
-                        run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await;
+                        if !run_replay_step(&engine, &stop_rx, &mut replay_failures, &mut replay_deadline).await {
+                            let _ = task_stop_tx.send(true);
+                            break;
+                        }
                     }
                     _ = poll_interval.tick() => {
-                        if engine.sync_once().await.is_err() {
-                            engine.reconnect(&stop_rx).await;
-                            let _ = engine.sync_once().await;
+                        if let Err(err) = engine.sync_once().await {
+                            if err.is_sign_in_required() || !engine.reconnect(&stop_rx).await {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
+                            if let Err(err2) = engine.sync_once().await
+                                && err2.is_sign_in_required()
+                            {
+                                let _ = task_stop_tx.send(true);
+                                break;
+                            }
                         }
                         let _ = engine.sync_drafts().await;
                         if replay_deadline.is_none() {
@@ -1072,7 +1129,7 @@ async fn run_replay_step(
     stop_rx: &watch::Receiver<bool>,
     replay_failures: &mut u32,
     replay_deadline: &mut Option<tokio::time::Instant>,
-) {
+) -> bool {
     match engine.replay().await {
         Ok(out) if !out.had_transient_failure && !out.had_rejection => {
             *replay_failures = 0;
@@ -1080,10 +1137,11 @@ async fn run_replay_step(
                 let wait_ms = (send_at - current_epoch_ms()).max(0) as u64;
                 tokio::time::Instant::now() + Duration::from_millis(wait_ms)
             });
+            true
         }
         Ok(out) => {
-            if out.had_transient_failure && !*stop_rx.borrow() {
-                engine.reconnect(stop_rx).await;
+            if out.had_transient_failure && !*stop_rx.borrow() && !engine.reconnect(stop_rx).await {
+                return false;
             }
             let has_pending = engine
                 .store
@@ -1106,10 +1164,14 @@ async fn run_replay_step(
                     tokio::time::Instant::now() + Duration::from_millis(wait_ms)
                 });
             }
+            true
         }
-        Err(_) => {
-            if !*stop_rx.borrow() {
-                engine.reconnect(stop_rx).await;
+        Err(err) => {
+            if err.is_sign_in_required() {
+                return false;
+            }
+            if !*stop_rx.borrow() && !engine.reconnect(stop_rx).await {
+                return false;
             }
             let shift = (*replay_failures).min(6);
             *replay_failures = replay_failures.saturating_add(1);
@@ -1119,6 +1181,7 @@ async fn run_replay_step(
                 .saturating_mul(1u32 << shift)
                 .min(Duration::from_secs(60));
             *replay_deadline = Some(tokio::time::Instant::now() + delay);
+            true
         }
     }
 }

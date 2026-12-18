@@ -147,6 +147,8 @@ impl NormieApp {
 
     /// Opens the Settings panel on `tab`, resigning `WKWebView` focus cleanly when Reader is open.
     pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
         self.settings_tab = tab;
         self.settings_open = true;
@@ -249,6 +251,8 @@ impl NormieApp {
             return false;
         };
         let label_set = self.store.labels(&row.account_id).unwrap_or_default();
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
         self.palette.open = false;
         self.palette.query.clear();
@@ -295,7 +299,8 @@ impl NormieApp {
             || self.key_help_open
             || self.search.open
             || self.when_picker.open
-            || self.reader_more_open;
+            || self.reader_more_open
+            || self.row_swipe.more_menu_key.is_some();
         self.palette.open = false;
         self.palette.query.clear();
         self.palette.selected = 0;
@@ -306,6 +311,7 @@ impl NormieApp {
         self.key_help_open = false;
         self.when_picker.close();
         self.reader_more_open = false;
+        self.row_swipe.more_menu_key = None;
         self.resolver.reset();
         if was_open {
             self.restore_reader_focus_if_needed(tx);
@@ -518,6 +524,8 @@ impl NormieApp {
             return false;
         }
         let changed = self.active_split_id != id;
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         self.close_reader(tx.as_deref_mut());
         self.active_split_id = id.to_string();
         self.split_more_open = false;
@@ -586,6 +594,8 @@ impl NormieApp {
         {
             return false;
         }
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
         self.close_reader(tx.as_deref_mut());
         self.account_filter = account_id;
         self.selected = 0;

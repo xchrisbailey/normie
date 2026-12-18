@@ -1,12 +1,13 @@
 //! Shared natural-language `WhenPicker` modal overlay for `Snooze`, `Reminder`, and `Send Later`.
 
 use crate::app::NormieApp;
+use crate::ui::inbox::is_compact_viewport;
 use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::when::{describe_when_ms, parse_when_ms, suggestions_ms};
 use rune::{
-    Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
-    text, text_input,
+    Color, Cursor, Cx, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    row, text, text_input,
 };
 
 /// Target workflow for [`WhenPickerState`].
@@ -128,7 +129,10 @@ fn handle_when_picker_key(
 }
 
 /// Renders the shared `WhenPicker` modal overlay.
-pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
+pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El {
+    let is_compact = is_compact_viewport(cx);
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
     let base_size = f32::from(state.appearance.size);
     let title_style = TextStyle::new((base_size + 1.0).min(16.0), 600.0).family(Family::Sans);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
@@ -143,6 +147,31 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         state.when_picker.selected.min(choices.len() - 1)
     };
 
+    let mut close_btn = el()
+        .key("when-picker-close-btn")
+        .role("button")
+        .label("Close")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .center()
+        .radius(if is_compact { 8.0 } else { 4.0 })
+        .fill(palette.well)
+        .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+            app.close_when_picker(Some(tx));
+        });
+    if is_compact {
+        close_btn = close_btn
+            .min_w(44.0)
+            .min_h(44.0)
+            .px(12.0)
+            .child(text("Close").font(mono_style).color(palette.fg2));
+    } else {
+        close_btn = close_btn
+            .px(8.0)
+            .py(3.0)
+            .child(text("Esc").font(mono_style).color(palette.fg2));
+    }
+
     let header = row()
         .w_full()
         .center_y()
@@ -153,28 +182,14 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .font(title_style)
                 .color(palette.fg),
         )
-        .child(
-            el().key("when-picker-close-btn")
-                .role("button")
-                .label("Close")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(3.0)
-                .radius(4.0)
-                .fill(palette.well)
-                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
-                    app.close_when_picker(Some(tx));
-                })
-                .child(text("Esc").font(mono_style).color(palette.fg2)),
-        );
+        .child(close_btn);
 
-    let input = text_input(&state.when_picker.query, body_style)
+    let mut input = text_input(&state.when_picker.query, body_style)
         .key("when-picker-input")
         .label(title)
         .w_full()
         .px(12.0)
-        .py(10.0)
+        .py(if is_compact { 12.0 } else { 10.0 })
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.line2)
@@ -185,7 +200,6 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         )
         .caret(palette.accent, palette.sel)
         .single_line()
-        .autofocus()
         .on_edit(|app: &mut NormieApp| &mut app.when_picker.query)
         .on_input_change(|app: &mut NormieApp, _tx| {
             app.when_picker.selected = 0;
@@ -197,13 +211,18 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .on_input_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
             handle_when_picker_key(app, ev, tx, false)
         });
+    if is_compact {
+        input = input.min_h(44.0);
+    } else {
+        input = input.autofocus();
+    }
 
     let mut list = col()
         .key("when-picker-list")
         .role("listbox")
         .label("Schedule choices")
         .w_full()
-        .max_h(300.0)
+        .max_h(if is_compact { 260.0 } else { 300.0 })
         .gap(2.0)
         .focusable(true)
         .scroll(ScrollSpec::default())
@@ -227,7 +246,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         for (i, choice) in choices.iter().enumerate() {
             let is_sel = i == selected;
             let at_ms = choice.at_ms;
-            let item_row = row()
+            let mut item_row = row()
                 .key(format!("when-picker-choice-{i}"))
                 .role("button")
                 .label(choice.label.clone())
@@ -235,7 +254,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(12.0)
-                .py(8.0)
+                .py(if is_compact { 10.0 } else { 8.0 })
                 .radius(6.0)
                 .center_y()
                 .fill(if is_sel {
@@ -249,8 +268,13 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 .child(
                     text(&choice.label)
                         .font(if is_sel { bold_style } else { body_style })
-                        .color(palette.fg),
+                        .color(palette.fg)
+                        .min_w(0.0)
+                        .wrap(),
                 );
+            if is_compact {
+                item_row = item_row.min_h(44.0);
+            }
             list = list.child(item_row);
         }
     }
@@ -279,7 +303,10 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
 
     el().key("when-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .px(16.0)
+        .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
+        .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
+        .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
+        .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
         .center()
         .fill(Color {
             r: 0.0,

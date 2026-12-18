@@ -23,6 +23,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = controller
         self.window = window
+        GoogleOAuthPresenter.shared.anchorWindow = window
         window.makeKeyAndVisible()
 
         startNetworkMonitor()

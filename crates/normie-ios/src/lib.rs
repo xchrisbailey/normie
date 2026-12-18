@@ -4,7 +4,7 @@
 pub mod keychain;
 
 use crate::keychain::IosKeychainCredentialStore;
-use normie_app::app::{NormieApp, ServerSearchCallback, app_spec};
+use normie_app::app::{ExternalOAuthStarter, NormieApp, ServerSearchCallback, app_spec};
 use normie_app::attachments::{IosAttachmentOps, RawMessageFetcher, register_ios_attachment_ops};
 use normie_app::commands::color_scheme_of;
 use normie_app::credentials::{StartupAccounts, load_startup_accounts};
@@ -21,6 +21,7 @@ use normie_core::paths::{PathError, PathInputs, resolve_db_path, resolve_user_da
 use normie_core::safe_storage::{AccountRecord, accounts_file_path};
 use normie_core::store::Store;
 use normie_sync::accounts::{AccountManager, AccountManagerError, AccountVerifier};
+use normie_sync::oauth::GoogleClientConfig;
 use normie_sync::provider::{FakeMailProvider, MailProvider};
 use normie_sync::runtime::build_default_sync_runtime;
 use normie_sync::scheduler::{
@@ -38,6 +39,11 @@ const BACKGROUND_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 static INJECTED_USER_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static INJECTED_USE_FAKE: AtomicBool = AtomicBool::new(false);
+static INJECTED_GOOGLE_CLIENT: Mutex<Option<GoogleClientConfig>> = Mutex::new(None);
+#[cfg(target_os = "ios")]
+type OauthPresentFn = unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char);
+#[cfg(target_os = "ios")]
+static OAUTH_PRESENT_HANDLER: Mutex<Option<OauthPresentFn>> = Mutex::new(None);
 static ACTIVE_CONTROLLER: Mutex<Option<Arc<IosSyncController>>> = Mutex::new(None);
 
 /// Errors returned while bootstrapping Normie's iOS runtime.
@@ -61,6 +67,8 @@ pub struct IosBootstrapConfig {
     pub cred_store: Option<Arc<dyn CredentialStore>>,
     pub account_verifier: Option<Arc<dyn AccountVerifier>>,
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
+    pub google_client: Option<GoogleClientConfig>,
+    pub oauth_presenter: Option<ExternalOAuthStarter>,
 }
 
 impl IosBootstrapConfig {
@@ -72,6 +80,8 @@ impl IosBootstrapConfig {
             cred_store: None,
             account_verifier: None,
             sync_runtime: None,
+            google_client: None,
+            oauth_presenter: None,
         }
     }
 
@@ -92,6 +102,16 @@ impl IosBootstrapConfig {
 
     pub fn with_sync_runtime(mut self, runtime: Arc<tokio::runtime::Runtime>) -> Self {
         self.sync_runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
+        self.google_client = Some(client);
+        self
+    }
+
+    pub fn with_oauth_presenter(mut self, presenter: ExternalOAuthStarter) -> Self {
+        self.oauth_presenter = Some(presenter);
         self
     }
 }
@@ -129,6 +149,22 @@ impl IosSyncController {
     /// Returns the shared Tokio sync runtime, if running in real-account mode.
     pub fn runtime(&self) -> Option<&Arc<tokio::runtime::Runtime>> {
         self.runtime.as_ref()
+    }
+
+    /// Returns the injected [`GoogleClientConfig`], if configured.
+    pub fn google_client(&self) -> Option<GoogleClientConfig> {
+        self.account_manager
+            .as_ref()
+            .and_then(AccountManager::google_client)
+    }
+
+    /// Completes an in-flight external Gmail OAuth flow (from Swift `ASWebAuthenticationSession`).
+    pub fn complete_gmail_oauth(&self, result: Result<&str, &str>) {
+        let owned: Result<String, String> = result.map(str::to_string).map_err(str::to_string);
+        self.app_handle.update(move |app, _| {
+            let res = owned.as_deref().map_err(String::as_str);
+            app.complete_external_gmail_oauth(res);
+        });
     }
 
     /// Pauses live foreground IMAP `IDLE` connections and stops background scheduler timers when
@@ -400,6 +436,9 @@ pub fn bootstrap_app_with_controller(
     let startup_accounts: StartupAccounts =
         load_startup_accounts(user_data_dir, cred_store.as_ref());
     let mgr = AccountManager::new(user_data_dir, Arc::clone(&cred_store), store.clone())?;
+    if let Some(ref client) = config.google_client {
+        mgr.set_google_client(Some(client.clone()));
+    }
     let sync_rt = match config.sync_runtime {
         Some(rt) => rt,
         None => Arc::new(build_default_sync_runtime()?),
@@ -469,6 +508,8 @@ pub fn bootstrap_app_with_controller(
     });
 
     let verifier_override = config.account_verifier;
+    let google_client_override = config.google_client;
+    let oauth_presenter_override = config.oauth_presenter;
     let startup_records = startup_accounts.records.clone();
     let configured = app.init(move || {
         let mut normie = NormieApp::with_config(
@@ -501,6 +542,12 @@ pub fn bootstrap_app_with_controller(
         if let Some(verifier) = verifier_override {
             normie = normie.with_account_verifier(verifier);
         }
+        if let Some(client) = google_client_override {
+            normie = normie.with_google_client(client);
+        }
+        if let Some(presenter) = oauth_presenter_override {
+            normie = normie.with_external_oauth_starter(presenter);
+        }
         normie.reload_keymap_from_path(&keymap_path);
         normie
     });
@@ -515,12 +562,47 @@ pub fn bootstrap_fake_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBoo
     Ok(app)
 }
 
+/// Injects the Google iOS OAuth public client before [`normie_ios_create_view`] runs.
+pub fn set_google_oauth_client(client: Option<GoogleClientConfig>) {
+    let mut slot = INJECTED_GOOGLE_CLIENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = client;
+}
+
+#[cfg(target_os = "ios")]
+fn build_c_oauth_presenter() -> Option<ExternalOAuthStarter> {
+    let handler = *OAUTH_PRESENT_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cb = handler?;
+    Some(Arc::new(move |auth_url: &str, callback_scheme: &str| {
+        let c_url = std::ffi::CString::new(auth_url)
+            .map_err(|_| "authorization URL contains interior NUL byte".to_string())?;
+        let c_scheme = std::ffi::CString::new(callback_scheme)
+            .map_err(|_| "callback URL scheme contains interior NUL byte".to_string())?;
+        // SAFETY: `cb` is registered by Swift and synchronously copies both NUL-terminated strings.
+        unsafe { cb(c_url.as_ptr(), c_scheme.as_ptr()) };
+        Ok(())
+    }))
+}
+
 /// Bootstraps Normie's [`App<NormieApp>`] inside `user_data_dir`, honoring [`is_fake_mode_requested`].
 pub fn bootstrap_app(user_data_dir: &Path) -> Result<App<NormieApp>, IosBootstrapError> {
     let use_fake = is_fake_mode_requested();
-    let (app, controller) = bootstrap_app_with_controller(
-        IosBootstrapConfig::new(user_data_dir).with_use_fake(use_fake),
-    )?;
+    let mut cfg = IosBootstrapConfig::new(user_data_dir).with_use_fake(use_fake);
+    if let Some(client) = INJECTED_GOOGLE_CLIENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        cfg = cfg.with_google_client(client);
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(presenter) = build_c_oauth_presenter() {
+        cfg = cfg.with_oauth_presenter(presenter);
+    }
+    let (app, controller) = bootstrap_app_with_controller(cfg)?;
     *ACTIVE_CONTROLLER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controller);
@@ -787,4 +869,78 @@ pub extern "C" fn normie_ios_selftest_set_more_sheet(open: bool) -> bool {
         }
     });
     true
+}
+
+#[cfg(target_os = "ios")]
+unsafe fn cstr_opt(ptr: *const std::ffi::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees `ptr` is valid and NUL-terminated for the duration of the FFI call.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Injects the Google iOS OAuth public client (`client_id` and/or `reversed_scheme`) from
+/// `Info.plist` before [`normie_ios_create_view`] runs.
+///
+/// # Safety
+/// Both pointers must be null or valid NUL-terminated UTF-8 C strings for the duration of this call.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_set_google_oauth_client(
+    client_id_utf8: *const std::ffi::c_char,
+    reversed_scheme_utf8: *const std::ffi::c_char,
+) {
+    // SAFETY: pointers checked for null and read synchronously within call lifetime.
+    let client_id = unsafe { cstr_opt(client_id_utf8) };
+    // SAFETY: pointers checked for null and read synchronously within call lifetime.
+    let reversed_scheme = unsafe { cstr_opt(reversed_scheme_utf8) };
+    let parsed = match (client_id, reversed_scheme) {
+        (Some(cid), scheme) => GoogleClientConfig::ios_public(cid, scheme).ok(),
+        (None, Some(scheme)) => GoogleClientConfig::from_ios_reversed_scheme(scheme).ok(),
+        (None, None) => None,
+    };
+    set_google_oauth_client(parsed);
+}
+
+/// Registers the Swift handler that presents `ASWebAuthenticationSession`.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_register_oauth_handler(handler: Option<OauthPresentFn>) {
+    let mut slot = OAUTH_PRESENT_HANDLER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = handler;
+}
+
+/// Delivers the `ASWebAuthenticationSession` callback URL (or error message) back to Rust.
+///
+/// # Safety
+/// Both pointers must be null or valid NUL-terminated UTF-8 C strings for the duration of this call.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_complete_gmail_oauth(
+    callback_url_utf8: *const std::ffi::c_char,
+    error_utf8: *const std::ffi::c_char,
+) {
+    let Some(controller) = active_controller() else {
+        return;
+    };
+    // SAFETY: pointers checked for null and read synchronously within call lifetime.
+    if let Some(url) = unsafe { cstr_opt(callback_url_utf8) } {
+        controller.complete_gmail_oauth(Ok(&url));
+        return;
+    }
+    // SAFETY: pointers checked for null and read synchronously within call lifetime.
+    let err = unsafe { cstr_opt(error_utf8) }
+        .unwrap_or_else(|| "Google sign-in did not complete.".to_string());
+    controller.complete_gmail_oauth(Err(&err));
 }

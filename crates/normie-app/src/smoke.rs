@@ -36,7 +36,10 @@ use normie_sync::mock_imap::{MockImapServer, MockImapState};
 use normie_sync::sync_engine::{AccountSyncStatus, ChangeRollbackNotice};
 #[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
-use rune::{App, Env, Family, Haptic, ImpactStrength, Key, KeyEvent, Mods, TextStyle, TouchPhase};
+use rune::{
+    App, Env, Family, Haptic, HapticOutcome, ImpactStrength, Key, KeyEvent, Mods, TextStyle,
+    TouchPhase,
+};
 #[cfg(all(target_os = "macos", any(debug_assertions, feature = "tooling")))]
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -2774,18 +2777,19 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         return Err("failed to return to inbox split via pill tap".to_string());
     }
 
-    // 2. Horizontal swipe across list switches Splits and back.
-    mobile_touch_swipe(&mut rt, 1, (320.0, 420.0), (140.0, 424.0), 0.1);
+    // 2. Horizontal swipe on top-bar-inner switches Splits and back.
+    let top_y = top_inner_rect[1] + top_inner_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 1, (240.0, top_y), (80.0, top_y), 0.1);
     if rt.state.active_split_id != "important" {
         return Err(format!(
-            "horizontal swipe left should switch to important, got {}",
+            "horizontal swipe left on top-bar-inner should switch to important, got {}",
             rt.state.active_split_id
         ));
     }
-    mobile_touch_swipe(&mut rt, 2, (80.0, 420.0), (260.0, 420.0), 0.3);
+    mobile_touch_swipe(&mut rt, 2, (80.0, top_y), (260.0, top_y), 0.3);
     if rt.state.active_split_id != "inbox" {
         return Err(format!(
-            "horizontal swipe right should return to inbox, got {}",
+            "horizontal swipe right on top-bar-inner should return to inbox, got {}",
             rt.state.active_split_id
         ));
     }
@@ -2882,6 +2886,134 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         ));
     }
 
+    // 5. Row swipe triage: swipe right -> Done + Undo toast + Undo; swipe left -> Snooze & More menu.
+    let initial_inbox_len = rt.state.rows.len();
+    let swipe_row = rt.state.rows[0].clone();
+    let swipe_inner = format!("inner-{}-{}", swipe_row.account_id, swipe_row.thread_key);
+    let (swipe_rect, _) = rt
+        .presented(&swipe_inner)
+        .ok_or_else(|| format!("missing presented rect for {swipe_inner}"))?;
+    let swipe_y = swipe_rect[1] + swipe_rect[3] * 0.5;
+
+    let _ = rt.take_haptics();
+    mobile_touch_swipe(&mut rt, 11, (40.0, swipe_y), (220.0, swipe_y), 2.0);
+    if rt.state.rows.len() != initial_inbox_len - 1
+        || rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("swipe right did not mark Thread Done optimistically".to_string());
+    }
+    let done_haptics = rt.take_haptics();
+    if !done_haptics.contains(&Haptic::Impact(ImpactStrength::Light))
+        || !done_haptics.contains(&Haptic::Notify(HapticOutcome::Success))
+    {
+        return Err(format!(
+            "expected threshold + commit haptics on swipe Done, got {done_haptics:?}"
+        ));
+    }
+    let undo_toast_id = rt
+        .state
+        .toasts
+        .last()
+        .ok_or_else(|| "missing Undo toast after swipe Done".to_string())?
+        .id;
+    let undo_btn_key = format!("toast-undo-{undo_toast_id}");
+    let (undo_rect, _) = rt
+        .presented(&undo_btn_key)
+        .ok_or_else(|| format!("missing presented rect for {undo_btn_key}"))?;
+    if undo_rect[2] < 43.9 || undo_rect[3] < 43.9 {
+        return Err(format!(
+            "mobile Undo toast button smaller than 44x44 pt: {undo_rect:?}"
+        ));
+    }
+    rt.try_click(&undo_btn_key)
+        .map_err(|e| format!("tap Undo toast button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != initial_inbox_len
+        || !rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("tapping Undo toast did not restore swiped Thread".to_string());
+    }
+
+    // Swipe left -> reveals Snooze & More (>= 44pt), Snooze preset moves Thread to Snoozed.
+    let (swipe_rect2, _) = rt
+        .presented(&swipe_inner)
+        .ok_or_else(|| format!("missing {swipe_inner} after Undo"))?;
+    let swipe_y2 = swipe_rect2[1] + swipe_rect2[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 12, (320.0, swipe_y2), (210.0, swipe_y2), 2.5);
+    let snooze_btn = format!(
+        "row-snooze-{}-{}",
+        swipe_row.account_id, swipe_row.thread_key
+    );
+    let more_btn = format!("row-more-{}-{}", swipe_row.account_id, swipe_row.thread_key);
+    for key in [&snooze_btn, &more_btn] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing left-swipe action {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 {
+            return Err(format!("left-swipe button {key} < 44x44 pt: {rect:?}"));
+        }
+    }
+    rt.try_click(&snooze_btn)
+        .map_err(|e| format!("tap Snooze reveal button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.when_picker.open {
+        return Err("tapping Snooze did not open WhenPicker".to_string());
+    }
+    rt.try_click("when-picker-choice-0")
+        .map_err(|e| format!("tap Snooze preset choice: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.len() != initial_inbox_len - 1
+        || rt.state.rows.iter().any(|r| r.key == swipe_row.key)
+    {
+        return Err("picking Snooze preset did not remove Thread from Inbox".to_string());
+    }
+
+    // Swipe left -> More -> Mark Read/Unread & Label picker check.
+    let next_row = rt.state.rows[0].clone();
+    let next_inner = format!("inner-{}-{}", next_row.account_id, next_row.thread_key);
+    let (next_rect, _) = rt
+        .presented(&next_inner)
+        .ok_or_else(|| format!("missing {next_inner}"))?;
+    let next_y = next_rect[1] + next_rect[3] * 0.5;
+    mobile_touch_swipe(&mut rt, 13, (320.0, next_y), (210.0, next_y), 3.0);
+    rt.try_click(&format!(
+        "row-more-{}-{}",
+        next_row.account_id, next_row.thread_key
+    ))
+    .map_err(|e| format!("tap More button: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "swipe-more-label",
+        "swipe-more-toggle-read",
+        "swipe-more-delete",
+        "swipe-more-cancel",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing swipe-more button {key}"))?;
+        if rect[3] < 43.9 {
+            return Err(format!("swipe-more button {key} height < 44pt: {rect:?}"));
+        }
+    }
+    rt.try_click("swipe-more-label")
+        .map_err(|e| format!("tap swipe-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.open {
+        return Err("tapping More -> Label did not open LabelPicker".to_string());
+    }
+    rt.try_click("label-picker-item-Travel")
+        .map_err(|e| format!("apply Travel label from mobile picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.key == next_row.key)
+        .is_some_and(|r| r.tags.labels.iter().any(|l| l == "Travel"))
+    {
+        return Err("applying Label from mobile LabelPicker did not update row".to_string());
+    }
+
     let warnings: Vec<_> = rt
         .overflow_warnings()
         .into_iter()
@@ -2917,6 +3049,7 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
 
     for key in [
+        "onboarding-add-gmail",
         "onboarding-add-icloud",
         "onboarding-add-imap",
         "settings-open-btn",
@@ -2930,6 +3063,39 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
             ));
         }
     }
+
+    // Open Gmail onboarding with simulated keyboard inset and verify >= 44pt touch targets.
+    rt.try_click("onboarding-add-gmail")
+        .map_err(|e| format!("click onboarding-add-gmail: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "add-account-mode-gmail",
+        "add-account-mode-icloud",
+        "add-account-mode-imap",
+        "add-account-email",
+        "add-account-cancel",
+        "add-account-submit",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for Gmail modal {key}"))?;
+        if rect[3] < 44.0 {
+            return Err(format!(
+                "Gmail modal control {key} height {} < 44pt",
+                rect[3]
+            ));
+        }
+        if rect[1] < safe_area[0] || rect[1] + rect[3] > 852.0 - 310.0 {
+            return Err(format!(
+                "Gmail modal control {key} rect {rect:?} obscured by safe area / keyboard inset"
+            ));
+        }
+    }
+    rt.try_click("add-account-cancel")
+        .map_err(|e| format!("close Gmail Add Account modal: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
 
     // Open iCloud onboarding and verify keyboard inset clearance.
     rt.try_click("onboarding-add-icloud")
@@ -2981,6 +3147,7 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
     for key in [
         "settings-close-btn",
         "settings-tab-accounts",
+        "settings-add-gmail",
         "settings-add-icloud",
         "settings-add-imap",
     ] {
@@ -3020,6 +3187,44 @@ pub fn verify_mobile_accounts_and_sync_smoke() -> Result<(), String> {
         .contains("Sync status: Synced")
     {
         return Err("mobile sync-badge did not recover to Sync status: Synced".to_string());
+    }
+
+    // Verify revoked Gmail Account surfaces a >= 44pt one-tap re-auth banner at 393x852.
+    let gmail_id = "gmail:mobile@gmail.com".to_string();
+    rt.state.accounts.push(Account {
+        id: gmail_id.clone(),
+        kind: AccountKind::Gmail,
+        email: "mobile@gmail.com".to_string(),
+        status: AccountStatus::Connected,
+        identities: Vec::new(),
+    });
+    rt.state.set_sync_status(
+        &gmail_id,
+        AccountSyncStatus::Error(
+            "Sign-in required: Token has been expired or revoked.".to_string(),
+        ),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let retry_key = format!("retry-sign-in-{gmail_id}");
+    let (retry_rect, _) = rt
+        .presented(&retry_key)
+        .ok_or_else(|| "missing mobile Gmail needs-sign-in retry button".to_string())?;
+    if retry_rect[3] < 44.0 || retry_rect[1] + retry_rect[3] > 852.0 - safe_area[2] {
+        return Err(format!(
+            "mobile Gmail retry button rect {retry_rect:?} violates >= 44pt or safe area"
+        ));
+    }
+    let banner_warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    if !banner_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings on mobile Gmail re-auth banner: {banner_warnings:?}"
+        ));
     }
 
     Ok(())
