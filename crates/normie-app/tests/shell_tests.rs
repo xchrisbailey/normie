@@ -1,15 +1,23 @@
+#[cfg(not(target_os = "macos"))]
+use normie_app::app::NormieApp;
+#[cfg(target_os = "macos")]
 use normie_app::app::{NormieApp, app_spec};
+#[cfg(target_os = "macos")]
 use normie_app::shell::{
-    MemoryLoginItemBackend, NOTIFY_QUIET_MS, RecordingNotificationSink, RecordingTraySink,
-    build_tray_icon, format_tray_title,
+    MemoryLoginItemBackend, RecordingTraySink, build_tray_icon, format_tray_title,
 };
+use normie_app::shell::{NOTIFY_QUIET_MS, RecordingNotificationSink};
+#[cfg(target_os = "macos")]
 use normie_app::ui::settings::SettingsTab;
+#[cfg(target_os = "macos")]
 use normie_app::updater::UpdateState;
 use normie_core::config::{Appearance, ColorMode};
 use normie_core::domain::{AccountKind, Address, Mailbox, MailboxRole, RemoteHeader, SyncState};
 use normie_core::splits::SplitEntry;
 use normie_core::store::{ApplyChangesBatch, Store};
+#[cfg(target_os = "macos")]
 use rune::login_item::{LoginItemError, LoginItemStatus};
+#[cfg(target_os = "macos")]
 use rune::{App, Env, TrayEvent, TrayItem};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +98,7 @@ fn seed_inbox_thread(
     normie_core::domain::thread_row_key(acct_id, thread_id)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn tray_badge_counts_unread_threads_and_updates_menu_on_triage_and_window_lifecycle() {
     let tmp = TempDir::new();
@@ -259,6 +268,7 @@ fn notifications_filter_by_notifying_split_dedup_and_click_opens_thread() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn settings_general_launch_at_login_toggles_and_surfaces_approval_state() {
     let tmp = TempDir::new();
@@ -329,6 +339,7 @@ fn settings_general_launch_at_login_toggles_and_surfaces_approval_state() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn startup_enables_launch_at_login_by_default_when_packaged_and_preserves_explicit_disable() {
     use normie_core::config::load_settings_or_default;
@@ -439,6 +450,7 @@ fn startup_enables_launch_at_login_by_default_when_packaged_and_preserves_explic
     assert!(err_app.login_item_note.is_none());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn tray_events_reopen_window_refresh_menu_and_background_scheduler_runs_while_window_closed() {
     use normie_core::domain::{Address, OutgoingMessage};

@@ -686,6 +686,7 @@ impl NormieApp {
         if let Some(tx) = tx {
             let _ = tx.open_url(&auth_url);
         } else if self.app_handle.is_some() {
+            #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg(&auth_url)
                 .spawn();

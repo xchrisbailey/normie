@@ -76,6 +76,7 @@ impl NormieApp {
                 } else if self.selected >= self.rows.len() {
                     self.selected = self.rows.len() - 1;
                 }
+                #[cfg(target_os = "macos")]
                 self.sync_tray();
             }
         }

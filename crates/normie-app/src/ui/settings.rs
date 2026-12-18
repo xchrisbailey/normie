@@ -1,16 +1,19 @@
 //! Settings panel shell, Appearance controls, and diagonal split `Theme` preview tiles.
 
 use crate::app::{NormieApp, TriRule};
+#[cfg(target_os = "macos")]
 use crate::shell::login_item_note;
 use crate::ui::add_account::{self, AddAccountMode};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
+#[cfg(target_os = "macos")]
 use crate::updater::{UpdateState, update_note};
 use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
 use normie_sync::accounts::{PasswordAccountSettings, PasswordProvider};
+#[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{
     Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el,
@@ -25,15 +28,17 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     Mail,
+    #[cfg(target_os = "macos")]
     General,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: &[Self] = &[
         Self::Accounts,
         Self::Splits,
         Self::Appearance,
         Self::Mail,
+        #[cfg(target_os = "macos")]
         Self::General,
     ];
 
@@ -43,6 +48,7 @@ impl SettingsTab {
             Self::Splits => "Splits",
             Self::Appearance => "Appearance",
             Self::Mail => "Mail",
+            #[cfg(target_os = "macos")]
             Self::General => "General",
         }
     }
@@ -53,6 +59,7 @@ impl SettingsTab {
             Self::Splits => "settings-tab-splits",
             Self::Appearance => "settings-tab-appearance",
             Self::Mail => "settings-tab-mail",
+            #[cfg(target_os = "macos")]
             Self::General => "settings-tab-general",
         }
     }
@@ -130,7 +137,7 @@ pub fn view(
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
 
-    for tab in SettingsTab::ALL {
+    for &tab in SettingsTab::ALL {
         let active = state.settings_tab == tab;
         tabs = tabs.child(
             el().key(tab.key())
@@ -191,6 +198,7 @@ pub fn view(
             label_style,
             note_style,
         ),
+        #[cfg(target_os = "macos")]
         SettingsTab::General => general_tab(
             state,
             palette,
@@ -990,6 +998,7 @@ fn identity_editor_panel(
     )
 }
 
+#[cfg(target_os = "macos")]
 fn general_tab(
     state: &NormieApp,
     palette: &ThemePalette,
@@ -998,6 +1007,45 @@ fn general_tab(
     label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
+    let login_note = login_item_note(state.login_item_status, state.login_item_note.as_deref());
+    let mut login_controls = row().gap(10.0).center_y();
+    if state.login_item_status == LoginItemStatus::RequiresApproval {
+        login_controls = login_controls.child(action_pill(
+            "settings-login-open-system".to_string(),
+            "Open System Settings…",
+            "Open Login Items in System Settings".to_string(),
+            true,
+            palette,
+            label_style,
+            |app| {
+                app.open_login_item_settings();
+            },
+        ));
+    }
+    login_controls = login_controls.child(switch_control(
+        "settings-launch-at-login",
+        "Launch at login",
+        state.login_item_status.is_enabled(),
+        palette,
+        |app, _tx| {
+            app.toggle_launch_at_login();
+        },
+    ));
+
+    let root = col().gap(24.0).child(
+        col()
+            .gap(12.0)
+            .child(text("Startup").font(heading_style).color(palette.fg))
+            .child(setting_row(
+                "Launch at login",
+                Some(&login_note),
+                login_controls,
+                palette,
+                body_style,
+                note_style,
+            )),
+    );
+
     let running_version = &state.updater.config().current_version;
     let status_text = state
         .update_note
@@ -1047,59 +1095,19 @@ fn general_tab(
             palette.fg
         }));
 
-    let login_note = login_item_note(state.login_item_status, state.login_item_note.as_deref());
-    let mut login_controls = row().gap(10.0).center_y();
-    if state.login_item_status == LoginItemStatus::RequiresApproval {
-        login_controls = login_controls.child(action_pill(
-            "settings-login-open-system".to_string(),
-            "Open System Settings…",
-            "Open Login Items in System Settings".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                app.open_login_item_settings();
-            },
-        ));
-    }
-    login_controls = login_controls.child(switch_control(
-        "settings-launch-at-login",
-        "Launch at login",
-        state.login_item_status.is_enabled(),
-        palette,
-        |app, _tx| {
-            app.toggle_launch_at_login();
-        },
-    ));
-
-    col()
-        .gap(24.0)
-        .child(
-            col()
-                .gap(12.0)
-                .child(text("Startup").font(heading_style).color(palette.fg))
-                .child(setting_row(
-                    "Launch at login",
-                    Some(&login_note),
-                    login_controls,
-                    palette,
-                    body_style,
-                    note_style,
-                )),
-        )
-        .child(
-            col()
-                .gap(12.0)
-                .child(text("Updates").font(heading_style).color(palette.fg))
-                .child(setting_row(
-                    &format!("Normie {running_version}"),
-                    Some(&status_text),
-                    action_btn,
-                    palette,
-                    body_style,
-                    note_style,
-                )),
-        )
+    root.child(
+        col()
+            .gap(12.0)
+            .child(text("Updates").font(heading_style).color(palette.fg))
+            .child(setting_row(
+                &format!("Normie {running_version}"),
+                Some(&status_text),
+                action_btn,
+                palette,
+                body_style,
+                note_style,
+            )),
+    )
 }
 
 fn describe_split_entry(entry: &SplitEntry) -> String {

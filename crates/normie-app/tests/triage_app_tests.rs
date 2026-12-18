@@ -1,13 +1,18 @@
 use normie_app::app::{NormieApp, app_spec};
-use normie_app::commands::{configure_app_menus, dispatch_command};
+#[cfg(target_os = "macos")]
+use normie_app::commands::configure_app_menus;
+use normie_app::commands::dispatch_command;
 use normie_app::reader::is_forwarded_reader_key;
 use normie_core::config::{Appearance, ColorMode};
 use normie_core::domain::PendingStatus;
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
-use normie_core::keymap::{Context, DEFAULT_ACTIONS, merge_keymap};
+use normie_core::keymap::Context;
+#[cfg(target_os = "macos")]
+use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::store::Store;
 use normie_sync::sync_engine::ChangeRollbackNotice;
 use rune::{App, Env, Key, KeyEvent, Mods};
+#[cfg(target_os = "macos")]
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -187,6 +192,7 @@ fn triage_actions_undo_sync_badge_and_rollback_toast_work_in_headless_ui() {
     assert!(rt.find("toasts-region").is_none());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn native_menus_dispatch_star_read_delete_mute_and_undo() {
     let tmp = TempDirGuard::new("normie-triage-menu");

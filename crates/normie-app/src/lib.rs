@@ -6,4 +6,5 @@ pub mod reader;
 pub mod shell;
 pub mod smoke;
 pub mod ui;
+#[cfg(target_os = "macos")]
 pub mod updater;

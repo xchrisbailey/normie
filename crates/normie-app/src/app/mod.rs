@@ -21,15 +21,19 @@ use crate::attachments::{
     AttachmentError, AttachmentService, MAX_ATTACHMENT_BYTES, RawMessageFetcher,
     load_attachment_payload, safe_filename,
 };
+#[cfg(target_os = "macos")]
+use crate::commands::sync_native_menu;
 use crate::commands::{
-    active_context as resolve_active_context, color_scheme_of, dispatch_command, sync_native_menu,
-    token_of_key_event,
+    active_context as resolve_active_context, color_scheme_of, dispatch_command, token_of_key_event,
 };
 use crate::reader::{OpenReader, ReaderHost};
+#[cfg(target_os = "macos")]
 use crate::shell::{
-    LoginItemBackend, NOTIFY_QUIET_MS, NotificationSink, RuneLoginItemBackend,
-    RuneNotificationSink, TraySink, build_notification_payload, build_tray_menu, format_tray_title,
+    LoginItemBackend, RuneLoginItemBackend, TraySink, build_tray_menu, format_tray_title,
     tray_unread_count,
+};
+use crate::shell::{
+    NOTIFY_QUIET_MS, NotificationSink, RuneNotificationSink, build_notification_payload,
 };
 use crate::ui::add_account::{AddAccountMode, AddAccountState};
 use crate::ui::label_picker::{self, LabelPickerState};
@@ -43,6 +47,7 @@ use crate::ui::{
     inbox as inbox_ui, key_help, reader as reader_ui, toasts,
     when_picker::{self, WhenPickerMode, WhenPickerState},
 };
+#[cfg(target_os = "macos")]
 use crate::updater::{UpdateState, Updater, UpdaterConfig, update_note};
 use normie_core::config::{
     Appearance, ColorMode, Settings, load_settings_or_default, save_settings_atomic,
@@ -74,6 +79,7 @@ use normie_core::store::{DELETE_HOLD_MS, Store, StoreError};
 use normie_core::themes::{
     ActiveTheme, DEFAULT_THEME, ThemeChoice, ThemeList, ThemeStore, ThemeType,
 };
+#[cfg(target_os = "macos")]
 use normie_core::watcher::WatchEvent;
 use normie_sync::accounts::{
     AccountManager, AccountSetupError, AccountVerifier, LiveAccountVerifier, account_id_for_gmail,
@@ -87,6 +93,7 @@ use normie_sync::provider::MailProvider;
 use normie_sync::sync_engine::{
     AccountSyncStatus, ChangeRollbackNotice, SyncEngineConfig, SyncObserver,
 };
+#[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx, WakeKey};
 use serde_json::Value;
@@ -208,18 +215,27 @@ pub struct NormieApp {
     pub outbox_notifier: Option<Arc<Notify>>,
     pub attachments: AttachmentService,
     pub app_handle: Option<AppHandle<NormieApp>>,
+    #[cfg(target_os = "macos")]
     pub tray_sink: Option<Arc<dyn TraySink>>,
+    #[cfg(target_os = "macos")]
     last_tray_snapshot: Option<(usize, bool)>,
     pub notification_sink: Arc<dyn NotificationSink>,
     recent_notifications: HashMap<String, i64>,
+    #[cfg(target_os = "macos")]
     pub login_item_backend: Arc<dyn LoginItemBackend>,
+    #[cfg(target_os = "macos")]
     pub login_item_status: LoginItemStatus,
+    #[cfg(target_os = "macos")]
     pub login_item_note: Option<String>,
     pub launch_at_login: Option<bool>,
     pub window_hidden: bool,
+    #[cfg(target_os = "macos")]
     pub updater: Updater,
+    #[cfg(target_os = "macos")]
     pub update_state: UpdateState,
+    #[cfg(target_os = "macos")]
     pub update_note: Option<String>,
+    #[cfg(target_os = "macos")]
     pub update_history: Vec<UpdateState>,
     pub last_opened_url: Option<String>,
     started_at: Instant,
@@ -344,7 +360,9 @@ impl NormieApp {
         let merged = merge_keymap(DEFAULT_ACTIONS, None);
         let resolver = KeyResolver::new(&merged.actions, 1000);
         let parsed_splits = parse_splits_value(None, &[]);
+        #[cfg(target_os = "macos")]
         let login_item_backend: Arc<dyn LoginItemBackend> = Arc::new(RuneLoginItemBackend);
+        #[cfg(target_os = "macos")]
         let login_item_status = login_item_backend.status();
         let launch_at_login = settings_path
             .as_ref()
@@ -432,18 +450,27 @@ impl NormieApp {
             outbox_notifier: None,
             attachments: AttachmentService::default(),
             app_handle: None,
+            #[cfg(target_os = "macos")]
             tray_sink: None,
+            #[cfg(target_os = "macos")]
             last_tray_snapshot: None,
             notification_sink: Arc::new(RuneNotificationSink),
             recent_notifications: HashMap::new(),
+            #[cfg(target_os = "macos")]
             login_item_backend,
+            #[cfg(target_os = "macos")]
             login_item_status,
+            #[cfg(target_os = "macos")]
             login_item_note: None,
             launch_at_login,
             window_hidden: false,
+            #[cfg(target_os = "macos")]
             updater: Updater::new(UpdaterConfig::from_env()),
+            #[cfg(target_os = "macos")]
             update_state: UpdateState::Idle,
+            #[cfg(target_os = "macos")]
             update_note: None,
+            #[cfg(target_os = "macos")]
             update_history: Vec::new(),
             last_opened_url: None,
             started_at: Instant::now(),
@@ -627,6 +654,7 @@ impl NormieApp {
     }
 
     /// Attaches a [`TraySink`] and pushes the current unread badge and menu snapshot.
+    #[cfg(target_os = "macos")]
     pub fn with_tray_sink(mut self, sink: Arc<dyn TraySink>) -> Self {
         self.set_tray_sink(sink);
         self
@@ -639,6 +667,7 @@ impl NormieApp {
     }
 
     /// Overrides the [`LoginItemBackend`] and refreshes [`Self::login_item_status`].
+    #[cfg(target_os = "macos")]
     pub fn with_login_item_backend(mut self, backend: Arc<dyn LoginItemBackend>) -> Self {
         self.login_item_status = backend.status();
         self.login_item_backend = backend;
@@ -653,6 +682,7 @@ impl NormieApp {
     }
 
     /// Overrides the self-updater engine (used in tests and smoke harnesses).
+    #[cfg(target_os = "macos")]
     pub fn with_updater(mut self, updater: Updater) -> Self {
         self.update_state = updater.state();
         self.updater = updater;
@@ -682,6 +712,7 @@ impl NormieApp {
         self.actions = merged.actions;
         self.keymap_problems = merged.problems;
         self.resolver.set_actions(&self.actions);
+        #[cfg(target_os = "macos")]
         sync_native_menu(self);
     }
 
@@ -691,6 +722,7 @@ impl NormieApp {
         self.actions = merged.actions;
         self.keymap_problems = merged.problems;
         self.resolver.set_actions(&self.actions);
+        #[cfg(target_os = "macos")]
         sync_native_menu(self);
     }
 

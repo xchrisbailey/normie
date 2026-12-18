@@ -3,10 +3,16 @@
 use crate::app::NormieApp;
 use crate::ui::settings::SettingsTab;
 use normie_core::config::ColorMode;
-use normie_core::keymap::{APP_SECTION, Context, ResolvedAction, is_action_id, menu_sections};
+#[cfg(target_os = "macos")]
+use normie_core::keymap::{APP_SECTION, ResolvedAction, menu_sections};
+use normie_core::keymap::{Context, is_action_id};
+#[cfg(target_os = "macos")]
 use rune::{App, ColorScheme, Key, KeyEvent, MenuError, MenuItem, Shortcut, Tx};
+#[cfg(not(target_os = "macos"))]
+use rune::{ColorScheme, Key, KeyEvent, Tx};
 
 /// Inspectable representation of a native menu entry built from the command registry.
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuSpecItem {
     pub id: String,
@@ -95,6 +101,7 @@ pub fn token_of_key_event(ev: &KeyEvent) -> Option<String> {
 
 /// Converts a Normie key binding string (such as `"Cmd-K"` or `"Cmd-Shift-N"`) into a Rune [`Shortcut`].
 /// Returns `None` for multi-key sequences or plain non-Cmd keys.
+#[cfg(target_os = "macos")]
 pub fn shortcut_of_key(key: &str) -> Option<Shortcut> {
     if key.contains(' ') || !key.starts_with("Cmd-") {
         return None;
@@ -136,6 +143,7 @@ pub fn shortcut_of_key(key: &str) -> Option<Shortcut> {
 }
 
 /// Projects `actions` into an inspectable list of [`MenuSpecItem`]s.
+#[cfg(target_os = "macos")]
 pub fn build_menu_spec(actions: &[ResolvedAction]) -> Vec<MenuSpecItem> {
     let mut out = Vec::new();
     for section in menu_sections(actions) {
@@ -156,6 +164,7 @@ pub fn build_menu_spec(actions: &[ResolvedAction]) -> Vec<MenuSpecItem> {
 }
 
 /// Builds Rune [`MenuItem<NormieApp>`]s for the active command registry bindings.
+#[cfg(target_os = "macos")]
 pub fn build_menu_items(actions: &[ResolvedAction]) -> Vec<MenuItem<NormieApp>> {
     build_menu_spec(actions)
         .into_iter()
@@ -180,6 +189,7 @@ pub fn build_menu_items(actions: &[ResolvedAction]) -> Vec<MenuItem<NormieApp>> 
 }
 
 /// Installs standard macOS menus and Normie's registry-driven menus on `app`.
+#[cfg(target_os = "macos")]
 pub fn configure_app_menus(mut app: App<NormieApp>, actions: &[ResolvedAction]) -> App<NormieApp> {
     app = app.standard_menus();
     for item in build_menu_items(actions) {
@@ -189,6 +199,7 @@ pub fn configure_app_menus(mut app: App<NormieApp>, actions: &[ResolvedAction]) 
 }
 
 /// Refreshes the native macOS menu bar via [`rune::AppHandle::set_menu`] if a handle is attached.
+#[cfg(target_os = "macos")]
 pub fn sync_native_menu(app: &NormieApp) {
     let Some(handle) = &app.app_handle else {
         return;
@@ -339,7 +350,10 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
         }
         "vip.add" => app.set_selected_sender_vip(true),
         "vip.remove" => app.set_selected_sender_vip(false),
+        #[cfg(target_os = "macos")]
         "app.loginItem" => app.toggle_launch_at_login_announced(),
+        #[cfg(not(target_os = "macos"))]
+        "app.loginItem" => false,
         "split.next" => app.step_split(1, tx),
         "split.prev" => app.step_split(-1, tx),
         "filter.all" => app.set_account_filter(None, tx),
@@ -364,15 +378,21 @@ pub fn dispatch_command(app: &mut NormieApp, id: &str, mut tx: Option<&mut Tx>) 
             app.set_color_mode(ColorMode::Dark);
             true
         }
+        #[cfg(target_os = "macos")]
         "update.check" => {
             app.close_overlays(tx.as_deref_mut());
             app.check_for_updates(tx);
             true
         }
+        #[cfg(not(target_os = "macos"))]
+        "update.check" => false,
+        #[cfg(target_os = "macos")]
         "update.install" => {
             app.close_overlays(tx.as_deref_mut());
             app.install_or_download_update(tx)
         }
+        #[cfg(not(target_os = "macos"))]
+        "update.install" => false,
         // A registered action with no arm here: report it unhandled rather than swallow it.
         _ => false,
     };

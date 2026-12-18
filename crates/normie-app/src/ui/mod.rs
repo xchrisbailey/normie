@@ -13,5 +13,6 @@ pub mod splits;
 pub mod sync_badge;
 pub mod theme;
 pub mod toasts;
+#[cfg(target_os = "macos")]
 pub mod update_badge;
 pub mod when_picker;

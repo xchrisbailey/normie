@@ -167,6 +167,7 @@ fn diagonal_split_preview_shape_draws_both_halves_for_paired_themes() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn live_watcher_reloads_settings_and_user_themes_into_normie_app() {
     use normie_core::config::{Settings, save_settings_atomic};
@@ -450,6 +451,7 @@ fn settings_accounts_tab_creates_reorders_edits_removes_and_persists_identities(
     assert_eq!(disk_after[0].identities.as_ref().unwrap().len(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn live_watcher_reloads_snippets_json_into_normie_app() {
     use normie_core::snippets::{Snippet, save_snippets_atomic};
