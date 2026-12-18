@@ -2216,6 +2216,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_accounts_and_sync_smoke()?;
     verify_mobile_reader_smoke()?;
     verify_mobile_composer_and_undo_send_smoke()?;
+    verify_mobile_composer_attachments_smoke()?;
     verify_mobile_search_and_labels_smoke()?;
 
     Ok(())
@@ -3545,6 +3546,7 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
         "composer-from-btn",
         "composer-copies-btn",
         "composer-attach-btn",
+        "composer-attach-photo-btn",
         "composer-snippets-btn",
         "composer-remind-btn",
         "composer-send-later-btn",
@@ -3689,6 +3691,176 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
         .is_none_or(|c| c.from.address != "me@example.com")
     {
         return Err("mobile Identity picker did not switch From address".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Composer file and photo attachment flows (`Tx::pick_files` and
+/// `Tx::pick_photos`), durable staging, `>= 44 pt` removable chips, removal before send,
+/// and multipart MIME construction at iPhone `393×852 @3x`.
+pub fn verify_mobile_composer_attachments_smoke() -> Result<(), String> {
+    use normie_core::mime::{extract_attachment_content, extract_attachments};
+    use normie_sync::smtp::build_mime;
+
+    let tmp = TempSmokeDir::new()?;
+    let staging_dir = tmp.dir.join("composer-attachments");
+    let staging_dir_init = staging_dir.clone();
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile attachments smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile attachments smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    let store_check = store.clone();
+    let mut rt = App::new(app_spec(placeholder_init))
+        .on_rest(crate::app::on_rest)
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile attachments smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_attachment_service(
+                    AttachmentService::default()
+                        .with_staging_dir(staging_dir_init.clone())
+                        .with_rune_file_picker(true),
+                )
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("open mobile composer for attachments smoke: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Mobile Attachments".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    // 1. Attach file via Tx::pick_files (pathless FileHandle materialized to staging_dir).
+    let file_bytes = b"smoke mobile file attachment".to_vec();
+    rt.try_click("composer-attach-btn")
+        .map_err(|e| format!("tap mobile composer-attach-btn: {e}"))?;
+    if rt.file_dialog().is_none() || !rt.file_dialog_handles() {
+        return Err("composer-attach-btn did not open Rune handle file picker".to_string());
+    }
+    rt.resolve_file_dialog_handles(Some(vec![rune::FileHandle::from_bytes(
+        "brief.txt",
+        file_bytes.clone(),
+    )]))
+    .map_err(|e| format!("resolve mobile file picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    // 2. Attach photo via Tx::pick_photos.
+    let photo_bytes = b"\x89PNG\r\n\x1a\nsmoke-mobile-photo".to_vec();
+    rt.try_click("composer-attach-photo-btn")
+        .map_err(|e| format!("tap mobile composer-attach-photo-btn: {e}"))?;
+    if rt.file_dialog().is_none() || !rt.file_dialog_handles() {
+        return Err("composer-attach-photo-btn did not open Rune photo picker".to_string());
+    }
+    rt.resolve_file_dialog_handles(Some(vec![
+        rune::FileHandle::from_bytes("IMG_0099.png", photo_bytes.clone()).with_mime("image/png"),
+    ]))
+    .map_err(|e| format!("resolve mobile photo picker: {e}"))?;
+    rt.frame(1.0 / 60.0);
+
+    let attachments = &rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "composer closed unexpectedly".to_string())?
+        .attachments;
+    if attachments.len() != 2 {
+        return Err(format!("expected 2 attachments, got {}", attachments.len()));
+    }
+    let staged_file = PathBuf::from(
+        attachments[0]
+            .path
+            .as_deref()
+            .ok_or_else(|| "missing staged path for file".to_string())?,
+    );
+    let staged_photo = PathBuf::from(
+        attachments[1]
+            .path
+            .as_deref()
+            .ok_or_else(|| "missing staged path for photo".to_string())?,
+    );
+    if !staged_file.starts_with(&staging_dir) || !staged_photo.starts_with(&staging_dir) {
+        return Err("mobile attachments were not materialized into staging_dir".to_string());
+    }
+
+    // 3. Verify >= 44 pt chip and remove button geometry, then remove the file attachment.
+    for idx in 0..2 {
+        let (chip_rect, _) = rt
+            .presented(&format!("composer-attachment-{idx}"))
+            .ok_or_else(|| format!("missing composer-attachment-{idx}"))?;
+        let (rem_rect, _) = rt
+            .presented(&format!("composer-attachment-remove-{idx}"))
+            .ok_or_else(|| format!("missing composer-attachment-remove-{idx}"))?;
+        if chip_rect[3] < 44.0 || rem_rect[2] < 44.0 || rem_rect[3] < 44.0 {
+            return Err(format!(
+                "mobile attachment {idx} touch target < 44pt: chip={chip_rect:?} remove={rem_rect:?}"
+            ));
+        }
+    }
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile attachment smoke: {warnings:?}"
+        ));
+    }
+
+    rt.try_click("composer-attachment-remove-0")
+        .map_err(|e| format!("remove mobile attachment 0: {e}"))?;
+    if staged_file.exists() {
+        return Err("removing attachment did not clean up staged file".to_string());
+    }
+
+    // 4. Send and verify MIME payload excludes removed file and includes photo.
+    rt.try_click("composer-send-btn")
+        .map_err(|e| format!("send mobile attachment message: {e}"))?;
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox: {e}"))?;
+    if outbox.len() != 1 {
+        return Err(format!("expected 1 outbox item, got {}", outbox.len()));
+    }
+    let built = build_mime(
+        &outbox[0].message,
+        &outbox[0].message_id,
+        Some(1_700_000_000),
+    )
+    .map_err(|e| format!("build_mime failed: {e}"))?;
+    let parsed = extract_attachments(&built.raw);
+    if parsed.len() != 1 || parsed[0].filename != "IMG_0099.png" {
+        return Err(format!(
+            "unexpected MIME attachments after removal: {parsed:?}"
+        ));
+    }
+    let content = extract_attachment_content(&built.raw, 0)
+        .ok_or_else(|| "missing extracted MIME attachment content".to_string())?;
+    if content.content != photo_bytes {
+        return Err("MIME attachment bytes did not match picked photo".to_string());
     }
 
     Ok(())

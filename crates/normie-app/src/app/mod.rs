@@ -66,9 +66,9 @@ use normie_core::config::{
 };
 use normie_core::credentials::{CredentialStore, account_service_name};
 use normie_core::domain::{
-    Account, AccountId, AccountKind, AccountStatus, Address, DraftSummary, Identity, OutboxItem,
-    OutboxState, PendingStatus, ThreadAction, ThreadRow, generate_message_id, parse_addresses,
-    parse_thread_key,
+    Account, AccountId, AccountKind, AccountStatus, Address, AttachmentPayload, DraftSummary,
+    Identity, OutboxItem, OutboxState, PendingStatus, ThreadAction, ThreadRow, generate_message_id,
+    parse_addresses, parse_thread_key,
 };
 use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
@@ -681,6 +681,13 @@ impl NormieApp {
     /// Attaches an on-demand [`RawMessageFetcher`] used when `providers` is empty (live IMAP/Gmail).
     pub fn with_attachment_fetcher(mut self, fetcher: RawMessageFetcher) -> Self {
         self.attachments = self.attachments.with_remote_fetcher(fetcher);
+        self
+    }
+
+    /// Configures the durable staging directory for Composer attachments and removes stale files.
+    pub fn with_attachment_staging_dir(mut self, dir: PathBuf) -> Self {
+        self.attachments = self.attachments.with_staging_dir(dir);
+        self.cleanup_stale_composer_attachments();
         self
     }
 
