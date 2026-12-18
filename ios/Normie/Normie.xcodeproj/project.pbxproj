@@ -12,6 +12,7 @@
 		A10000030000000000000001 /* NormieCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* NormieCore.xcframework */; };
 		A10000040000000000000001 /* RuneView in Frameworks */ = {isa = PBXBuildFile; productRef = A50000020000000000000001 /* RuneView */; };
 		A10000050000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A20000070000000000000001 /* PrivacyInfo.xcprivacy */; };
+		A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* GoogleOAuthPresenter.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -22,6 +23,7 @@
 		A20000050000000000000001 /* NormieCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = NormieCore.xcframework; path = Vendor/NormieCore.xcframework; sourceTree = "<group>"; };
 		A20000060000000000000001 /* Normie.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Normie.entitlements; sourceTree = "<group>"; };
 		A20000070000000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		A20000080000000000000001 /* GoogleOAuthPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleOAuthPresenter.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -50,6 +52,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000020000000000000001 /* AppDelegate.swift */,
+				A20000080000000000000001 /* GoogleOAuthPresenter.swift */,
 				A20000030000000000000001 /* SceneDelegate.swift */,
 				A20000040000000000000001 /* Info.plist */,
 				A20000060000000000000001 /* Normie.entitlements */,
@@ -150,6 +153,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000001 /* AppDelegate.swift in Sources */,
+				A10000060000000000000001 /* GoogleOAuthPresenter.swift in Sources */,
 				A10000020000000000000001 /* SceneDelegate.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

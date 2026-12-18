@@ -132,6 +132,28 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         let mut actions = col().w_full().max_w(320.0).gap(10.0);
         actions = actions
             .child(
+                el().key("onboarding-add-gmail")
+                    .role("button")
+                    .label("Add Gmail Account")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(44.0)
+                    .px(16.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(palette.accent)
+                    .on_press(|app: &mut NormieApp| {
+                        app.open_add_account(AddAccountMode::Gmail);
+                    })
+                    .child(
+                        text("Continue with Google")
+                            .font(bold_style)
+                            .color(palette.accent_fg),
+                    ),
+            )
+            .child(
                 el().key("onboarding-add-icloud")
                     .role("button")
                     .label("Add iCloud Account")
@@ -143,14 +165,15 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
                     .py(10.0)
                     .radius(8.0)
                     .center()
-                    .fill(palette.accent)
+                    .fill(palette.paper)
+                    .border(1.0, palette.line2)
                     .on_press(|app: &mut NormieApp| {
                         app.open_add_account(AddAccountMode::Icloud);
                     })
                     .child(
                         text("Add iCloud Account")
                             .font(bold_style)
-                            .color(palette.accent_fg),
+                            .color(palette.fg),
                     ),
             )
             .child(
@@ -186,7 +209,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .child(icons::svg_icon(&icons::MAIL_ICON, 44.0, palette.fg3))
             .child(text("Welcome to Normie").font(bold_style).color(palette.fg))
             .child(
-                text("Add an iCloud or generic IMAP/SMTP Account to start syncing.")
+                text("Add a Gmail, iCloud, or IMAP/SMTP Account to start syncing.")
                     .font(label_style)
                     .color(palette.fg3)
                     .wrap(),
@@ -391,7 +414,8 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         root = root.child(acct_bar);
     }
     root = root.child(content);
-    if let Some(banner) = needs_sign_in_banner(state, palette, label_style, bold_style) {
+    if let Some(banner) = needs_sign_in_banner(state, is_compact, palette, label_style, bold_style)
+    {
         root = root.child(banner);
     }
     root = root.child(splits::measure_row(state, palette));
@@ -403,6 +427,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
 
 fn needs_sign_in_banner(
     state: &NormieApp,
+    is_compact: bool,
     palette: &ThemePalette,
     label_style: TextStyle,
     bold_style: TextStyle,
@@ -449,8 +474,9 @@ fn needs_sign_in_banner(
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
+            .min_h(if is_compact { 44.0 } else { 0.0 })
             .px(12.0)
-            .py(8.0)
+            .py(if is_compact { 10.0 } else { 8.0 })
             .radius(6.0)
             .gap(12.0)
             .center_y()
