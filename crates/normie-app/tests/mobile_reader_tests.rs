@@ -382,6 +382,7 @@ fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selecte
     assert_eq!(rt.state.rows[0].key, inbox_key);
 
     // Open archived thread th-arch-1 in Reader while Inbox row[0] remains selected_row().
+    // Opening an unread Thread marks th-arch-1 read without modifying th-inbox.
     let arch1_row = store_check
         .thread_row(acct, "th-arch-1")
         .unwrap()
@@ -389,6 +390,18 @@ fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selecte
     assert!(rt.state.open_thread_row(arch1_row, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.selected_row().unwrap().key, inbox_key);
+    assert!(
+        !store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .unread,
+        "opening unread archived Thread must mark th-arch-1 read"
+    );
+    assert!(
+        rt.state.rows[0].unread,
+        "opening th-arch-1 must not mark selected inbox row read"
+    );
 
     // 1. Star in More sheet stars th-arch-1 (NOT th-inbox) and updates More sheet label to Unstar.
     rt.try_click("reader-more").unwrap();
@@ -414,11 +427,11 @@ fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selecte
         "More sheet must show Unstar for starred archived Reader thread"
     );
 
-    // 2. Toggle Read in More sheet marks th-arch-1 read (NOT th-inbox).
+    // 2. Toggle Read in More sheet marks th-arch-1 unread (NOT th-inbox), then back to read.
     rt.try_click("reader-more-read").unwrap();
     rt.frame(1.0 / 60.0);
     assert!(
-        !store_check
+        store_check
             .thread_row(acct, "th-arch-1")
             .unwrap()
             .unwrap()
@@ -429,6 +442,21 @@ fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selecte
         "selected inbox row must stay unread"
     );
 
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.accessibility_json().to_string().contains("Mark Read"),
+        "More sheet must show Mark Read for unread archived Reader thread"
+    );
+    rt.try_click("reader-more-read").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !store_check
+            .thread_row(acct, "th-arch-1")
+            .unwrap()
+            .unwrap()
+            .unread
+    );
     rt.try_click("reader-more").unwrap();
     rt.frame(1.0 / 60.0);
     assert!(
@@ -507,4 +535,105 @@ fn mobile_reader_triage_and_more_sheet_act_on_archived_reader_thread_not_selecte
     assert!(!pending.iter().any(|c| c.thread_key == "th-inbox"));
     assert_eq!(rt.state.rows.len(), 1);
     assert_eq!(rt.state.rows[0].key, inbox_key);
+}
+
+#[test]
+fn mobile_tap_unread_thread_marks_read_updates_badge_and_queues_replay() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new();
+    let store = Store::open(&tmp.db).unwrap();
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+    let store_check = store.clone();
+    let replays: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let replays_cb = Arc::clone(&replays);
+
+    let app = App::new(app_spec(|| unreachable!("App::init overrides")));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile NormieApp")
+                .with_app_handle(handle)
+                .with_replay_requester(Arc::new(move |acct_id| {
+                    replays_cb.lock().unwrap().push(acct_id.to_string());
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let unread_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.unread)
+        .expect("seeded mobile inbox must contain at least one unread thread");
+    let target = rt.state.rows[unread_idx].clone();
+    let badge_before = rt.state.unread_badge_count();
+    let row_key = format!("row-{}-{}", target.account_id, target.thread_key);
+
+    rt.try_click(&row_key).expect("tap unread thread row");
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.reader.is_some());
+    assert!(
+        !rt.state.rows[unread_idx].unread,
+        "tapping unread Thread on mobile must clear rows[idx].unread"
+    );
+    assert!(
+        !rt.state
+            .all_rows
+            .iter()
+            .find(|r| r.key == target.key)
+            .unwrap()
+            .unread,
+        "tapping unread Thread on mobile must clear all_rows unread"
+    );
+    assert!(
+        !store_check
+            .thread_row(&target.account_id, &target.thread_key)
+            .unwrap()
+            .unwrap()
+            .unread,
+        "tapping unread Thread on mobile must mark it read in SQLite"
+    );
+    assert_eq!(rt.state.unread_badge_count(), badge_before - 1);
+    assert_eq!(
+        replays.lock().unwrap().as_slice(),
+        &[target.account_id.as_str()]
+    );
+    let pending = store_check
+        .pending_changes(&target.account_id, i64::MAX)
+        .unwrap();
+    assert!(
+        pending.iter().any(|c| {
+            c.thread_key == target.thread_key
+                && c.edit
+                    .add_flags
+                    .as_ref()
+                    .is_some_and(|fs| fs.iter().any(|f| f == "\\Seen"))
+        }),
+        "tapping unread Thread on mobile must queue \\Seen pending change: {pending:?}"
+    );
+
+    // More sheet should now offer "Mark Unread", and tapping it marks the Thread unread again.
+    rt.try_click("reader-more").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.accessibility_json().to_string().contains("Mark Unread"),
+        "More sheet must show Mark Unread after opening unread Thread"
+    );
+    rt.try_click("reader-more-read").unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.rows[unread_idx].unread);
+    assert_eq!(rt.state.unread_badge_count(), badge_before);
 }

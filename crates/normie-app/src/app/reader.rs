@@ -21,6 +21,10 @@ impl NormieApp {
                 .ok()
         };
 
+        if row.unread {
+            self.mark_thread_read_on_open(&row.key, &row.account_id);
+        }
+
         let can_remind = self
             .store
             .latest_sent_message_id(&row.account_id, &row.thread_key)
@@ -60,6 +64,37 @@ impl NormieApp {
             tx.wake_after(Duration::from_millis(16));
         }
         true
+    }
+
+    fn mark_thread_read_on_open(&mut self, key: &str, account_id: &str) {
+        if let Some(slot) = self.all_rows.iter_mut().find(|r| r.key == key) {
+            slot.unread = false;
+        }
+        if let Some(slot) = self.rows.iter_mut().find(|r| r.key == key) {
+            slot.unread = false;
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_tray();
+        self.sync_badge();
+
+        match self.store.record_action(
+            key,
+            &ThreadAction::Read { on: true },
+            normie_core::current_epoch_ms(),
+            DELETE_HOLD_MS,
+        ) {
+            Ok(res) => {
+                self.pending_status = self.store.pending_status().unwrap_or_default();
+                if !res.changes.is_empty()
+                    && let Some(req) = &self.replay_requester
+                {
+                    req(account_id);
+                }
+            }
+            Err(err) => {
+                eprintln!("[normie-reader] mark read on open failed for {key}: {err}");
+            }
+        }
     }
 
     /// Closes the active Reader, returning focus cleanly to Rune's content view.

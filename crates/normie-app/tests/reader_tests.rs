@@ -653,3 +653,203 @@ fn ios_webview_ops_dispatch_callbacks_scrolls_to_top_and_safe_drop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn opening_unread_thread_marks_read_in_ui_store_badge_and_replay_without_clobbering_undo() {
+    use normie_app::app::app_spec;
+    use normie_core::domain::{
+        AccountKind, Mailbox, MailboxRole, RemoteHeader, SyncState, thread_row_key,
+    };
+    use normie_core::store::ApplyChangesBatch;
+    use rune::{App, Env, Key, KeyEvent, Mods};
+    use std::sync::{Arc, Mutex};
+
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "normie-reader-mark-read-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("mark-read.sqlite");
+    let store = Store::open(&db).expect("open store");
+    let acct = "gmail:me@example.com";
+    let now_ms = 1_700_000_000_000_i64;
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+    let header = |uid: u32, tid: &str, subject: &str, flags: Vec<String>| RemoteHeader {
+        uid,
+        remote_id: format!("msg-{uid}"),
+        thread_id: Some(tid.to_string()),
+        message_id: Some(format!("<{tid}@example.com>")),
+        in_reply_to: None,
+        references: None,
+        subject: subject.to_string(),
+        from: Some(Address {
+            name: Some("Sender".to_string()),
+            address: "sender@example.com".to_string(),
+        }),
+        to: vec![Address {
+            name: None,
+            address: "me@example.com".to_string(),
+        }],
+        date: now_ms - (uid as i64) * 1_000,
+        flags,
+        labels: vec!["\\Inbox".to_string()],
+        is_list: Some(false),
+    };
+    store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 10,
+                    highest_modseq: Some("1".to_string()),
+                }),
+                reset: false,
+                headers: vec![
+                    header(1, "t-1", "Unread One", vec![]),
+                    header(2, "t-2", "Unread Two", vec![]),
+                    header(3, "t-3", "Unread Three", vec![]),
+                    header(4, "t-4", "Already Read Four", vec!["\\Seen".to_string()]),
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    let replays: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let replays_cb = Arc::clone(&replays);
+    let store_check = store.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init app")
+                .with_replay_requester(Arc::new(move |acct_id| {
+                    replays_cb.lock().unwrap().push(acct_id.to_string());
+                }))
+        })
+        .headless_runtime((1280.0, 820.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.rows.len(), 4);
+    assert_eq!(rt.state.unread_badge_count(), 3);
+    assert_eq!(rt.state.tray_unread_count(), 3);
+
+    // 1. Open unread t-1 with Enter -> marked read in UI, SQLite, badge/tray, and replay queued; NOT on undo stack.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.reader.is_some());
+    assert!(
+        !rt.state.rows[0].unread,
+        "opening unread Thread must clear rows[0].unread"
+    );
+    assert!(
+        !rt.state.all_rows[0].unread,
+        "opening unread Thread must clear all_rows[0].unread"
+    );
+    assert!(
+        !store_check.thread_row(acct, "t-1").unwrap().unwrap().unread,
+        "opening unread Thread must persist unread=false in SQLite"
+    );
+    assert_eq!(rt.state.unread_badge_count(), 2);
+    assert_eq!(rt.state.tray_unread_count(), 2);
+    assert_eq!(replays.lock().unwrap().as_slice(), &[acct]);
+    let pending = store_check.pending_changes(acct, i64::MAX).unwrap();
+    assert!(
+        pending.iter().any(|c| {
+            c.thread_key == "t-1"
+                && c.edit
+                    .add_flags
+                    .as_ref()
+                    .is_some_and(|fs| fs.iter().any(|f| f == "\\Seen"))
+        }),
+        "opening unread Thread must queue \\Seen pending change: {pending:?}"
+    );
+    assert!(
+        rt.state.undo_stack.is_empty(),
+        "opening a Thread must not push onto undo_stack"
+    );
+
+    let send_text = |rt: &mut rune::Runtime<NormieApp>, ch: &str| {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    };
+
+    // 2. Press 'e' (Done) while Reader is open on t-1 -> auto-advances to unread t-2 and marks t-2 read;
+    // pressing 'z' must still undo Done on t-1 (auto-read of t-2 must not clobber undo_stack).
+    send_text(&mut rt, "e");
+    assert_eq!(
+        rt.state.reader.as_ref().map(|r| r.thread_key.as_str()),
+        Some("t-2")
+    );
+    assert!(!rt.state.rows[0].unread, "auto-advanced t-2 must be read");
+    assert!(!store_check.thread_row(acct, "t-2").unwrap().unwrap().unread);
+    assert_eq!(rt.state.unread_badge_count(), 1);
+
+    send_text(&mut rt, "z");
+    assert!(
+        rt.state.rows.iter().any(|r| r.thread_key == "t-1"),
+        "pressing 'z' after Done must restore t-1 rather than undoing auto-read"
+    );
+    assert_eq!(
+        rt.state.reader.as_ref().map(|r| r.thread_key.as_str()),
+        Some("t-1")
+    );
+
+    // 3. With Reader open on t-1 (read), press 'u' -> marks unread; press 'u' -> marks read; press 'z' -> undoes back to unread and stays unread.
+    send_text(&mut rt, "u");
+    assert!(rt.state.rows[0].unread);
+    send_text(&mut rt, "u");
+    assert!(!rt.state.rows[0].unread);
+    send_text(&mut rt, "z");
+    assert!(
+        rt.state.rows[0].unread,
+        "undoing Mark Read while Reader is open on the same Thread must keep it unread"
+    );
+    assert!(
+        store_check.thread_row(acct, "t-1").unwrap().unwrap().unread,
+        "SQLite must stay unread after undoing Mark Read on active Reader Thread"
+    );
+
+    // 4. Opening already-read t-4 must NOT queue another replay or change.
+    let replay_count_before = replays.lock().unwrap().len();
+    let pending_count_before = store_check.pending_changes(acct, i64::MAX).unwrap().len();
+    let t4_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.thread_key == "t-4")
+        .unwrap();
+    let t4_key = thread_row_key(acct, "t-4");
+    assert!(rt.state.open_thread_at(t4_idx, None));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.reader.as_ref().unwrap().key, t4_key);
+    assert_eq!(replays.lock().unwrap().len(), replay_count_before);
+    assert_eq!(
+        store_check.pending_changes(acct, i64::MAX).unwrap().len(),
+        pending_count_before
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

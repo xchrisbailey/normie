@@ -165,6 +165,10 @@ impl NormieApp {
                 }
                 if row_idx_opt.is_some() {
                     self.recompute_visible_rows();
+                } else {
+                    #[cfg(target_os = "macos")]
+                    self.sync_tray();
+                    self.sync_badge();
                 }
             }
             None => {
@@ -862,7 +866,7 @@ impl NormieApp {
 
         if let Some(idx) = self.rows.iter().position(|r| r.key == entry.key) {
             self.selected = idx;
-            if self.reader.is_some() {
+            if self.reader.as_ref().is_some_and(|r| r.key != entry.key) {
                 self.open_selected_thread(tx.as_deref_mut());
             } else if let Some(tx_ref) = tx
                 && let Some(row) = self.selected_row()

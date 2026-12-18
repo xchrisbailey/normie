@@ -673,6 +673,21 @@ pub fn run_smoke_suite() -> Result<(), String> {
     if rt.state.reader.is_none() {
         return Err("pressing Enter on selected Thread must open Reader".to_string());
     }
+    let weekly_row = rt.state.rows[0].clone();
+    if weekly_row.unread {
+        return Err("opening unread Thread in desktop Reader must clear row.unread".to_string());
+    }
+    if rt
+        .state
+        .store
+        .thread_row(&weekly_row.account_id, &weekly_row.thread_key)
+        .map_err(|e| format!("query weekly thread row: {e}"))?
+        .is_none_or(|r| r.unread)
+    {
+        return Err(
+            "opening unread Thread in desktop Reader must mark it read in SQLite".to_string(),
+        );
+    }
     if rt.find("reader-bar").is_none()
         || rt.find("reader-subject").is_none()
         || rt.find("images-bar").is_none()
@@ -3277,6 +3292,18 @@ pub fn verify_mobile_reader_smoke() -> Result<(), String> {
 
     if rt.state.reader.is_none() || rt.native_views().len() != 1 {
         return Err("tapping Thread row on mobile must push Reader and mount 1 NativeView".into());
+    }
+    if rt.state.rows[0].unread {
+        return Err("tapping unread Thread on mobile must clear row.unread".into());
+    }
+    if rt
+        .state
+        .store
+        .thread_row(&first.account_id, &first.thread_key)
+        .map_err(|e| format!("query mobile opened thread row: {e}"))?
+        .is_none_or(|r| r.unread)
+    {
+        return Err("tapping unread Thread on mobile must mark it read in SQLite".into());
     }
 
     for key in [

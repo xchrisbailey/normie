@@ -629,6 +629,99 @@ fn mobile_swipe_triage_replays_done_undo_snooze_and_read_to_mock_imap() {
 }
 
 #[test]
+fn mobile_tap_unread_thread_opens_reader_and_replays_seen_to_mock_imap() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    let msg_unread = b"From: Grace <grace@example.com>\r\nTo: ada@example.com\r\nSubject: Read On Open Msg\r\nDate: Tue, 08 Dec 2026 12:00:00 +0000\r\nMessage-ID: <read-on-open@example.com>\r\n\r\nHello mobile reader\r\n".to_vec();
+    sync_rt.block_on(imap.deliver_message("INBOX", msg_unread, vec![], vec![], None, now_ms()));
+
+    let tmp = TempIosDir::new("normie-ios-read-on-open");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.try_click("onboarding-add-imap").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    let scroll_x = body_rect[0] + body_rect[2] * 0.5;
+    let scroll_y = body_rect[1] + body_rect[3] * 0.5;
+    rt.wheel(scroll_x, scroll_y, 280.0);
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -560.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(scroll_x, scroll_y, -200.0);
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && s.rows.iter().any(|r| r.subject == "Read On Open Msg")
+    }));
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let row = rt.state.rows[0].clone();
+    assert!(row.unread, "newly synced message must start unread");
+    let row_key = format!("row-{}-{}", row.account_id, row.thread_key);
+    rt.try_click(&row_key).unwrap();
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.reader.is_some(), "tapping row must open Reader");
+    assert!(
+        !rt.state.rows[0].unread,
+        "opening unread Thread on iOS must mark it read locally"
+    );
+
+    let seen_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.frame(1.0 / 60.0);
+        let inbox_msgs = sync_rt.block_on(imap.mailbox_messages("INBOX"));
+        if inbox_msgs
+            .iter()
+            .any(|m| m.flags.iter().any(|f| f == "\\Seen"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < seen_deadline,
+            "timed out waiting for \\Seen replay to MockImapServer after opening Thread"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    controller.pause_foreground_sync();
+}
+
+#[test]
 fn real_mode_onboards_gmail_public_client_and_recovers_from_revoked_token() {
     let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
 
