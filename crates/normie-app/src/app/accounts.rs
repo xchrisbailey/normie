@@ -453,6 +453,22 @@ impl NormieApp {
         {
             self.close_reader(None);
         }
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.account_id == account_id)
+        {
+            self.composer = None;
+        }
+        self.providers
+            .retain(|p| p.account_id() != Some(account_id));
+        self.prefetcher.invalidate_account(account_id);
+        self.outbox_items = self.store.list_outbox().unwrap_or_default();
+        self.drafts = self.store.list_drafts().unwrap_or_default();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        if self.search.open {
+            self.run_local_search();
+        }
         let _ = self.refresh_inbox();
         self.refresh_splits_after_accounts_change();
         self.version = self.version.wrapping_add(1);
@@ -1012,6 +1028,12 @@ impl NormieApp {
                 let _ = cs.delete(&account_service_name(&id));
             }
             let _ = self.store.remove_account(&id);
+            if let Some(ref path) = self.accounts_path
+                && let Ok(mut records) = normie_core::safe_storage::read_accounts_file(path)
+            {
+                records.retain(|r| r.id != id);
+                let _ = normie_core::safe_storage::write_accounts_file(path, &records);
+            }
             self.apply_account_removal_local(&id);
         }
     }

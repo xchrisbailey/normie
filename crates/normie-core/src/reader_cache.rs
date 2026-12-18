@@ -300,6 +300,23 @@ impl ReaderCache {
         count
     }
 
+    pub fn invalidate_account(&mut self, account_id: &str) -> usize {
+        let doomed: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, doc)| doc.account_id == account_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = doomed.len();
+        for key in &doomed {
+            self.entries.remove(key);
+        }
+        if count > 0 {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
+        count
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -536,6 +553,14 @@ impl ReaderPrefetcher {
     pub fn invalidate_sender(&self, address: &str) {
         if let Ok(mut g) = self.inner.shared.lock() {
             g.cache.invalidate_sender(address);
+        }
+    }
+
+    pub fn invalidate_account(&self, account_id: &str) {
+        let prefix = format!("{account_id}:");
+        if let Ok(mut g) = self.inner.shared.lock() {
+            g.cache.invalidate_account(account_id);
+            g.inflight.retain(|k| !k.starts_with(&prefix));
         }
     }
 }

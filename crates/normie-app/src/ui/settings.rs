@@ -27,6 +27,7 @@ pub enum SettingsTab {
     Splits,
     #[default]
     Appearance,
+    #[cfg(not(target_os = "ios"))]
     Mail,
     #[cfg(target_os = "macos")]
     General,
@@ -37,6 +38,7 @@ impl SettingsTab {
         Self::Accounts,
         Self::Splits,
         Self::Appearance,
+        #[cfg(not(target_os = "ios"))]
         Self::Mail,
         #[cfg(target_os = "macos")]
         Self::General,
@@ -47,6 +49,7 @@ impl SettingsTab {
             Self::Accounts => "Accounts",
             Self::Splits => "Splits",
             Self::Appearance => "Appearance",
+            #[cfg(not(target_os = "ios"))]
             Self::Mail => "Mail",
             #[cfg(target_os = "macos")]
             Self::General => "General",
@@ -58,6 +61,7 @@ impl SettingsTab {
             Self::Accounts => "settings-tab-accounts",
             Self::Splits => "settings-tab-splits",
             Self::Appearance => "settings-tab-appearance",
+            #[cfg(not(target_os = "ios"))]
             Self::Mail => "settings-tab-mail",
             #[cfg(target_os = "macos")]
             Self::General => "settings-tab-general",
@@ -82,7 +86,7 @@ pub fn view(
     let col_w = state.appearance.column_width_px();
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_pad = safe_bottom.max(cx.keyboard_inset());
-    let is_compact = cx.window_size().0 < 600.0;
+    let is_compact = crate::ui::inbox::is_compact_viewport(cx) || cx.window_size().0 < 600.0;
     let side_pad = if is_compact { 12.0 } else { 24.0 };
     let top_drag_h = if titlebar_inset > 0.0 {
         40.0_f32
@@ -151,6 +155,9 @@ pub fn view(
         .gap(if is_compact { 4.0 } else { 6.0 })
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
+    if is_compact {
+        tabs = tabs.scroll_x();
+    }
 
     for &tab in SettingsTab::ALL {
         let active = state.settings_tab == tab;
@@ -160,7 +167,7 @@ pub fn view(
             .label(tab.label())
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .px(if is_compact { 10.0 } else { 12.0 })
+            .px(12.0)
             .py(if is_compact { 10.0 } else { 6.0 })
             .center()
             .radius(6.0)
@@ -178,21 +185,19 @@ pub fn view(
                 palette.fg2
             }));
         if is_compact {
-            tab_el = tab_el.min_h(44.0);
+            tab_el = tab_el.min_h(44.0).min_w(44.0);
         }
         tabs = tabs.child(tab_el);
     }
 
+    let styles = SettingsStyles {
+        heading: heading_style,
+        body: body_style,
+        label: label_style,
+        note: note_style,
+    };
     let body_content = match state.settings_tab {
-        SettingsTab::Appearance => appearance_tab(
-            state,
-            palette,
-            system_dark,
-            heading_style,
-            body_style,
-            label_style,
-            note_style,
-        ),
+        SettingsTab::Appearance => appearance_tab(state, is_compact, palette, system_dark, styles),
         SettingsTab::Accounts => accounts_tab(
             state,
             is_compact,
@@ -204,12 +209,14 @@ pub fn view(
         ),
         SettingsTab::Splits => splits_tab(
             state,
+            is_compact,
             palette,
             heading_style,
             body_style,
             label_style,
             note_style,
         ),
+        #[cfg(not(target_os = "ios"))]
         SettingsTab::Mail => mail_tab(
             state,
             palette,
@@ -351,49 +358,75 @@ fn accounts_tab(
             let actions = if confirming {
                 let id_cancel = acct_id.clone();
                 let id_confirm = acct_id.clone();
-                row()
-                    .gap(8.0)
-                    .center_y()
+                let cancel_btn = action_pill(
+                    format!("settings-account-remove-cancel-{id_cancel}"),
+                    "Cancel",
+                    format!("Cancel removing {}", acct.email),
+                    true,
+                    palette,
+                    note_style,
+                    |app| {
+                        app.removing_account_id = None;
+                    },
+                )
+                .min_h(if is_compact { 44.0 } else { 0.0 })
+                .min_w(if is_compact { 44.0 } else { 0.0 });
+                let confirm_btn = el()
+                    .key(format!("settings-account-remove-confirm-{id_confirm}"))
+                    .role("button")
+                    .label(format!("Remove {} forever", acct.email))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .min_h(if is_compact { 44.0 } else { 0.0 })
+                    .min_w(if is_compact { 44.0 } else { 0.0 })
+                    .px(10.0)
+                    .py(if is_compact { 10.0 } else { 5.0 })
+                    .center()
+                    .radius(6.0)
+                    .fill(palette.ansi[1])
+                    .on_press(move |app: &mut NormieApp| {
+                        app.remove_account(&id_confirm);
+                    })
                     .child(
-                        text("Its mail on this device is deleted; the server keeps it.")
+                        text("Remove forever")
                             .font(note_style)
-                            .color(palette.fg2)
-                            .wrap(),
-                    )
-                    .child(action_pill(
-                        format!("settings-account-remove-cancel-{id_cancel}"),
-                        "Cancel",
-                        format!("Cancel removing {}", acct.email),
-                        true,
-                        palette,
-                        note_style,
-                        |app| {
-                            app.removing_account_id = None;
-                        },
-                    ))
-                    .child(
-                        el().key(format!("settings-account-remove-confirm-{id_confirm}"))
-                            .role("button")
-                            .label(format!("Remove {} forever", acct.email))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .min_h(if is_compact { 44.0 } else { 0.0 })
-                            .px(10.0)
-                            .py(if is_compact { 10.0 } else { 5.0 })
-                            .center()
-                            .radius(6.0)
-                            .fill(palette.ansi[1])
-                            .on_press(move |app: &mut NormieApp| {
-                                app.remove_account(&id_confirm);
-                            })
-                            .child(
-                                text("Remove forever")
-                                    .font(note_style)
-                                    .color(palette.accent_fg),
-                            ),
-                    )
+                            .color(palette.accent_fg),
+                    );
+                if is_compact {
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text("Its mail on this device is deleted; the server keeps it.")
+                                .font(note_style)
+                                .color(palette.fg2)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(cancel_btn)
+                                .child(confirm_btn),
+                        )
+                } else {
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("Its mail on this device is deleted; the server keeps it.")
+                                .font(note_style)
+                                .color(palette.fg2)
+                                .wrap(),
+                        )
+                        .child(cancel_btn)
+                        .child(confirm_btn)
+                }
             } else {
                 let mut row_actions = row().gap(6.0).center_y();
+                if is_compact {
+                    row_actions = row_actions.flex_wrap();
+                }
                 if acct.status == AccountStatus::NeedsSignIn {
                     let id_reauth = acct_id.clone();
                     row_actions = row_actions.child(
@@ -403,6 +436,7 @@ fn accounts_tab(
                             .focusable(true)
                             .cursor(Cursor::Pointer)
                             .min_h(if is_compact { 44.0 } else { 0.0 })
+                            .min_w(if is_compact { 44.0 } else { 0.0 })
                             .px(10.0)
                             .py(if is_compact { 10.0 } else { 5.0 })
                             .center()
@@ -417,18 +451,20 @@ fn accounts_tab(
                 }
                 let id_idents = acct_id.clone();
                 row_actions = row_actions.child(
-                    action_pill(
+                    action_pill_tx(
                         format!("account-identities-btn-{id_idents}"),
                         "Identities…",
                         format!("Identities for {}", acct.email),
                         true,
                         palette,
                         note_style,
-                        move |app| {
+                        move |app, tx| {
                             app.open_identity_editor(&id_idents);
+                            tx.scroll_to_bottom_instant("settings-scroll");
                         },
                     )
-                    .min_h(if is_compact { 44.0 } else { 0.0 }),
+                    .min_h(if is_compact { 44.0 } else { 0.0 })
+                    .min_w(if is_compact { 44.0 } else { 0.0 }),
                 );
                 let id_rem = acct_id.clone();
                 row_actions.child(
@@ -443,7 +479,8 @@ fn accounts_tab(
                             app.removing_account_id = Some(id_rem.clone());
                         },
                     )
-                    .min_h(if is_compact { 44.0 } else { 0.0 }),
+                    .min_h(if is_compact { 44.0 } else { 0.0 })
+                    .min_w(if is_compact { 44.0 } else { 0.0 }),
                 )
             };
 
@@ -541,6 +578,7 @@ fn accounts_tab(
     if let Some(ed) = &state.identity_editor {
         root = root.child(identity_editor_panel(
             ed,
+            is_compact,
             palette,
             heading_style,
             body_style,
@@ -551,6 +589,7 @@ fn accounts_tab(
     root
 }
 
+#[cfg(not(target_os = "ios"))]
 fn mail_tab(
     state: &NormieApp,
     palette: &ThemePalette,
@@ -857,12 +896,14 @@ fn mail_tab(
 
 fn identity_editor_panel(
     ed: &crate::app::IdentityEditorState,
+    is_compact: bool,
     palette: &ThemePalette,
     heading_style: TextStyle,
     body_style: TextStyle,
     label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
+    let min_touch = if is_compact { 44.0 } else { 0.0 };
     let mut editor = col()
         .key("identity-editor")
         .w_full()
@@ -877,7 +918,8 @@ fn identity_editor_panel(
                 .child(
                     text(format!("Identities for {}", ed.account_email))
                         .font(heading_style)
-                        .color(palette.fg),
+                        .color(palette.fg)
+                        .wrap(),
                 )
                 .child(
                     text("The first Identity is the default for new mail. The server must allow sending as each address.")
@@ -904,8 +946,11 @@ fn identity_editor_panel(
             } else {
                 Cursor::Pointer
             })
-            .px(8.0)
-            .py(5.0)
+            .min_h(min_touch)
+            .min_w(min_touch)
+            .px(if is_compact { 10.0 } else { 8.0 })
+            .py(if is_compact { 10.0 } else { 5.0 })
+            .center()
             .radius(5.0)
             .fill(if is_default {
                 palette.sel
@@ -935,12 +980,12 @@ fn identity_editor_panel(
                     }),
             );
 
-        let name_input = text_input(&row_edit.name, body_style)
+        let mut name_input = text_input(&row_edit.name, body_style)
             .key(format!("identity-name-{idx}"))
             .label("Identity display name")
-            .w(180.0)
+            .min_h(min_touch)
             .px(10.0)
-            .py(6.0)
+            .py(if is_compact { 10.0 } else { 6.0 })
             .radius(6.0)
             .fill(palette.well)
             .border(1.0, palette.line2)
@@ -956,13 +1001,18 @@ fn identity_editor_panel(
                     .rows[idx]
                     .name
             });
+        if is_compact {
+            name_input = name_input.w_full();
+        } else {
+            name_input = name_input.w(180.0);
+        }
 
-        let address_input = text_input(&row_edit.address, body_style)
+        let mut address_input = text_input(&row_edit.address, body_style)
             .key(format!("identity-address-{idx}"))
             .label("Identity email address")
-            .grow(1.0)
+            .min_h(min_touch)
             .px(10.0)
-            .py(6.0)
+            .py(if is_compact { 10.0 } else { 6.0 })
             .radius(6.0)
             .fill(palette.well)
             .border(1.0, palette.line2)
@@ -978,6 +1028,11 @@ fn identity_editor_panel(
                     .rows[idx]
                     .address
             });
+        if is_compact {
+            address_input = address_input.w_full();
+        } else {
+            address_input = address_input.grow(1.0);
+        }
 
         let remove_btn = action_pill(
             format!("identity-remove-{idx}"),
@@ -991,9 +1046,26 @@ fn identity_editor_panel(
                     ed.remove_row(idx);
                 }
             },
-        );
+        )
+        .min_h(min_touch)
+        .min_w(min_touch);
 
-        editor = editor.child(
+        let row_el = if is_compact {
+            col()
+                .key(format!("identity-row-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(default_btn)
+                        .child(remove_btn),
+                )
+                .child(name_input)
+                .child(address_input)
+        } else {
             row()
                 .key(format!("identity-row-{idx}"))
                 .w_full()
@@ -1002,30 +1074,38 @@ fn identity_editor_panel(
                 .child(default_btn)
                 .child(name_input)
                 .child(address_input)
-                .child(remove_btn),
-        );
+                .child(remove_btn)
+        };
+        editor = editor.child(row_el);
     }
 
-    editor = editor.child(row().w_full().child(action_pill(
-        "identity-add-btn".to_string(),
-        "+ Add Identity",
-        "Add Identity".to_string(),
-        true,
-        palette,
-        label_style,
-        |app| {
-            if let Some(ed) = app.identity_editor.as_mut() {
-                ed.add_row();
-            }
-        },
-    )));
+    editor = editor.child(
+        row().w_full().child(
+            action_pill(
+                "identity-add-btn".to_string(),
+                "+ Add Identity",
+                "Add Identity".to_string(),
+                true,
+                palette,
+                label_style,
+                |app| {
+                    if let Some(ed) = app.identity_editor.as_mut() {
+                        ed.add_row();
+                    }
+                },
+            )
+            .min_h(min_touch)
+            .min_w(min_touch),
+        ),
+    );
 
     if let Some(ref err) = ed.error {
         editor = editor.child(
             text(err)
                 .key("identity-editor-error")
                 .font(note_style)
-                .color(palette.ansi[1]),
+                .color(palette.ansi[1])
+                .wrap(),
         );
     }
 
@@ -1034,25 +1114,32 @@ fn identity_editor_panel(
             .w_full()
             .justify_end()
             .gap(8.0)
-            .child(action_pill(
-                "identity-cancel-btn".to_string(),
-                "Cancel",
-                "Cancel editing Identities".to_string(),
-                true,
-                palette,
-                label_style,
-                |app| {
-                    app.identity_editor = None;
-                },
-            ))
+            .child(
+                action_pill(
+                    "identity-cancel-btn".to_string(),
+                    "Cancel",
+                    "Cancel editing Identities".to_string(),
+                    true,
+                    palette,
+                    label_style,
+                    |app| {
+                        app.identity_editor = None;
+                    },
+                )
+                .min_h(min_touch)
+                .min_w(min_touch),
+            )
             .child(
                 el().key("identity-save-btn")
                     .role("button")
                     .label("Save Identities")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
+                    .min_h(min_touch)
+                    .min_w(min_touch)
                     .px(14.0)
-                    .py(6.0)
+                    .py(if is_compact { 10.0 } else { 6.0 })
+                    .center()
                     .radius(6.0)
                     .fill(palette.accent)
                     .on_press(|app: &mut NormieApp| {
@@ -1087,7 +1174,8 @@ fn general_tab(
             },
         ));
     }
-    login_controls = login_controls.child(switch_control(
+    login_controls = login_controls.child(switch_control_sized(
+        false,
         "settings-launch-at-login",
         "Launch at login",
         state.login_item_status.is_enabled(),
@@ -1268,6 +1356,36 @@ fn action_pill(
     )
 }
 
+fn field_input_sized(
+    is_compact: bool,
+    key: &'static str,
+    edit: &TextEdit,
+    placeholder: &'static str,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    selector: fn(&mut NormieApp) -> &mut TextEdit,
+) -> El {
+    let mut inp = text_input(edit, body_style)
+        .key(key)
+        .label(placeholder)
+        .w_full()
+        .px(10.0)
+        .py(if is_compact { 10.0 } else { 7.0 })
+        .radius(6.0)
+        .fill(palette.well)
+        .border(1.0, palette.line2)
+        .color(palette.fg)
+        .placeholder(placeholder, palette.fg3)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit(selector);
+    if is_compact {
+        inp = inp.min_h(44.0);
+    }
+    inp
+}
+
+#[cfg(not(target_os = "ios"))]
 fn field_input(
     key: &'static str,
     edit: &TextEdit,
@@ -1276,30 +1394,19 @@ fn field_input(
     body_style: TextStyle,
     selector: fn(&mut NormieApp) -> &mut TextEdit,
 ) -> El {
-    text_input(edit, body_style)
-        .key(key)
-        .label(placeholder)
-        .w_full()
-        .px(10.0)
-        .py(7.0)
-        .radius(6.0)
-        .fill(palette.well)
-        .border(1.0, palette.line2)
-        .color(palette.fg)
-        .placeholder(placeholder, palette.fg3)
-        .caret(palette.accent, palette.sel)
-        .single_line()
-        .on_edit(selector)
+    field_input_sized(false, key, edit, placeholder, palette, body_style, selector)
 }
 
 fn splits_tab(
     state: &NormieApp,
+    is_compact: bool,
     palette: &ThemePalette,
     heading_style: TextStyle,
     body_style: TextStyle,
     label_style: TextStyle,
     note_style: TextStyle,
 ) -> El {
+    let min_touch = if is_compact { 44.0 } else { 0.0 };
     let mut list_col = col().key("settings-splits-list").w_full().gap(8.0).child(
         row()
             .w_full()
@@ -1319,18 +1426,23 @@ fn splits_tab(
                             .wrap(),
                     ),
             )
-            .child(action_pill_tx(
-                "split-new-btn".to_string(),
-                "+ New Split",
-                "New Split".to_string(),
-                true,
-                palette,
-                label_style,
-                |app, tx| {
-                    app.split_editor.reset();
-                    tx.scroll_to_bottom_instant("settings-scroll");
-                },
-            )),
+            .child(
+                action_pill_tx(
+                    "split-new-btn".to_string(),
+                    "+ New Split",
+                    "New Split".to_string(),
+                    true,
+                    palette,
+                    label_style,
+                    |app, tx| {
+                        app.split_editor.reset();
+                        tx.scroll_to_bottom_instant("settings-scroll");
+                    },
+                )
+                .min_h(min_touch)
+                .min_w(min_touch)
+                .center(),
+            ),
     );
 
     let min_movable = usize::from(state.split_entries.first().is_some_and(|e| e.id == "inbox"));
@@ -1355,12 +1467,144 @@ fn splits_tab(
             meta.push_str(" · Notify");
         }
 
+        let id_notify = id.clone();
         let id_up = id.clone();
         let id_down = id.clone();
         let entry_edit = entry.clone();
         let id_del = id.clone();
 
-        list_col = list_col.child(
+        let notify_toggle = switch_control_sized(
+            is_compact,
+            format!("split-notify-{id}"),
+            format!("Notify on new mail in {display_name}"),
+            notify_on,
+            palette,
+            move |app, _tx| {
+                app.toggle_split_notify(&id_notify);
+            },
+        );
+
+        let info_col = col()
+            .gap(2.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(display_name.clone())
+                    .font(label_style)
+                    .color(palette.fg)
+                    .wrap(),
+            )
+            .child(text(meta).font(note_style).color(palette.fg3).wrap());
+
+        let up_btn = action_pill(
+            format!("split-up-{id}"),
+            "↑",
+            format!("Move {display_name} up"),
+            can_up,
+            palette,
+            note_style,
+            move |app| {
+                app.move_split(&id_up, -1);
+            },
+        )
+        .min_h(min_touch)
+        .min_w(min_touch)
+        .center();
+        let down_btn = action_pill(
+            format!("split-down-{id}"),
+            "↓",
+            format!("Move {display_name} down"),
+            can_down,
+            palette,
+            note_style,
+            move |app| {
+                app.move_split(&id_down, 1);
+            },
+        )
+        .min_h(min_touch)
+        .min_w(min_touch)
+        .center();
+        let edit_btn = action_pill_tx(
+            format!("split-edit-{id}"),
+            "Edit",
+            format!("Edit {display_name}"),
+            true,
+            palette,
+            note_style,
+            move |app, tx| {
+                app.split_editor.load_entry(&entry_edit);
+                tx.scroll_to_bottom_instant("settings-scroll");
+            },
+        )
+        .min_h(min_touch)
+        .min_w(min_touch)
+        .center();
+        let del_btn = action_pill(
+            format!("split-delete-{id}"),
+            "Delete",
+            format!("Delete {display_name}"),
+            can_delete,
+            palette,
+            note_style,
+            move |app| {
+                if app.split_editor.editing_id.as_deref() == Some(id_del.as_str()) {
+                    app.split_editor.reset();
+                }
+                app.delete_split(&id_del);
+            },
+        )
+        .min_h(min_touch)
+        .min_w(min_touch)
+        .center();
+
+        let card_el = if is_compact {
+            col()
+                .key(format!("split-row-{id}"))
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(10.0)
+                .radius(8.0)
+                .fill(if is_editing {
+                    palette.sel
+                } else {
+                    palette.paper
+                })
+                .border(
+                    1.0,
+                    if is_editing {
+                        palette.accent
+                    } else {
+                        palette.line
+                    },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .justify_between()
+                        .child(info_col)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(text("Notify").font(note_style).color(palette.fg3))
+                                .child(notify_toggle),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(6.0)
+                        .center_y()
+                        .child(up_btn)
+                        .child(down_btn)
+                        .child(edit_btn)
+                        .child(del_btn),
+                )
+        } else {
             row()
                 .key(format!("split-row-{id}"))
                 .w_full()
@@ -1383,72 +1627,19 @@ fn splits_tab(
                         palette.line
                     },
                 )
-                .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(display_name.clone())
-                                .font(label_style)
-                                .color(palette.fg),
-                        )
-                        .child(text(meta).font(note_style).color(palette.fg3)),
-                )
+                .child(info_col)
                 .child(
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(action_pill(
-                            format!("split-up-{id}"),
-                            "↑",
-                            format!("Move {display_name} up"),
-                            can_up,
-                            palette,
-                            note_style,
-                            move |app| {
-                                app.move_split(&id_up, -1);
-                            },
-                        ))
-                        .child(action_pill(
-                            format!("split-down-{id}"),
-                            "↓",
-                            format!("Move {display_name} down"),
-                            can_down,
-                            palette,
-                            note_style,
-                            move |app| {
-                                app.move_split(&id_down, 1);
-                            },
-                        ))
-                        .child(action_pill_tx(
-                            format!("split-edit-{id}"),
-                            "Edit",
-                            format!("Edit {display_name}"),
-                            true,
-                            palette,
-                            note_style,
-                            move |app, tx| {
-                                app.split_editor.load_entry(&entry_edit);
-                                tx.scroll_to_bottom_instant("settings-scroll");
-                            },
-                        ))
-                        .child(action_pill(
-                            format!("split-delete-{id}"),
-                            "Delete",
-                            format!("Delete {display_name}"),
-                            can_delete,
-                            palette,
-                            note_style,
-                            move |app| {
-                                if app.split_editor.editing_id.as_deref() == Some(id_del.as_str()) {
-                                    app.split_editor.reset();
-                                }
-                                app.delete_split(&id_del);
-                            },
-                        )),
-                ),
-        );
+                        .child(notify_toggle)
+                        .child(up_btn)
+                        .child(down_btn)
+                        .child(edit_btn)
+                        .child(del_btn),
+                )
+        };
+        list_col = list_col.child(card_el);
     }
 
     list_col = list_col.child(
@@ -1469,7 +1660,8 @@ fn splits_tab(
                     .child(
                         text("Built-in · Snoozed Threads (always last)")
                             .font(note_style)
-                            .color(palette.fg3),
+                            .color(palette.fg3)
+                            .wrap(),
                     ),
             ),
     );
@@ -1497,7 +1689,8 @@ fn splits_tab(
             col()
                 .gap(4.0)
                 .child(text("Name").font(note_style).color(palette.fg2))
-                .child(field_input(
+                .child(field_input_sized(
+                    is_compact,
                     "split-form-name",
                     &ed.name,
                     "Work, Clients, Travel…",
@@ -1515,9 +1708,11 @@ fn splits_tab(
                     .child(
                         text("From (sender addresses or @domains, comma-separated)")
                             .font(note_style)
-                            .color(palette.fg2),
+                            .color(palette.fg2)
+                            .wrap(),
                     )
-                    .child(field_input(
+                    .child(field_input_sized(
+                        is_compact,
                         "split-form-from",
                         &ed.from,
                         "@acme.com, boss@elsewhere.com",
@@ -1532,9 +1727,11 @@ fn splits_tab(
                     .child(
                         text("Label (Label names, comma-separated)")
                             .font(note_style)
-                            .color(palette.fg2),
+                            .color(palette.fg2)
+                            .wrap(),
                     )
-                    .child(field_input(
+                    .child(field_input_sized(
+                        is_compact,
                         "split-form-label",
                         &ed.label,
                         "Receipts, Travel",
@@ -1559,6 +1756,9 @@ fn splits_tab(
                         app.split_editor.account = None;
                     },
                 )
+                .min_h(min_touch)
+                .min_w(min_touch)
+                .center()
                 .fill(if any_acct { palette.sel } else { palette.well }),
             );
 
@@ -1579,6 +1779,9 @@ fn splits_tab(
                             app.split_editor.account = Some(acct_id.clone());
                         },
                     )
+                    .min_h(min_touch)
+                    .min_w(min_touch)
+                    .center()
                     .fill(if selected { palette.sel } else { palette.well }),
                 );
             }
@@ -1591,10 +1794,12 @@ fn splits_tab(
         }
 
         form = form
-            .child(setting_row(
+            .child(setting_row_responsive(
+                is_compact,
                 "Newsletter",
                 None,
-                segmented(
+                segmented_responsive(
+                    is_compact,
                     "split-form-newsletter",
                     palette,
                     [
@@ -1612,10 +1817,12 @@ fn splits_tab(
                 body_style,
                 note_style,
             ))
-            .child(setting_row(
+            .child(setting_row_responsive(
+                is_compact,
                 "VIP",
                 None,
-                segmented(
+                segmented_responsive(
+                    is_compact,
                     "split-form-vip",
                     palette,
                     [
@@ -1642,10 +1849,12 @@ fn splits_tab(
         );
     }
 
-    form = form.child(setting_row(
+    form = form.child(setting_switch_row(
+        is_compact,
         "Notify on new mail",
         None,
-        switch_control(
+        switch_control_sized(
+            is_compact,
             "split-form-notify",
             "Notify on new mail",
             ed.notify,
@@ -1680,8 +1889,11 @@ fn splits_tab(
             .label(save_label)
             .focusable(true)
             .cursor(Cursor::Pointer)
+            .min_h(min_touch)
+            .min_w(min_touch)
             .px(14.0)
-            .py(7.0)
+            .py(if is_compact { 10.0 } else { 7.0 })
+            .center()
             .radius(6.0)
             .fill(palette.accent)
             .on_press(|app: &mut NormieApp, tx: &mut Tx| {
@@ -1703,17 +1915,22 @@ fn splits_tab(
             .child(text(save_label).font(label_style).color(palette.accent_fg)),
     );
     if ed.editing_id.is_some() {
-        form_actions = form_actions.child(action_pill(
-            "split-form-cancel".to_string(),
-            "Cancel",
-            "Cancel editing Split".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                app.split_editor.reset();
-            },
-        ));
+        form_actions = form_actions.child(
+            action_pill(
+                "split-form-cancel".to_string(),
+                "Cancel",
+                "Cancel editing Split".to_string(),
+                true,
+                palette,
+                label_style,
+                |app| {
+                    app.split_editor.reset();
+                },
+            )
+            .min_h(min_touch)
+            .min_w(min_touch)
+            .center(),
+        );
     }
     form = form.child(form_actions);
 
@@ -1732,22 +1949,34 @@ fn splits_tab(
     root
 }
 
+#[derive(Clone, Copy)]
+struct SettingsStyles {
+    heading: TextStyle,
+    body: TextStyle,
+    label: TextStyle,
+    note: TextStyle,
+}
+
 fn appearance_tab(
     state: &NormieApp,
+    is_compact: bool,
     palette: &ThemePalette,
     system_dark: bool,
-    heading_style: TextStyle,
-    body_style: TextStyle,
-    label_style: TextStyle,
-    note_style: TextStyle,
+    styles: SettingsStyles,
 ) -> El {
+    let heading_style = styles.heading;
+    let body_style = styles.body;
+    let label_style = styles.label;
+    let note_style = styles.note;
     let a = &state.appearance;
 
     // 1. Text and layout section
-    let family_row = setting_row(
+    let family_row = setting_row_responsive(
+        is_compact,
         "Typeface",
         None,
-        segmented(
+        segmented_responsive(
+            is_compact,
             "settings-family",
             palette,
             [
@@ -1784,10 +2013,12 @@ fn appearance_tab(
         })
         .collect();
 
-    let font_row = setting_row(
+    let font_row = setting_row_responsive(
+        is_compact,
         "Font",
         None,
-        segmented(
+        segmented_responsive(
+            is_compact,
             "settings-font",
             palette,
             font_options,
@@ -1804,19 +2035,22 @@ fn appearance_tab(
         note_style,
     );
 
-    let size_row = setting_row(
+    let size_row = setting_row_responsive(
+        is_compact,
         "Text size",
         None,
-        size_segmented(a.size, palette),
+        size_segmented(a.size, is_compact, palette),
         palette,
         body_style,
         note_style,
     );
 
-    let density_row = setting_row(
+    let density_row = setting_row_responsive(
+        is_compact,
         "Row height",
         None,
-        segmented(
+        segmented_responsive(
+            is_compact,
             "settings-density",
             palette,
             [
@@ -1841,34 +2075,38 @@ fn appearance_tab(
         note_style,
     );
 
-    let width_row = setting_row(
-        "Column width",
-        None,
-        segmented(
-            "settings-width",
+    let width_row = (!is_compact).then(|| {
+        setting_row(
+            "Column width",
+            None,
+            segmented(
+                "settings-width",
+                palette,
+                [
+                    ("settings-width-narrow", "Narrow", ColumnWidth::Narrow),
+                    ("settings-width-standard", "Standard", ColumnWidth::Standard),
+                    ("settings-width-wide", "Wide", ColumnWidth::Wide),
+                ],
+                a.width,
+                label_style,
+                |app, tx, next_width| {
+                    let mut next = app.appearance.clone();
+                    next.width = next_width;
+                    app.set_appearance(next, Some(tx));
+                },
+            ),
             palette,
-            [
-                ("settings-width-narrow", "Narrow", ColumnWidth::Narrow),
-                ("settings-width-standard", "Standard", ColumnWidth::Standard),
-                ("settings-width-wide", "Wide", ColumnWidth::Wide),
-            ],
-            a.width,
-            label_style,
-            |app, tx, next_width| {
-                let mut next = app.appearance.clone();
-                next.width = next_width;
-                app.set_appearance(next, Some(tx));
-            },
-        ),
-        palette,
-        body_style,
-        note_style,
-    );
+            body_style,
+            note_style,
+        )
+    });
 
-    let motion_row = setting_row(
+    let motion_row = setting_switch_row(
+        is_compact,
         "Reduce motion",
         Some("No sliding or fading, even when your system allows it."),
-        switch_control(
+        switch_control_sized(
+            is_compact,
             "settings-reduce-motion",
             "Reduce motion",
             a.reduce_motion,
@@ -1884,7 +2122,7 @@ fn appearance_tab(
         note_style,
     );
 
-    let look_section = col()
+    let mut look_section = col()
         .key("settings-section-look")
         .w_full()
         .gap(12.0)
@@ -1896,15 +2134,19 @@ fn appearance_tab(
         .child(family_row)
         .child(font_row)
         .child(size_row)
-        .child(density_row)
-        .child(width_row)
-        .child(motion_row);
+        .child(density_row);
+    if let Some(width_row) = width_row {
+        look_section = look_section.child(width_row);
+    }
+    look_section = look_section.child(motion_row);
 
     // 2. Theme section: 3-way Color Mode + diagonal split Theme picker grid
-    let mode_row = setting_row(
+    let mode_row = setting_row_responsive(
+        is_compact,
         "Color mode",
         Some("Light, dark, or match your system."),
-        segmented(
+        segmented_responsive(
+            is_compact,
             "settings-color-mode",
             palette,
             [
@@ -1960,12 +2202,16 @@ fn appearance_tab(
         .gap(14.0)
         .child(text("Theme").font(heading_style).color(palette.fg))
         .child(mode_row)
-        .child(grid)
-        .child(
+        .child(grid);
+
+    if !cfg!(target_os = "ios") {
+        theme_section = theme_section.child(
             text("More themes: put VS Code themes in the themes directory in Normie's data directory.")
                 .font(note_style)
-                .color(palette.fg3),
+                .color(palette.fg3)
+                .wrap(),
         );
+    }
 
     if !state.theme_list.problems.is_empty() {
         theme_section = theme_section.child(
@@ -1974,15 +2220,24 @@ fn appearance_tab(
                 state.theme_list.problems.join("; ")
             ))
             .font(note_style)
-            .color(palette.ansi[1]),
+            .color(palette.ansi[1])
+            .wrap(),
         );
     }
 
-    col()
-        .w_full()
-        .gap(28.0)
-        .child(look_section)
-        .child(theme_section)
+    if is_compact {
+        col()
+            .w_full()
+            .gap(28.0)
+            .child(theme_section)
+            .child(look_section)
+    } else {
+        col()
+            .w_full()
+            .gap(28.0)
+            .child(look_section)
+            .child(theme_section)
+    }
 }
 
 fn handle_theme_grid_key(
@@ -2015,7 +2270,8 @@ fn handle_theme_grid_key(
     false
 }
 
-fn setting_row(
+fn setting_row_responsive(
+    is_compact: bool,
     label: &str,
     note: Option<&str>,
     control: El,
@@ -2025,21 +2281,65 @@ fn setting_row(
 ) -> El {
     let mut left = col()
         .gap(2.0)
-        .child(text(label).font(body_style).color(palette.fg));
+        .child(text(label).font(body_style).color(palette.fg).wrap());
     if let Some(n) = note {
-        left = left.child(text(n).font(note_style).color(palette.fg3));
+        left = left.child(text(n).font(note_style).color(palette.fg3).wrap());
+    }
+    if is_compact {
+        col().w_full().gap(8.0).child(left).child(control)
+    } else {
+        row()
+            .w_full()
+            .min_h(32.0)
+            .gap(16.0)
+            .center_y()
+            .justify_between()
+            .child(left)
+            .child(control)
+    }
+}
+
+fn setting_switch_row(
+    is_compact: bool,
+    label: &str,
+    note: Option<&str>,
+    control: El,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    let mut left = col()
+        .gap(2.0)
+        .child(text(label).font(body_style).color(palette.fg).wrap());
+    if let Some(n) = note {
+        left = left.child(text(n).font(note_style).color(palette.fg3).wrap());
+    }
+    if is_compact {
+        left = left.grow(1.0).min_w(0.0);
     }
     row()
         .w_full()
-        .min_h(32.0)
-        .gap(16.0)
+        .min_h(if is_compact { 44.0 } else { 32.0 })
+        .gap(if is_compact { 12.0 } else { 16.0 })
         .center_y()
         .justify_between()
         .child(left)
         .child(control)
 }
 
-fn segmented<T: Copy + PartialEq + 'static>(
+fn setting_row(
+    label: &str,
+    note: Option<&str>,
+    control: El,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    note_style: TextStyle,
+) -> El {
+    setting_row_responsive(false, label, note, control, palette, body_style, note_style)
+}
+
+fn segmented_responsive<T: Copy + PartialEq + 'static>(
+    is_compact: bool,
     key: &'static str,
     palette: &ThemePalette,
     options: impl IntoIterator<Item = (&'static str, &'static str, T)>,
@@ -2051,59 +2351,80 @@ fn segmented<T: Copy + PartialEq + 'static>(
         .key(key)
         .role("radiogroup")
         .padding(3.0)
-        .gap(2.0)
+        .gap(if is_compact { 4.0 } else { 2.0 })
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.line);
+    if is_compact {
+        container = container.w_full().flex_wrap();
+    }
 
     for (item_key, label, value) in options {
         let selected = value == current;
         let cb = on_pick.clone();
-        container = container.child(
-            el().key(item_key)
-                .role("radio")
-                .label(label)
-                .checked(selected)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(if selected {
-                    palette.paper
+        let mut item = el()
+            .key(item_key)
+            .role("radio")
+            .label(label)
+            .checked(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(if is_compact { 12.0 } else { 10.0 })
+            .py(if is_compact { 10.0 } else { 4.0 })
+            .center()
+            .radius(6.0)
+            .fill(if selected {
+                palette.paper
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if selected {
+                    palette.line2
                 } else {
                     Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if selected {
-                        palette.line2
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
-                    cb(app, tx, value);
-                })
-                .child(text(label).font(label_style).color(if selected {
-                    palette.fg
-                } else {
-                    palette.fg2
-                })),
-        );
+                },
+            )
+            .on_press(move |app: &mut NormieApp, tx: &mut Tx| {
+                cb(app, tx, value);
+            })
+            .child(text(label).font(label_style).color(if selected {
+                palette.fg
+            } else {
+                palette.fg2
+            }));
+        if is_compact {
+            item = item.min_h(44.0).min_w(44.0);
+        }
+        container = container.child(item);
     }
     container
 }
 
-fn size_segmented(current: u16, palette: &ThemePalette) -> El {
+fn segmented<T: Copy + PartialEq + 'static>(
+    key: &'static str,
+    palette: &ThemePalette,
+    options: impl IntoIterator<Item = (&'static str, &'static str, T)>,
+    current: T,
+    label_style: TextStyle,
+    on_pick: impl Fn(&mut NormieApp, &mut Tx, T) + Clone + 'static,
+) -> El {
+    segmented_responsive(false, key, palette, options, current, label_style, on_pick)
+}
+
+fn size_segmented(current: u16, is_compact: bool, palette: &ThemePalette) -> El {
     let mut container = row()
         .key("settings-size")
         .role("radiogroup")
         .padding(3.0)
-        .gap(2.0)
+        .gap(if is_compact { 4.0 } else { 2.0 })
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.line);
+    if is_compact {
+        container = container.w_full().flex_wrap();
+    }
 
     for size in Appearance::TEXT_SIZES {
         let selected = size == current;
@@ -2115,6 +2436,11 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
             _ => ("settings-size-16", "Largest"),
         };
         let glyph_style = TextStyle::new(f32::from(size), 500.0).family(Family::Sans);
+        let (w, h) = if is_compact {
+            (44.0, 44.0)
+        } else {
+            (28.0, 26.0)
+        };
         container = container.child(
             el().key(key)
                 .role("radio")
@@ -2122,8 +2448,8 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
                 .checked(selected)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .w(28.0)
-                .h(26.0)
+                .w(w)
+                .h(h)
                 .center()
                 .radius(6.0)
                 .fill(if selected {
@@ -2154,21 +2480,16 @@ fn size_segmented(current: u16, palette: &ThemePalette) -> El {
     container
 }
 
-fn switch_control(
-    key: &'static str,
-    label: &'static str,
+fn switch_control_sized(
+    is_compact: bool,
+    key: impl Into<String>,
+    label: impl Into<String>,
     checked: bool,
     palette: &ThemePalette,
     on_toggle: impl Fn(&mut NormieApp, &mut Tx) + 'static,
 ) -> El {
     let thumb_offset = if checked { 14.0 } else { 0.0 };
-    row()
-        .key(key)
-        .role("switch")
-        .label(label)
-        .checked(checked)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
+    let track = row()
         .w(34.0)
         .h(20.0)
         .padding(2.0)
@@ -2178,13 +2499,26 @@ fn switch_control(
         } else {
             palette.line2
         })
-        .on_press(on_toggle)
         .child(
             el().ml(thumb_offset)
                 .size(16.0, 16.0)
                 .radius(8.0)
                 .fill(palette.paper),
-        )
+        );
+    let mut ctrl = el()
+        .key(key.into())
+        .role("switch")
+        .label(label)
+        .checked(checked)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_toggle)
+        .child(track);
+    if is_compact {
+        ctrl = ctrl.min_w(44.0).min_h(44.0);
+    }
+    ctrl
 }
 
 fn theme_tile(
@@ -2233,6 +2567,7 @@ fn theme_tile(
         .key(tile_key)
         .role("option")
         .label(summary.name.clone())
+        .checked(is_selected)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w(168.0)
