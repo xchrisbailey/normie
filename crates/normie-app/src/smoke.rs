@@ -4299,6 +4299,15 @@ pub fn verify_mobile_send_later_and_reminder_smoke() -> Result<(), String> {
     }
     rt.try_click(&format!("search-result-{acct_id}-th-smoke-sent-rem"))
         .map_err(|e| format!("open sent thread search result: {e}"))?;
+    if let (Some((toast_rect, _)), Some((bar_rect, _))) = (
+        rt.presented("outbox-toast"),
+        rt.presented("reader-bottom-bar"),
+    ) && toast_rect[1] + toast_rect[3] > bar_rect[1]
+    {
+        return Err(format!(
+            "outbox-toast {toast_rect:?} overlaps reader-bottom-bar {bar_rect:?}"
+        ));
+    }
     rt.try_click("reader-more")
         .map_err(|e| format!("open Reader More on sent thread: {e}"))?;
     let (rem_rect, _) = rt
