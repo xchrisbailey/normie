@@ -18,6 +18,7 @@ pub use accounts::{
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
+pub use inbox::{PULL_REFRESH_THRESHOLD, PullRefreshState};
 pub use triage::{ReplayRequester, SyncRequester, UndoEntry};
 
 use crate::attachments::{
@@ -162,6 +163,7 @@ pub struct NormieApp {
     pub replay_requester: Option<ReplayRequester>,
     pub sync_requester: Option<SyncRequester>,
     pub mail_check: MailCheck,
+    pub pull_refresh: PullRefreshState,
     pub credential_store: Option<Arc<dyn CredentialStore>>,
     pub add_account: AddAccountState,
     pub removing_account_id: Option<AccountId>,
@@ -253,10 +255,11 @@ pub fn on_key(state: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn poll_app(state: &mut NormieApp, _t: f64, tx: &mut Tx) -> bool {
+    let pull_changed = state.poll_pull_refresh(tx);
     let outbox_changed = state.poll_outbox_clock(tx);
     let draft_changed = state.poll_draft_autosave(tx);
     let mail_check_changed = state.poll_mail_check(tx);
-    outbox_changed || draft_changed || mail_check_changed
+    pull_changed || outbox_changed || draft_changed || mail_check_changed
 }
 
 /// Top-level view builder passed to [`AppSpec`].
@@ -272,7 +275,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
         reader_ui::view(state, open, palette, titlebar_inset)
     } else {
         let mut inbox_el = inbox_ui::view(state, cx, palette);
-        if let Some(toast_el) = toasts::view(state, palette) {
+        if let Some(toast_el) = toasts::view(state, cx, palette) {
             inbox_el = inbox_el.child(toast_el);
         }
         inbox_el
@@ -402,6 +405,7 @@ impl NormieApp {
             replay_requester: None,
             sync_requester: None,
             mail_check: MailCheck::Idle,
+            pull_refresh: PullRefreshState::default(),
             credential_store: None,
             add_account: AddAccountState::default(),
             removing_account_id: None,
