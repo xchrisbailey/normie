@@ -112,6 +112,36 @@ void normie_ios_complete_gmail_oauth(
     const char *error_utf8
 );
 
+// Installs `UNUserNotificationCenter.delegate` before `application(_:didFinishLaunchingWithOptions:)`
+// returns so cold-launch notification taps are buffered until `normie_ios_create_view` installs `on_click`.
+void normie_ios_prepare_notifications(void);
+
+// Requests local notification + badge authorization on iOS.
+void normie_ios_request_notification_permission(void);
+
+// Returns `true` when fake-data mode was requested.
+bool normie_ios_is_fake_mode(void);
+
+// Opaque cancellation token for a single `BGAppRefreshTask` pass.
+typedef struct NormieIosBgCancelToken NormieIosBgCancelToken;
+
+// Creates a cancellation token for `normie_ios_bg_refresh_run`.
+NormieIosBgCancelToken *normie_ios_bg_refresh_cancel_new(void);
+
+// Signals cancellation from `BGAppRefreshTask.expirationHandler` (thread-safe, idempotent).
+void normie_ios_bg_refresh_cancel(const NormieIosBgCancelToken *token);
+
+// Frees a cancellation token created by `normie_ios_bg_refresh_cancel_new`.
+void normie_ios_bg_refresh_cancel_free(NormieIosBgCancelToken *token);
+
+// Runs one Inbox-first, header-only, cancellation-aware background refresh pass synchronously
+// on the calling worker thread. Returns `true` if completed without expiration/error.
+bool normie_ios_bg_refresh_run(const NormieIosBgCancelToken *token);
+
+// Simulator selftest helpers for notification tap deep-linking.
+bool normie_ios_selftest_tap_notification(const char *thread_key_utf8);
+bool normie_ios_selftest_tap_nth_notification(uintptr_t index);
+
 #ifdef __cplusplus
 }
 #endif

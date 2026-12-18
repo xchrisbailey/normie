@@ -169,6 +169,7 @@ impl NormieApp {
                 }
                 #[cfg(target_os = "macos")]
                 self.sync_tray();
+                self.sync_badge();
             }
         }
         let left_view = was_removed || !self.rows.iter().any(|r| r.key == row.key);

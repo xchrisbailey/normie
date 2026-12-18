@@ -16,27 +16,36 @@ use normie_app::reader::webview_ios::{
     register_webview_ops,
 };
 use normie_app::reader::{LinkDecision, USER_BRIDGE_JS, classify_navigation_url};
+use normie_app::shell::{
+    BadgeSink, NOTIFICATION_THREAD_KEY_INFO, NotificationSink, RuneBadgeSink, RuneNotificationSink,
+    notify_arrived_threads, unread_badge_count,
+};
 use normie_core::config::{ColorMode, load_settings_or_default};
-use normie_core::credentials::CredentialStore;
+use normie_core::credentials::{CredentialStore, CredentialStoreError};
 use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 use normie_core::paths::{PathError, PathInputs, resolve_db_path, resolve_user_data_dir_for};
 use normie_core::safe_storage::{AccountRecord, accounts_file_path};
+use normie_core::splits::{SplitAccount, load_splits_file};
 use normie_core::store::Store;
 use normie_sync::accounts::{AccountManager, AccountManagerError, AccountVerifier};
-use normie_sync::oauth::GoogleClientConfig;
+use normie_sync::imap_provider::ImapProvider;
+use normie_sync::oauth::{GoogleClientConfig, SignInRequiredCallback};
 use normie_sync::provider::{FakeMailProvider, MailProvider};
 use normie_sync::runtime::build_default_sync_runtime;
 use normie_sync::scheduler::{
     MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
 };
-use normie_sync::sync_engine::{AccountSyncStatus, SyncEngineConfig};
+use normie_sync::smtp::MailSendTransport;
+use normie_sync::sync_engine::{AccountSyncStatus, SyncEngine, SyncEngineConfig, SyncObserver};
 use rune::{App, AppHandle};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::watch;
 
 const BACKGROUND_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -48,6 +57,7 @@ type OauthPresentFn = unsafe extern "C" fn(*const std::ffi::c_char, *const std::
 #[cfg(target_os = "ios")]
 static OAUTH_PRESENT_HANDLER: Mutex<Option<OauthPresentFn>> = Mutex::new(None);
 static ACTIVE_CONTROLLER: Mutex<Option<Arc<IosSyncController>>> = Mutex::new(None);
+static PENDING_NOTIFICATION_TAPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// C callback signature registered by Swift to acquire/release a `UIApplication` background task
 /// during the 5-second Undo Send `Outbox` window.
@@ -367,6 +377,60 @@ impl IosSyncController {
             }
         });
     }
+
+    /// Deep-links a tapped notification's `Thread` straight to the Reader and wakes the UI.
+    pub fn handle_notification_tap(&self, thread_key: &str) {
+        let key = thread_key.to_string();
+        self.app_handle.open();
+        self.app_handle.update(move |app, tx| {
+            app.on_notification_clicked(&key, Some(tx));
+        });
+    }
+}
+
+/// Buffers a cold-launch notification tap arriving before [`bootstrap_app`] /
+/// [`normie_ios_create_view`] has initialized [`NormieApp`].
+pub fn queue_cold_notification_tap(thread_key: &str) {
+    let mut guard = PENDING_NOTIFICATION_TAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.push(thread_key.to_string());
+}
+
+fn route_notification_tap(thread_key: &str) {
+    if let Some(controller) = active_controller() {
+        controller.handle_notification_tap(thread_key);
+    } else {
+        queue_cold_notification_tap(thread_key);
+    }
+}
+
+fn install_notification_routing(handle: &AppHandle<NormieApp>) {
+    let queued: Vec<String> = {
+        let mut guard = PENDING_NOTIFICATION_TAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.drain(..).collect()
+    };
+    for key in queued {
+        handle.open();
+        handle.update(move |app, tx| {
+            app.on_notification_clicked(&key, Some(tx));
+        });
+    }
+    if rune_notify::available() {
+        let click_handle = handle.clone();
+        rune_notify::on_click(move |click| {
+            let Some(thread_key) = click.get(NOTIFICATION_THREAD_KEY_INFO) else {
+                return;
+            };
+            let key = thread_key.to_string();
+            click_handle.open();
+            click_handle.update(move |app, tx| {
+                app.on_notification_clicked(&key, Some(tx));
+            });
+        });
+    }
 }
 
 fn placeholder_init() -> NormieApp {
@@ -579,6 +643,7 @@ pub fn bootstrap_app_with_controller(
             normie.reload_keymap_from_path(&keymap_path);
             normie
         });
+        install_notification_routing(&controller.app_handle);
         return Ok((configured, controller));
     }
 
@@ -721,6 +786,7 @@ pub fn bootstrap_app_with_controller(
         normie
     });
 
+    install_notification_routing(&controller.app_handle);
     Ok((configured, controller))
 }
 
@@ -1135,4 +1201,446 @@ pub unsafe extern "C" fn normie_ios_complete_gmail_oauth(
     let err = unsafe { cstr_opt(error_utf8) }
         .unwrap_or_else(|| "Google sign-in did not complete.".to_string());
     controller.complete_gmail_oauth(Err(&err));
+}
+
+/// Configuration for [`run_background_refresh`].
+#[derive(Clone, Default)]
+pub struct BackgroundRefreshConfig {
+    pub user_data_dir: PathBuf,
+    pub cred_store: Option<Arc<dyn CredentialStore>>,
+    pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
+    pub google_client: Option<GoogleClientConfig>,
+    pub notification_sink: Option<Arc<dyn NotificationSink>>,
+    pub badge_sink: Option<Arc<dyn BadgeSink>>,
+    pub now_ms: Option<i64>,
+}
+
+impl BackgroundRefreshConfig {
+    pub fn new(user_data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            user_data_dir: user_data_dir.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_credential_store(mut self, cred_store: Arc<dyn CredentialStore>) -> Self {
+        self.cred_store = Some(cred_store);
+        self
+    }
+
+    pub fn with_sync_runtime(mut self, runtime: Arc<tokio::runtime::Runtime>) -> Self {
+        self.sync_runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_google_client(mut self, client: GoogleClientConfig) -> Self {
+        self.google_client = Some(client);
+        self
+    }
+
+    pub fn with_notification_sink(mut self, sink: Arc<dyn NotificationSink>) -> Self {
+        self.notification_sink = Some(sink);
+        self
+    }
+
+    pub fn with_badge_sink(mut self, sink: Arc<dyn BadgeSink>) -> Self {
+        self.badge_sink = Some(sink);
+        self
+    }
+
+    pub fn with_now_ms(mut self, now_ms: i64) -> Self {
+        self.now_ms = Some(now_ms);
+        self
+    }
+}
+
+/// Summary returned by [`run_background_refresh`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BackgroundRefreshOutcome {
+    pub accounts_synced: usize,
+    pub accounts_skipped_locked: usize,
+    pub new_mail: usize,
+    pub notifications_sent: usize,
+    pub badge_count: u32,
+    pub snoozes_woke: usize,
+    pub reminders_fired: usize,
+    pub outbox_sent: usize,
+    pub canceled: bool,
+}
+
+async fn wait_cancelled(cancel: &watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    let mut rx = cancel.clone();
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct BackgroundRefreshContext<'a> {
+    user_data_dir: &'a Path,
+    store: &'a Store,
+    mgr: &'a AccountManager,
+    sync_rt: &'a tokio::runtime::Runtime,
+    google_client: Option<GoogleClientConfig>,
+    notification_sink: &'a dyn NotificationSink,
+    badge_sink: &'a dyn BadgeSink,
+    now_ms: i64,
+}
+
+fn execute_background_refresh(
+    ctx: BackgroundRefreshContext<'_>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<BackgroundRefreshOutcome, IosBootstrapError> {
+    let BackgroundRefreshContext {
+        user_data_dir,
+        store,
+        mgr,
+        sync_rt,
+        google_client,
+        notification_sink,
+        badge_sink,
+        now_ms,
+    } = ctx;
+    let mut outcome = BackgroundRefreshOutcome::default();
+    let smtp_router = Arc::new(MapSmtpRouter::new());
+    let sign_in_cb: SignInRequiredCallback = {
+        let mgr_cb = mgr.clone();
+        Arc::new(move |acct_id, _detail| {
+            let _ = mgr_cb.mark_needs_sign_in(acct_id);
+        })
+    };
+
+    let records = mgr.list_records();
+    let mut all_arrived: Vec<String> = Vec::new();
+
+    for rec in &records {
+        if *cancel.borrow() {
+            outcome.canceled = true;
+            break;
+        }
+        let acct = rec.to_account();
+        if acct.status != AccountStatus::Connected || acct.kind == AccountKind::Fake {
+            continue;
+        }
+        let imap_cfg = match mgr.imap_config_for_record(
+            rec,
+            google_client.clone(),
+            Some(Arc::clone(&sign_in_cb)),
+        ) {
+            Ok(cfg) => cfg,
+            Err(AccountManagerError::Credential(CredentialStoreError::Denied)) => {
+                outcome.accounts_skipped_locked += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if let Ok(smtp_cfg) =
+            mgr.smtp_config_for_record(rec, google_client.clone(), Some(Arc::clone(&sign_in_cb)))
+        {
+            smtp_router.insert(rec.id.clone(), Arc::new(MailSendTransport::new(smtp_cfg)));
+        }
+
+        let mut eng_cfg = SyncEngineConfig::new(acct.id.clone(), acct.kind, acct.email.clone());
+        if !acct.identities.is_empty() {
+            eng_cfg.identities = acct.identities.into_iter().map(|i| i.address).collect();
+        }
+        let engine = SyncEngine::new(
+            eng_cfg,
+            Box::new(ImapProvider::new(imap_cfg)),
+            store.clone(),
+            SyncObserver::default(),
+        );
+        let delta_res = sync_rt.block_on(engine.sync_inbox_delta(cancel));
+        sync_rt.block_on(engine.close());
+        match delta_res {
+            Ok(delta) => {
+                if !delta.canceled {
+                    outcome.accounts_synced += 1;
+                }
+                outcome.new_mail += delta.new_mail;
+                all_arrived.extend(delta.arrived_threads);
+                if delta.canceled {
+                    outcome.canceled = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                // Transient errors or invalid_grant (handled by sign_in_cb) leave other accounts runnable.
+                if *cancel.borrow() {
+                    outcome.canceled = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !outcome.canceled && !*cancel.borrow() {
+        let sched = Scheduler::new(store.clone(), smtp_router, SchedulerConfig::default())
+            .with_sent_appender(Arc::new(mgr.clone()));
+        outcome.snoozes_woke = sched.run_due_snoozes(now_ms)?;
+        outcome.reminders_fired = sched.run_due_reminders(now_ms)?;
+        let outbox_res = sync_rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel) => None,
+                res = sched.run_due_outbox(now_ms) => Some(res),
+            }
+        });
+        match outbox_res {
+            Some(Ok((sent, _))) => outcome.outbox_sent = sent,
+            Some(Err(err)) => return Err(err.into()),
+            None => outcome.canceled = true,
+        }
+    }
+
+    let split_accounts: Vec<SplitAccount> = records
+        .iter()
+        .map(AccountRecord::to_account)
+        .map(|a| SplitAccount::from(&a))
+        .collect();
+    let parsed_splits = load_splits_file(&user_data_dir.join("splits.json"), &split_accounts);
+    let rows = store.unified_inbox(normie_app::app::INBOX_LIMIT)?;
+    let mut recent = HashMap::new();
+    outcome.notifications_sent = notify_arrived_threads(
+        store,
+        &parsed_splits.splits,
+        Some(&rows),
+        &all_arrived,
+        &mut recent,
+        now_ms,
+        notification_sink,
+    );
+    let badge = u32::try_from(unread_badge_count(&rows)).unwrap_or(u32::MAX);
+    outcome.badge_count = badge;
+    let _ = badge_sink.set_badge(badge);
+
+    store.flush()?;
+    Ok(outcome)
+}
+
+/// Runs an Inbox-first, header-only, cancellation-aware one-shot background refresh pass
+/// headlessly (even when [`normie_ios_create_view`] has not run yet).
+pub fn run_background_refresh(
+    config: BackgroundRefreshConfig,
+    cancel: &watch::Receiver<bool>,
+) -> Result<BackgroundRefreshOutcome, IosBootstrapError> {
+    std::fs::create_dir_all(&config.user_data_dir)?;
+    let inputs = PathInputs {
+        normie_user_data: Some(config.user_data_dir.clone()),
+        use_fake: false,
+        ..PathInputs::default()
+    };
+    let db_path = resolve_db_path(&config.user_data_dir, &inputs);
+    let store = Store::open(&db_path)?;
+    let cred_store = config
+        .cred_store
+        .unwrap_or_else(default_ios_credential_store);
+    let mgr = AccountManager::new(&config.user_data_dir, cred_store, store.clone())?;
+    let google_client = config.google_client.or_else(|| {
+        INJECTED_GOOGLE_CLIENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(ref client) = google_client {
+        mgr.set_google_client(Some(client.clone()));
+    }
+    let sync_rt = match config.sync_runtime {
+        Some(rt) => rt,
+        None => Arc::new(build_default_sync_runtime()?),
+    };
+    let notification_sink = config
+        .notification_sink
+        .unwrap_or_else(|| Arc::new(RuneNotificationSink));
+    let badge_sink = config.badge_sink.unwrap_or_else(|| Arc::new(RuneBadgeSink));
+    let now_ms = config.now_ms.unwrap_or_else(normie_core::current_epoch_ms);
+
+    execute_background_refresh(
+        BackgroundRefreshContext {
+            user_data_dir: &config.user_data_dir,
+            store: &store,
+            mgr: &mgr,
+            sync_rt: &sync_rt,
+            google_client,
+            notification_sink: notification_sink.as_ref(),
+            badge_sink: badge_sink.as_ref(),
+            now_ms,
+        },
+        cancel,
+    )
+}
+
+fn run_background_refresh_for_ffi(
+    cancel: &watch::Receiver<bool>,
+) -> Result<BackgroundRefreshOutcome, IosBootstrapError> {
+    if is_fake_mode_requested() {
+        return Ok(BackgroundRefreshOutcome::default());
+    }
+    let user_data_dir = resolve_ios_user_data_dir()?;
+    if let Some(controller) = active_controller() {
+        if controller.use_fake {
+            return Ok(BackgroundRefreshOutcome::default());
+        }
+        if let (Some(mgr), Some(rt)) = (&controller.account_manager, &controller.runtime) {
+            let google_client = controller.google_client().or_else(|| {
+                INJECTED_GOOGLE_CLIENT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+            let out = execute_background_refresh(
+                BackgroundRefreshContext {
+                    user_data_dir: &user_data_dir,
+                    store: &controller.store,
+                    mgr,
+                    sync_rt: rt,
+                    google_client,
+                    notification_sink: &RuneNotificationSink,
+                    badge_sink: &RuneBadgeSink,
+                    now_ms: normie_core::current_epoch_ms(),
+                },
+                cancel,
+            )?;
+            let updated_records = mgr.list_records();
+            controller.app_handle.update(move |app, _| {
+                app.account_records = updated_records.clone();
+                app.accounts = updated_records
+                    .iter()
+                    .map(AccountRecord::to_account)
+                    .collect();
+                let _ = app.refresh_inbox();
+            });
+            return Ok(out);
+        }
+    }
+    run_background_refresh(BackgroundRefreshConfig::new(user_data_dir), cancel)
+}
+
+/// Opaque cancellation token shared between `BGAppRefreshTask.expirationHandler` and
+/// [`normie_ios_bg_refresh_run`].
+pub struct NormieIosBgCancelToken {
+    tx: watch::Sender<bool>,
+}
+
+/// Installs `UNUserNotificationCenter.delegate` early (call inside
+/// `application(_:didFinishLaunchingWithOptions:)` before returning so cold-launch taps buffer).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_prepare_notifications() {
+    rune_notify::prepare();
+}
+
+/// Requests local notification + badge authorization on iOS.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_request_notification_permission() {
+    if rune_notify::available() {
+        rune_notify::request_permission(|_| {});
+    }
+}
+
+/// Returns `true` when fake-data mode was configured.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_is_fake_mode() -> bool {
+    is_fake_mode_requested()
+}
+
+/// Creates a new cancellation token for a single `BGAppRefreshTask` execution.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_bg_refresh_cancel_new() -> *mut NormieIosBgCancelToken {
+    let (tx, _rx) = watch::channel(false);
+    Box::into_raw(Box::new(NormieIosBgCancelToken { tx }))
+}
+
+/// Signals cancellation on `token` (safe to call from `BGAppRefreshTask.expirationHandler`).
+///
+/// # Safety
+/// `token` must be null or a valid pointer returned by [`normie_ios_bg_refresh_cancel_new`] that
+/// has not yet been freed.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_bg_refresh_cancel(token: *const NormieIosBgCancelToken) {
+    if token.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `token` is live for the duration of this call.
+    let tok = unsafe { &*token };
+    let _ = tok.tx.send(true);
+}
+
+/// Frees a cancellation token created by [`normie_ios_bg_refresh_cancel_new`].
+///
+/// # Safety
+/// `token` must be null or a pointer returned by [`normie_ios_bg_refresh_cancel_new`], freed once.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_bg_refresh_cancel_free(token: *mut NormieIosBgCancelToken) {
+    if token.is_null() {
+        return;
+    }
+    // SAFETY: caller transfers sole ownership back to Rust once.
+    drop(unsafe { Box::from_raw(token) });
+}
+
+/// Runs one Inbox-first, header-only, cancellation-aware background refresh pass.
+/// Returns `true` when completed without expiration/error, or `false` when canceled or failed.
+///
+/// # Safety
+/// `token` must be null or a valid pointer returned by [`normie_ios_bg_refresh_cancel_new`] that
+/// remains alive until this call returns.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_bg_refresh_run(token: *const NormieIosBgCancelToken) -> bool {
+    let rx = if token.is_null() {
+        watch::channel(false).1
+    } else {
+        // SAFETY: caller guarantees `token` stays live until this call returns.
+        unsafe { &*token }.tx.subscribe()
+    };
+    matches!(run_background_refresh_for_ffi(&rx), Ok(out) if !out.canceled)
+}
+
+/// Simulator selftest helper: routes a notification tap for `thread_key_utf8` (cold or warm).
+///
+/// # Safety
+/// `thread_key_utf8` must be null or a valid NUL-terminated UTF-8 C string for this call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn normie_ios_selftest_tap_notification(
+    thread_key_utf8: *const std::ffi::c_char,
+) -> bool {
+    if thread_key_utf8.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `thread_key_utf8` is a valid NUL-terminated UTF-8 string.
+    let Ok(key) = unsafe { std::ffi::CStr::from_ptr(thread_key_utf8) }.to_str() else {
+        return false;
+    };
+    if key.is_empty() {
+        return false;
+    }
+    route_notification_tap(key);
+    true
+}
+
+/// Simulator selftest helper: taps a notification for the `index`-th `Thread` in the active list.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn normie_ios_selftest_tap_nth_notification(index: usize) -> bool {
+    let Some(controller) = active_controller() else {
+        return false;
+    };
+    let ctrl = Arc::clone(&controller);
+    ctrl.app_handle.update(move |app, tx| {
+        if let Some(row) = app.rows.get(index).cloned() {
+            app.on_notification_clicked(&row.key, Some(tx));
+        }
+    });
+    true
 }

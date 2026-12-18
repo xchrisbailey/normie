@@ -39,13 +39,14 @@ use crate::commands::{
     active_context as resolve_active_context, color_scheme_of, dispatch_command, token_of_key_event,
 };
 use crate::reader::{OpenReader, ReaderHost};
+use crate::shell::{
+    BadgeSink, NotificationSink, RuneBadgeSink, RuneNotificationSink, notify_arrived_threads,
+    unread_badge_count,
+};
 #[cfg(target_os = "macos")]
 use crate::shell::{
     LoginItemBackend, RuneLoginItemBackend, TraySink, build_tray_menu, format_tray_title,
     tray_unread_count,
-};
-use crate::shell::{
-    NOTIFY_QUIET_MS, NotificationSink, RuneNotificationSink, build_notification_payload,
 };
 use crate::ui::add_account::{AddAccountMode, AddAccountState};
 use crate::ui::label_picker::{self, LabelPickerState};
@@ -239,6 +240,8 @@ pub struct NormieApp {
     #[cfg(target_os = "macos")]
     last_tray_snapshot: Option<(usize, bool)>,
     pub notification_sink: Arc<dyn NotificationSink>,
+    pub badge_sink: Arc<dyn BadgeSink>,
+    last_badge_count: Option<u32>,
     recent_notifications: HashMap<String, i64>,
     #[cfg(target_os = "macos")]
     pub login_item_backend: Arc<dyn LoginItemBackend>,
@@ -503,6 +506,8 @@ impl NormieApp {
             #[cfg(target_os = "macos")]
             last_tray_snapshot: None,
             notification_sink: Arc::new(RuneNotificationSink),
+            badge_sink: Arc::new(RuneBadgeSink),
+            last_badge_count: None,
             recent_notifications: HashMap::new(),
             #[cfg(target_os = "macos")]
             login_item_backend,
@@ -732,6 +737,12 @@ impl NormieApp {
     /// Attaches a [`NotificationSink`] (for headless/unit testing without a signed `.app`).
     pub fn with_notification_sink(mut self, sink: Arc<dyn NotificationSink>) -> Self {
         self.notification_sink = sink;
+        self
+    }
+
+    /// Attaches a [`BadgeSink`] and pushes the current unread badge count.
+    pub fn with_badge_sink(mut self, sink: Arc<dyn BadgeSink>) -> Self {
+        self.set_badge_sink(sink);
         self
     }
 

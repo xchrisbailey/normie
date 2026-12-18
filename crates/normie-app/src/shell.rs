@@ -1,11 +1,14 @@
 //! macOS desktop shell integration: menu-bar `Tray` persistence, live unread badge,
 //! native notifications, and `SMAppService` launch-at-login backends.
 
-use normie_core::domain::ThreadRow;
+use normie_core::domain::{ThreadRow, parse_thread_key};
+use normie_core::splits::SplitDef;
+use normie_core::store::Store;
 #[cfg(target_os = "macos")]
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
 #[cfg(target_os = "macos")]
 use rune::{Tray, TrayError, TrayIcon, TrayItem};
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -36,11 +39,16 @@ pub fn build_tray_icon() -> Result<TrayIcon, TrayError> {
 }
 
 /// Counts unread, non-snoozed `Thread`s across the `Unified Inbox`.
-#[cfg(target_os = "macos")]
-pub fn tray_unread_count(rows: &[ThreadRow]) -> usize {
+pub fn unread_badge_count(rows: &[ThreadRow]) -> usize {
     rows.iter()
         .filter(|r| r.tags.snoozed_until.is_none() && r.unread)
         .count()
+}
+
+/// Counts unread, non-snoozed `Thread`s across the `Unified Inbox`.
+#[cfg(target_os = "macos")]
+pub fn tray_unread_count(rows: &[ThreadRow]) -> usize {
+    unread_badge_count(rows)
 }
 
 /// Formats the live menu-bar title beside the tray icon (`""` when `unread == 0`).
@@ -237,6 +245,107 @@ impl NotificationSink for RecordingNotificationSink {
     fn post(&self, payload: &NotificationPayload) -> bool {
         if let Ok(mut guard) = self.posted.lock() {
             guard.push(payload.clone());
+        }
+        true
+    }
+}
+
+/// Evaluates newly arrived `Thread` keys (`"account_id:thread_key"`) against notifying `Splits`
+/// and posts immediate local notifications while suppressing duplicates within [`NOTIFY_QUIET_MS`].
+pub fn notify_arrived_threads(
+    store: &Store,
+    splits: &[SplitDef],
+    all_rows: Option<&[ThreadRow]>,
+    arrived_keys: &[String],
+    recent_notifications: &mut HashMap<String, i64>,
+    now_ms: i64,
+    sink: &dyn NotificationSink,
+) -> usize {
+    let mut seen = HashSet::new();
+    let mut emitted = 0usize;
+    for key in arrived_keys {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        if let Some(&last_ms) = recent_notifications.get(key)
+            && now_ms.saturating_sub(last_ms) < NOTIFY_QUIET_MS
+        {
+            continue;
+        }
+        let row = all_rows
+            .and_then(|rows| rows.iter().find(|r| r.key == *key).cloned())
+            .or_else(|| {
+                parse_thread_key(key)
+                    .and_then(|(acct, tkey)| store.thread_row(&acct, &tkey).ok().flatten())
+            });
+        let Some(row) = row else {
+            continue;
+        };
+        if !splits.iter().any(|s| s.notify && s.matches(&row)) {
+            continue;
+        }
+        let payload = build_notification_payload(&row);
+        if sink.post(&payload) {
+            recent_notifications.insert(key.clone(), now_ms);
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+/// Abstract app-icon badge sink (`UNUserNotificationCenter.setBadgeCount` on iOS).
+pub trait BadgeSink: Send + Sync {
+    fn set_badge(&self, count: u32) -> bool;
+}
+
+/// Live `rune-notify` badge implementation of [`BadgeSink`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuneBadgeSink;
+
+impl BadgeSink for RuneBadgeSink {
+    fn set_badge(&self, count: u32) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            if !rune_notify::available() {
+                return false;
+            }
+            rune_notify::set_badge(count)
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = count;
+            false
+        }
+    }
+}
+
+/// In-memory [`BadgeSink`] capturing badge updates for unit and integration tests.
+#[derive(Default)]
+pub struct RecordingBadgeSink {
+    counts: Mutex<Vec<u32>>,
+}
+
+impl RecordingBadgeSink {
+    pub fn counts(&self) -> Vec<u32> {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn latest(&self) -> Option<u32> {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .copied()
+    }
+}
+
+impl BadgeSink for RecordingBadgeSink {
+    fn set_badge(&self, count: u32) -> bool {
+        if let Ok(mut guard) = self.counts.lock() {
+            guard.push(count);
         }
         true
     }
