@@ -20,14 +20,17 @@ use crate::updater::{
 };
 use normie_core::config::{Appearance, ColorMode, load_settings_or_default};
 use normie_core::credentials::{CredentialStore, account_service_name};
-use normie_core::domain::{Account, AccountKind, AccountStatus};
+use normie_core::domain::{
+    Account, AccountKind, AccountStatus, Address, Identity, Mailbox, MailboxRole, RemoteHeader,
+    SyncState,
+};
 use normie_core::fake::{FakeSeedOptions, seed_fake_store_if_empty};
 #[cfg(target_os = "macos")]
 use normie_core::keymap::{DEFAULT_ACTIONS, merge_keymap};
 use normie_core::safe_storage::{accounts_file_path, read_accounts_file};
 use normie_core::snippets::load_snippets_file;
 use normie_core::splits::load_splits_file;
-use normie_core::store::{MAX_REJECTIONS, Store};
+use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
 use normie_core::themes::ThemeType;
 #[cfg(target_os = "macos")]
 use normie_core::watcher::{ConfigWatcher, DEFAULT_DEBOUNCE, WatchEvent};
@@ -2212,6 +2215,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_inbox_smoke()?;
     verify_mobile_accounts_and_sync_smoke()?;
     verify_mobile_reader_smoke()?;
+    verify_mobile_composer_and_undo_send_smoke()?;
+    verify_mobile_search_and_labels_smoke()?;
 
     Ok(())
 }
@@ -3380,6 +3385,566 @@ pub fn verify_mobile_reader_smoke() -> Result<(), String> {
     mobile_touch_swipe(&mut rt, 1, (8.0, 320.0), (140.0, 322.0), 0.2);
     if rt.state.reader.is_some() || rt.find("inbox-scroll").is_none() {
         return Err("left-edge swipe back did not close Reader to Unified Inbox".into());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Composer, floating bottom-right Compose button, keyboard inset layout,
+/// draft persistence on rest/suspension, compose -> send -> Undo Send (`Outbox` + bg task),
+/// and Reply `Identity` defaulting at iPhone 393×852 @3x.
+pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store =
+        Store::open(&tmp.db).map_err(|e| format!("open mobile composer smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile composer smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    store
+        .set_identities(
+            acct_id,
+            &[
+                "me@example.com".to_string(),
+                "alias@example.com".to_string(),
+            ],
+        )
+        .map_err(|e| format!("set identities: {e}"))?;
+    store
+        .set_mailboxes(
+            acct_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .map_err(|e| format!("set mailboxes: {e}"))?;
+    let reply_raw = concat!(
+        "From: Grace <grace@example.com>\r\n",
+        "To: Alias <alias@example.com>\r\n",
+        "Subject: Mobile Alias Thread\r\n",
+        "Message-ID: <mobile-smoke-1@example.com>\r\n",
+        "Date: Tue, 14 Nov 2023 22:13:20 +0000\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Reply to alias please.\r\n"
+    );
+    let batch = ApplyChangesBatch {
+        state: Some(SyncState {
+            uid_validity: "1".to_string(),
+            uid_next: 901,
+            highest_modseq: Some("100".to_string()),
+        }),
+        reset: false,
+        headers: vec![RemoteHeader {
+            uid: 900,
+            remote_id: "900".to_string(),
+            thread_id: Some("th-mobile-smoke-reply".to_string()),
+            message_id: Some("<mobile-smoke-1@example.com>".to_string()),
+            in_reply_to: None,
+            references: None,
+            from: Some(Address {
+                name: Some("Grace".to_string()),
+                address: "grace@example.com".to_string(),
+            }),
+            to: vec![Address {
+                name: Some("Alias".to_string()),
+                address: "alias@example.com".to_string(),
+            }],
+            subject: "Mobile Alias Thread".to_string(),
+            date: 1_700_000_090_000,
+            flags: vec![],
+            labels: vec!["\\Inbox".to_string()],
+            is_list: Some(false),
+        }],
+        flag_changes: vec![],
+        vanished: vec![],
+    };
+    store
+        .apply_changes(acct_id, "INBOX", &batch, 1_700_000_090_000)
+        .map_err(|e| format!("apply reply thread changes: {e}"))?;
+    store
+        .put_bodies(
+            acct_id,
+            "INBOX",
+            &[BodyInput {
+                uid: 900,
+                raw: reply_raw.as_bytes().to_vec(),
+                text: "Reply to alias please.".to_string(),
+            }],
+        )
+        .map_err(|e| format!("put reply thread body: {e}"))?;
+
+    let store_check = store.clone();
+    let bg_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .on_rest(crate::app::on_rest)
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init mobile composer smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: vec![
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Primary".to_string()),
+                            address: "me@example.com".to_string(),
+                        },
+                        Identity {
+                            account_id: acct_id.to_string(),
+                            name: Some("Alias".to_string()),
+                            address: "alias@example.com".to_string(),
+                        },
+                    ],
+                }])
+                .with_draft_save_ms(800)
+                .with_outbox_bg_task_handler(Arc::new(move |active| {
+                    bg_events_cb.lock().unwrap().push(active);
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Floating bottom-right Compose button clears bottom safe area and >= 44pt target.
+    let (fab_rect, _) = rt
+        .presented("tool-compose-btn")
+        .ok_or_else(|| "missing floating tool-compose-btn".to_string())?;
+    if fab_rect[2] < 44.0
+        || fab_rect[3] < 44.0
+        || fab_rect[0] < 300.0
+        || fab_rect[1] < 700.0
+        || fab_rect[1] + fab_rect[3] > 852.0 - safe_area[2]
+    {
+        return Err(format!("mobile Compose FAB geometry invalid: {fab_rect:?}"));
+    }
+
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("tap mobile Compose FAB: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+
+    let kb_top = 852.0 - 310.0;
+    for key in [
+        "composer-close-btn",
+        "composer-send-btn",
+        "composer-from-btn",
+        "composer-copies-btn",
+        "composer-attach-btn",
+        "composer-snippets-btn",
+        "composer-remind-btn",
+        "composer-send-later-btn",
+        "composer-discard-btn",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing mobile composer control {key}"))?;
+        if rect[3] < 44.0 || rect[1] < safe_area[0] || rect[1] + rect[3] > kb_top {
+            return Err(format!(
+                "mobile composer control {key} rect {rect:?} invalid for safe_top={} kb_top={kb_top}",
+                safe_area[0]
+            ));
+        }
+    }
+    let (body_rect, _) = rt
+        .presented("composer-body")
+        .ok_or_else(|| "missing composer-body".to_string())?;
+    if body_rect[3] < 80.0 || body_rect[1] < safe_area[0] || body_rect[1] + body_rect[3] > kb_top {
+        return Err(format!(
+            "composer-body rect {body_rect:?} unusable above keyboard_top={kb_top}"
+        ));
+    }
+    let composer_warnings = rt.overflow_warnings();
+    if !composer_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile composer: {composer_warnings:?}"
+        ));
+    }
+
+    // 2. Type recipient, subject, Markdown body; verify background/rest flushes dirty draft.
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus mobile composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus mobile composer-subject: {e}"))?;
+    for ch in "Mobile Smoke".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus mobile composer-body: {e}"))?;
+    for ch in "Hello **iPhone**".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    let _ = rt.update_if(crate::app::on_rest);
+    let drafts = store_check
+        .list_drafts()
+        .map_err(|e| format!("list drafts after rest flush: {e}"))?;
+    if drafts.len() != 1 || drafts[0].subject != "Mobile Smoke" {
+        return Err(format!("expected flushed draft in SQLite, got {drafts:?}"));
+    }
+
+    // 3. Send -> Outbox 5s window + bg task active -> Undo Send restores Composer & ends bg task.
+    rt.try_click("composer-send-btn")
+        .map_err(|e| format!("tap composer-send-btn: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.composer.is_some()
+        || rt.find("outbox-toast").is_none()
+        || bg_events.lock().unwrap().last().copied() != Some(true)
+    {
+        return Err("Send on mobile must queue Outbox, show toast, and start bg task".to_string());
+    }
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox after send: {e}"))?;
+    if outbox.len() != 1 || outbox[0].message.body != "Hello **iPhone**" {
+        return Err(format!("unexpected mobile outbox item: {outbox:?}"));
+    }
+    let html = normie_sync::smtp::markdown_to_html(&outbox[0].message.body);
+    if !html.contains("<strong>iPhone</strong>") {
+        return Err(format!("Markdown->HTML did not render strong tag: {html}"));
+    }
+
+    let (undo_rect, _) = rt
+        .presented("outbox-undo-btn")
+        .ok_or_else(|| "missing outbox-undo-btn".to_string())?;
+    let (toast_rect, _) = rt
+        .presented("outbox-toast")
+        .ok_or_else(|| "missing outbox-toast".to_string())?;
+    if undo_rect[3] < 44.0
+        || toast_rect[1] + toast_rect[3] > 852.0 - safe_area[2]
+        || toast_rect[0] + toast_rect[2] > fab_rect[0] - 2.0
+    {
+        return Err(format!(
+            "mobile outbox-toast geometry invalid: toast={toast_rect:?} undo={undo_rect:?} fab={fab_rect:?}"
+        ));
+    }
+
+    rt.try_click("outbox-undo-btn")
+        .map_err(|e| format!("tap mobile outbox-undo-btn: {e}"))?;
+    if bg_events.lock().unwrap().last().copied() != Some(false)
+        || !store_check
+            .list_outbox()
+            .map_err(|e| format!("list outbox after undo: {e}"))?
+            .is_empty()
+    {
+        return Err("Undo Send did not cancel Outbox item and end bg task".to_string());
+    }
+    let restored = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "Undo Send did not reopen Composer".to_string())?;
+    if restored.to.formatted() != "alice@example.com"
+        || restored.subject.text != "Mobile Smoke"
+        || restored.body.text != "Hello **iPhone**"
+    {
+        return Err("Undo Send did not restore Composer fields".to_string());
+    }
+    rt.try_click("composer-discard-btn")
+        .map_err(|e| format!("discard restored composer: {e}"))?;
+
+    // 4. Open Thread addressed to `alias@example.com`, tap Reply, verify Identity default & switch.
+    let reply_row_key = format!("row-{acct_id}-th-mobile-smoke-reply");
+    rt.try_click(&reply_row_key)
+        .map_err(|e| format!("open mobile reply thread: {e}"))?;
+    rt.try_click("reader-reply")
+        .map_err(|e| format!("tap reader-reply: {e}"))?;
+    let reply_c = rt
+        .state
+        .composer
+        .as_ref()
+        .ok_or_else(|| "reader-reply did not open Composer".to_string())?;
+    if reply_c.from.address != "alias@example.com" {
+        return Err(format!(
+            "expected Reply Identity default alias@example.com, got {}",
+            reply_c.from.address
+        ));
+    }
+    rt.try_click("composer-from-btn")
+        .map_err(|e| format!("open Identity picker on mobile Reply: {e}"))?;
+    rt.try_click("composer-identity-option-0")
+        .map_err(|e| format!("select primary Identity on mobile Reply: {e}"))?;
+    if rt
+        .state
+        .composer
+        .as_ref()
+        .is_none_or(|c| c.from.address != "me@example.com")
+    {
+        return Err("mobile Identity picker did not switch From address".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile Search (safe areas, >= 44 pt targets, offline local FTS5, and explicit
+/// `"Search server"`) plus searchable `Labels` bottom sheet (Gmail multi-select via Reader
+/// `More` -> `Label` and folder-only IMAP single-move) at iPhone `393×852 @3x`.
+pub fn verify_mobile_search_and_labels_smoke() -> Result<(), String> {
+    use crate::ui::search::ServerSearchState;
+    use normie_sync::provider::{FakeMailProvider, MailProvider};
+
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open mobile search smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed mobile search smoke store: {e}"))?;
+
+    let older_raw = b"From: Katherine Johnson <katherine@example.com>\r\n\
+Subject: Archived Smoke Telemetry\r\n\
+Date: Sun, 01 Jan 2023 10:00:00 +0000\r\n\
+Message-ID: <smoke-orbit@normie.test>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Older orbital smoke-telemetry-needle record.\r\n"
+        .to_vec();
+    let fake_provider = FakeMailProvider::gmail("me@example.com")
+        .with_account_id("fake:me@example.com")
+        .with_raw_message("[Gmail]/All Mail", 997, older_raw);
+
+    let icloud = "imap:bob@icloud.com";
+    store
+        .upsert_account(icloud, AccountKind::Imap, "bob@icloud.com")
+        .map_err(|e| format!("upsert smoke icloud account: {e}"))?;
+    store
+        .set_mailboxes(
+            icloud,
+            &[
+                Mailbox {
+                    path: "INBOX".to_string(),
+                    role: Some(MailboxRole::Inbox),
+                },
+                Mailbox {
+                    path: "Projects".to_string(),
+                    role: None,
+                },
+            ],
+        )
+        .map_err(|e| format!("set smoke icloud mailboxes: {e}"))?;
+    store
+        .apply_changes(
+            icloud,
+            "INBOX",
+            &ApplyChangesBatch {
+                headers: vec![RemoteHeader {
+                    uid: 1,
+                    remote_id: "INBOX:1".to_string(),
+                    thread_id: None,
+                    message_id: Some("<ic-smoke-1@icloud.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "iCloud Smoke Folder Item".to_string(),
+                    from: Some(Address {
+                        name: Some("Bob".to_string()),
+                        address: "bob@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "bob@icloud.com".to_string(),
+                    }],
+                    date: 1_800_000_000_000,
+                    flags: vec![],
+                    labels: vec!["INBOX".to_string()],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            1_800_000_000_000,
+        )
+        .map_err(|e| format!("seed smoke icloud row: {e}"))?;
+
+    let store_check = store.clone();
+    let app = App::new(app_spec(placeholder_init));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || {
+            let providers: Vec<Box<dyn MailProvider>> = vec![Box::new(fake_provider)];
+            NormieApp::from_store_with_providers(
+                store,
+                providers,
+                Appearance::default(),
+                ColorMode::System,
+            )
+            .expect("init mobile search smoke NormieApp")
+            .with_accounts(vec![
+                Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+                Account {
+                    id: icloud.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "bob@icloud.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                },
+            ])
+            .with_app_handle(handle)
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Offline local FTS5 search.
+    rt.state.set_network_offline(true);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("tap tool-search-btn: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    for key in ["search-input", "search-close-btn"] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing presented rect for {key}"))?;
+        if rect[2] < 43.9 || rect[3] < 43.9 || rect[1] < safe_area[0] || rect[1] + rect[3] > 542.5 {
+            return Err(format!("mobile search control {key} invalid rect {rect:?}"));
+        }
+    }
+    for ch in "budget".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if rt.state.search.results.is_empty() {
+        return Err("mobile local FTS5 search returned no results offline".to_string());
+    }
+    let search_warnings: Vec<_> = rt
+        .overflow_warnings()
+        .into_iter()
+        .filter(|w| w.path != "root/split-measure-row")
+        .collect();
+    if !search_warnings.is_empty() {
+        return Err(format!(
+            "unexpected overflow warnings in mobile search: {search_warnings:?}"
+        ));
+    }
+
+    // 2. Online explicit "Search server" fetches older archived message and opens it in Reader.
+    rt.try_click("search-close-btn")
+        .map_err(|e| format!("close mobile search: {e}"))?;
+    rt.state.set_network_offline(false);
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("reopen mobile search: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    for ch in "smoke-telemetry-needle".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    if !rt.state.search.results.is_empty() {
+        return Err(
+            "older server message should not be in SQLite before Search server".to_string(),
+        );
+    }
+    let (srv_rect, _) = rt
+        .presented("search-server-btn")
+        .ok_or_else(|| "missing presented search-server-btn".to_string())?;
+    if srv_rect[3] < 43.9 {
+        return Err(format!("search-server-btn height {} < 44pt", srv_rect[3]));
+    }
+    rt.try_click("search-server-btn")
+        .map_err(|e| format!("tap search-server-btn: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !matches!(
+        rt.state.search.server,
+        ServerSearchState::Done { fetched: 1 }
+    ) || rt.state.search.results.len() != 1
+    {
+        return Err("mobile Search server did not fetch archived result".to_string());
+    }
+    let srv_res = rt.state.search.results[0].clone();
+    let srv_res_key = format!(
+        "search-result-{}-{}",
+        srv_res.account_id, srv_res.thread_key
+    );
+    rt.try_click(&srv_res_key)
+        .map_err(|e| format!("open server result in Reader: {e}"))?;
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.reader.as_ref().map(|r| r.key.as_str()) != Some(srv_res.key.as_str()) {
+        return Err("tapping mobile server search result did not open Reader".to_string());
+    }
+
+    // 3. Labels bottom sheet from Reader More -> Label (multi-select on Gmail) + folder-only single-move.
+    rt.try_click("reader-more")
+        .map_err(|e| format!("tap reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("tap reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.open || rt.state.label_picker.thread_key != srv_res.key {
+        return Err(
+            "Reader More -> Label did not open LabelPicker for active Reader Thread".to_string(),
+        );
+    }
+    rt.try_click("label-picker-item-Travel")
+        .map_err(|e| format!("apply Travel from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more")
+        .map_err(|e| format!("reopen reader-more: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("reader-more-label")
+        .map_err(|e| format!("reopen reader-more-label: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    rt.try_click("label-picker-item-Receipts")
+        .map_err(|e| format!("multi-select Receipts from Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let labeled = store_check
+        .thread_row(&srv_res.account_id, &srv_res.thread_key)
+        .map_err(|e| format!("query labeled thread: {e}"))?
+        .ok_or_else(|| "missing labeled thread row".to_string())?;
+    if labeled.tags.labels != vec!["Travel".to_string(), "Receipts".to_string()] {
+        return Err(format!(
+            "expected Gmail multi-select labels [Travel, Receipts], got {:?}",
+            labeled.tags.labels
+        ));
+    }
+
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close Reader via reader-back: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let ic_row = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.account_id == icloud)
+        .ok_or_else(|| "missing folder-only iCloud row in Inbox".to_string())?
+        .clone();
+    if !rt.state.open_label_picker_for_key(&ic_row.key, None) {
+        return Err("open_label_picker_for_key failed for iCloud row".to_string());
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !rt.state.label_picker.moves {
+        return Err("expected moves=true for folder-only iCloud row".to_string());
+    }
+    rt.try_click("label-picker-item-Projects")
+        .map_err(|e| format!("single-move iCloud row to Projects: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.rows.iter().any(|r| r.key == ic_row.key) {
+        return Err("single-move to Projects did not remove iCloud row from Inbox".to_string());
     }
 
     Ok(())
