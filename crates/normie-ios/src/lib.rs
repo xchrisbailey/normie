@@ -340,9 +340,9 @@ impl IosSyncController {
             .scheduler_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sched_guard.is_none()
-            && let Some(router) = &self.smtp_router
-        {
+        if let Some(ref sched) = *sched_guard {
+            sched.notify();
+        } else if let Some(router) = &self.smtp_router {
             let sched = spawn_scheduler(
                 &self.store,
                 Arc::clone(router),
@@ -516,9 +516,15 @@ fn spawn_scheduler(
                 SchedulerEvent::OutboxSent { .. } | SchedulerEvent::OutboxFailed { .. }
             );
             sched_app_handle.update(move |app, _| match ev {
-                SchedulerEvent::SnoozeWoke { .. } | SchedulerEvent::ReminderFired { .. } => {
+                SchedulerEvent::SnoozeWoke { .. } => {
                     let _ = app.refresh_inbox();
                     app.pending_status = app.store.pending_status().unwrap_or_default();
+                }
+                SchedulerEvent::ReminderFired {
+                    account_id,
+                    thread_key,
+                } => {
+                    app.on_reminder_fired(&account_id, &thread_key);
                 }
                 SchedulerEvent::OutboxSent { .. }
                 | SchedulerEvent::OutboxRetrying { .. }

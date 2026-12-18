@@ -1,14 +1,16 @@
 use normie_app::app::NormieApp;
 use normie_core::credentials::{CredentialStore, InMemoryCredentialStore, account_service_name};
 use normie_core::current_epoch_ms as now_ms;
-use normie_core::domain::AccountStatus;
+use normie_core::domain::{AccountStatus, Address, OutgoingMessage};
 use normie_core::safe_storage::{
     AccountSecretPayload, accounts_file_path, parse_account_secret, read_accounts_file,
 };
+use normie_core::store::Store;
 use normie_ios::{IosBootstrapConfig, bootstrap_app_with_controller};
 use normie_sync::accounts::{AccountSetupError, AccountVerifier, PasswordAccountSettings};
 use normie_sync::imap_provider::{ImapAuth, ImapConfig, ImapProvider};
 use normie_sync::mock_imap::{MockImapServer, MockImapState};
+use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};
 use normie_sync::oauth::GoogleClientConfig;
 use normie_sync::provider::AsyncMailProvider;
 use normie_sync::smtp::{BuiltMessage, SmtpError, SmtpSender};
@@ -1159,4 +1161,361 @@ fn undo_send_survives_backgrounding_with_begin_background_task_and_delivers_mark
     controller.pause_foreground_sync();
     controller.handle_outbox_background_task_expired();
     assert_eq!(rt.state.store.list_outbox().unwrap().len(), 1);
+}
+
+#[test]
+fn send_later_shows_best_effort_copy_skips_bg_task_and_dispatches_due_on_resume_and_reopen() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::icloud();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+    let smtp = sync_rt
+        .block_on(MockSmtpServer::start(MockSmtpConfig {
+            auth: MockSmtpAuthMode::PlainOrLogin {
+                user: "ada@example.com".to_string(),
+                password: "imap-pass-123".to_string(),
+            },
+        }))
+        .unwrap();
+
+    let tmp = TempIosDir::new("normie-ios-send-later");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let bg_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(Arc::clone(&cred_store))
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone())
+        .with_outbox_bg_task_handler(Arc::new(move |active| {
+            bg_events_cb.lock().unwrap().push(active);
+        }));
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard IMAP + MockSmtpServer account.
+    rt.try_click("onboarding-add-imap").unwrap();
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    rt.wheel(
+        body_rect[0] + body_rect[2] * 0.5,
+        body_rect[1] + body_rect[3] * 0.5,
+        280.0,
+    );
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -560.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", &smtp.port().to_string());
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -200.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && !s.accounts.is_empty()
+    }));
+
+    let acct_id = "imap:ada@example.com@127.0.0.1";
+
+    // Compose and open Send Later picker -> displays honest ADR-0002 best-effort copy.
+    rt.try_click("tool-compose-btn").unwrap();
+    clear_and_type(&mut rt, "composer-to", "grace@example.com");
+    clear_and_type(&mut rt, "composer-subject", "Future Send Later");
+    clear_and_type(&mut rt, "composer-body", "Later **world**");
+    rt.try_click("composer-send-later-btn").unwrap();
+    assert!(rt.find("when-picker-send-later-note").is_some());
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Sends on next refresh or when Normie opens")
+    );
+
+    clear_and_type(&mut rt, "when-picker-input", "in 2 hours");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.when_picker.open);
+    assert!(rt.state.composer.is_none());
+    let outbox = rt.state.store.list_outbox().unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert!(outbox[0].send_at - outbox[0].created_at > 60_000);
+    assert!(
+        !bg_events.lock().unwrap().contains(&true),
+        "must NOT hold beginBackgroundTask for future Send Later items: {:?}",
+        bg_events.lock().unwrap()
+    );
+
+    // Backgrounding pauses cleanly without holding beginBackgroundTask and without sending.
+    controller.pause_foreground_sync();
+    assert!(controller.is_paused());
+    assert!(!bg_events.lock().unwrap().contains(&true));
+    assert!(sync_rt.block_on(async { smtp.state().lock().await.received.is_empty() }));
+
+    // Simulate a Send Later item whose scheduled time became due while suspended.
+    let now = now_ms();
+    let due_msg = OutgoingMessage {
+        account_id: acct_id.to_string(),
+        from: Address {
+            name: Some("Ada".to_string()),
+            address: "ada@example.com".to_string(),
+        },
+        to: vec![Address {
+            name: None,
+            address: "grace@example.com".to_string(),
+        }],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Due On Resume".to_string(),
+        body: "Dispatched on resume".to_string(),
+        in_reply_to: None,
+        references: None,
+        attachments: Vec::new(),
+        remind_at: None,
+    };
+    rt.state
+        .store
+        .enqueue_outbox(
+            &due_msg,
+            "<due-resume@example.com>",
+            now - 5_000,
+            now - 3_600_000,
+        )
+        .unwrap();
+
+    // Resuming foreground dispatches due Send Later promptly while keeping future item queued.
+    controller.resume_foreground_sync();
+    assert!(
+        wait_until(&mut rt, Duration::from_secs(5), |s| {
+            !s.outbox_items
+                .iter()
+                .any(|i| i.message.subject == "Due On Resume")
+                && s.outbox_items
+                    .iter()
+                    .any(|i| i.message.subject == "Future Send Later")
+        }),
+        "expected Due On Resume to dispatch on resume_foreground_sync"
+    );
+    let sent_after_resume = sync_rt.block_on(async { smtp.state().lock().await.received.len() });
+    assert_eq!(sent_after_resume, 1);
+
+    // Cold open (re-bootstrap on same user_data_dir) dispatches due Send Later on app open.
+    controller.pause_foreground_sync();
+    drop(rt);
+    drop(controller);
+
+    {
+        let db = Store::open(tmp.dir.join("normie.sqlite")).unwrap();
+        let cold_msg = OutgoingMessage {
+            subject: "Due On Cold Open".to_string(),
+            ..due_msg
+        };
+        db.enqueue_outbox(
+            &cold_msg,
+            "<due-cold-open@example.com>",
+            now - 2_000,
+            now - 3_600_000,
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+
+    let cfg2 = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+    let (app2, controller2) = bootstrap_app_with_controller(cfg2).expect("reopen iOS app");
+    let mut rt2 = app2.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt2.frame(0.0);
+
+    assert!(
+        wait_until(&mut rt2, Duration::from_secs(5), |s| {
+            !s.outbox_items
+                .iter()
+                .any(|i| i.message.subject == "Due On Cold Open")
+                && s.outbox_items.len() == 1
+        }),
+        "expected Due On Cold Open to dispatch on cold bootstrap_app_with_controller"
+    );
+    let sent_total = sync_rt.block_on(async { smtp.state().lock().await.received.len() });
+    assert_eq!(sent_total, 2);
+
+    controller2.pause_foreground_sync();
+}
+
+#[test]
+fn sent_thread_reminder_from_reader_more_returns_thread_to_inbox_when_due() {
+    let sync_rt = Arc::new(normie_sync::runtime::build_default_sync_runtime().unwrap());
+
+    let mut imap_state = MockImapState::gmail();
+    imap_state.expected_user = Some("ada@example.com".to_string());
+    imap_state.expected_password = Some("imap-pass-123".to_string());
+    let imap = sync_rt
+        .block_on(MockImapServer::start_with_state(imap_state))
+        .unwrap();
+
+    // Deliver a sent Thread in [Gmail]/All Mail (not in Inbox).
+    let sent_raw = concat!(
+        "From: Ada <ada@example.com>\r\n",
+        "To: Grace <grace@example.com>\r\n",
+        "Subject: Sent Proposal For Reminder\r\n",
+        "Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n",
+        "Message-ID: <sent-ios-rem@example.com>\r\n",
+        "\r\n",
+        "Following up on our proposal.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    sync_rt.block_on(imap.deliver_message(
+        "[Gmail]/All Mail",
+        sent_raw,
+        vec!["\\Seen".to_string()],
+        vec!["\\Sent".to_string()],
+        Some(9401),
+        now_ms() - 60_000,
+    ));
+
+    let tmp = TempIosDir::new("normie-ios-sent-rem");
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let cfg = IosBootstrapConfig::new(tmp.dir.clone())
+        .with_use_fake(false)
+        .with_credential_store(cred_store)
+        .with_account_verifier(Arc::new(MockImapOnlyVerifier))
+        .with_sync_runtime(sync_rt.clone());
+
+    let (app, controller) = bootstrap_app_with_controller(cfg).expect("bootstrap real iOS app");
+    let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Onboard IMAP account.
+    rt.try_click("onboarding-add-imap").unwrap();
+    clear_and_type(&mut rt, "add-account-email", "ada@example.com");
+    clear_and_type(&mut rt, "add-account-password", "imap-pass-123");
+    clear_and_type(&mut rt, "add-account-imap-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-imap-port", &imap.port().to_string());
+    let (body_rect, _) = rt.presented("add-account-body").unwrap();
+    rt.wheel(
+        body_rect[0] + body_rect[2] * 0.5,
+        body_rect[1] + body_rect[3] * 0.5,
+        280.0,
+    );
+    rt.frame(1.0 / 60.0);
+    if rt.try_click("add-account-imap-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -560.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-imap-sec-none").unwrap();
+    }
+    clear_and_type(&mut rt, "add-account-smtp-host", "127.0.0.1");
+    clear_and_type(&mut rt, "add-account-smtp-port", "2525");
+    if rt.try_click("add-account-smtp-sec-none").is_err() {
+        rt.wheel(
+            body_rect[0] + body_rect[2] * 0.5,
+            body_rect[1] + body_rect[3] * 0.5,
+            -200.0,
+        );
+        rt.frame(1.0 / 60.0);
+        rt.try_click("add-account-smtp-sec-none").unwrap();
+    }
+    rt.try_click("add-account-submit").unwrap();
+    assert!(wait_until(&mut rt, Duration::from_secs(5), |s| {
+        !s.add_account.open && !s.accounts.is_empty()
+    }));
+
+    let acct_id = "imap:ada@example.com@127.0.0.1";
+
+    // Wait for initial sync to store the sent Thread (it is NOT in Inbox).
+    assert!(
+        wait_until(&mut rt, Duration::from_secs(5), |s| {
+            s.store
+                .latest_sent_message_id(acct_id, "9401")
+                .ok()
+                .flatten()
+                .is_some()
+        }),
+        "expected sent Thread 9401 to sync into SQLite"
+    );
+    assert!(!rt.state.rows.iter().any(|r| r.thread_key == "9401"));
+
+    // Search for the sent Thread, open in Reader, and set a Reminder via Reader More.
+    rt.try_click("tool-search-btn").unwrap();
+    clear_and_type(&mut rt, "search-input", "Sent Proposal");
+    rt.try_click(&format!("search-result-{acct_id}-9401"))
+        .unwrap();
+    assert_eq!(
+        rt.state.reader.as_ref().map(|r| r.thread_key.as_str()),
+        Some("9401")
+    );
+
+    rt.try_click("reader-more").unwrap();
+    rt.try_click("reader-more-remind").unwrap();
+    assert!(rt.state.when_picker.open);
+    clear_and_type(&mut rt, "when-picker-input", "in 2 hours");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.when_picker.open);
+    assert_eq!(rt.state.store.list_reminders().unwrap().len(), 1);
+
+    rt.try_click("reader-back").unwrap();
+    assert!(!rt.state.rows.iter().any(|r| r.thread_key == "9401"));
+
+    // Update due_at to shortly in the future and wake live Scheduler -> Thread returns to Inbox!
+    rt.state
+        .store
+        .upsert_reminder(acct_id, "<sent-ios-rem@example.com>", now_ms() + 150)
+        .unwrap();
+    if let Some(ref notifier) = rt.state.outbox_notifier {
+        notifier.notify_one();
+    }
+
+    assert!(
+        wait_until(&mut rt, Duration::from_secs(5), |s| {
+            s.rows
+                .iter()
+                .any(|r| r.thread_key == "9401" && r.tags.reminder)
+        }),
+        "expected due Reminder to return sent Thread 9401 to Unified Inbox and refresh UI"
+    );
+    assert!(
+        rt.accessibility_json().to_string().contains("Reminder"),
+        "expected Reminder badge in refreshed Unified Inbox"
+    );
+
+    controller.pause_foreground_sync();
 }

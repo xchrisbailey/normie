@@ -91,6 +91,110 @@ impl Store {
         })
     }
 
+    /// Inserts or replaces a `Reminder` due timestamp for `(account_id, message_id)`.
+    pub fn upsert_reminder(
+        &self,
+        account_id: &str,
+        message_id: &str,
+        due_at_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let account_id = account_id.to_string();
+        let message_id = message_id.to_string();
+        self.with_writer(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM reminders
+                 WHERE account_id = ?1
+                   AND (message_id = ?2 OR trim(message_id, '<>') = trim(?2, '<>'))",
+                params![account_id, message_id],
+            )?;
+            tx.execute(
+                "INSERT INTO reminders(account_id, message_id, due_at) VALUES (?1, ?2, ?3)",
+                params![account_id, message_id, due_at_ms],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            Ok(id)
+        })
+    }
+
+    /// Returns the `message_id` of the latest message sent by the user in `(account_id, thread_key)`
+    /// that has not yet received an external reply, or `None` if the `Thread` is not awaiting a reply.
+    pub fn latest_sent_message_id(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        self.with_reader(move |conn| {
+            let mine = my_addresses(conn)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, message_id, from_json, date FROM messages
+                 WHERE account_id = ?1 AND thread_key = ?2
+                 ORDER BY date DESC, id DESC",
+            )?;
+            let rows = stmt.query_map(params![account_id, thread_key], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (msg_row_id, msg_id, from_json, date) = row?;
+                let is_mine = from_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Address>(j).ok())
+                    .is_some_and(|a| mine.contains(&a.address.to_ascii_lowercase()));
+                if !is_mine {
+                    continue;
+                }
+                let Some(clean_id) = msg_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if has_external_reply_after(
+                    conn,
+                    &account_id,
+                    &thread_key,
+                    msg_row_id,
+                    date,
+                    &mine,
+                )? {
+                    return Ok(None);
+                }
+                return Ok(Some(clean_id));
+            }
+            Ok(None)
+        })
+    }
+
+    /// Returns the earliest pending `Reminder` due timestamp (ms) attached to `(account_id, thread_key)`.
+    pub fn reminder_due_for_thread(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let account_id = account_id.to_string();
+        let thread_key = thread_key.to_string();
+        self.with_reader(move |conn| {
+            conn.query_row(
+                "SELECT min(r.due_at)
+                 FROM reminders r
+                 JOIN messages m
+                   ON m.account_id = r.account_id
+                  AND (m.message_id = r.message_id OR trim(m.message_id, '<>') = trim(r.message_id, '<>'))
+                 WHERE r.account_id = ?1 AND m.thread_key = ?2",
+                params![account_id, thread_key],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// Lists all active `reminders` rows ordered by `due_at ASC`.
     pub fn list_reminders(&self) -> Result<Vec<ReminderItem>, StoreError> {
         self.with_reader(|conn| {

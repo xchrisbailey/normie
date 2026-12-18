@@ -636,6 +636,106 @@ impl NormieApp {
         true
     }
 
+    /// Opens the shared `WhenPicker` modal in `ThreadReminder` mode for the active or selected sent `Thread`.
+    pub fn open_thread_reminder_picker(&mut self, _tx: Option<&mut Tx>) -> bool {
+        let target = self
+            .reader
+            .as_ref()
+            .map(|r| (r.account_id.clone(), r.thread_key.clone()))
+            .or_else(|| {
+                self.selected_row()
+                    .map(|r| (r.account_id.clone(), r.thread_key.clone()))
+            });
+        let Some((account_id, thread_key)) = target else {
+            return false;
+        };
+        let Some(message_id) = self
+            .store
+            .latest_sent_message_id(&account_id, &thread_key)
+            .ok()
+            .flatten()
+        else {
+            self.push_toast(
+                ToastKind::Note,
+                "Reminders can only be set on a sent Thread waiting for a reply.",
+            );
+            return false;
+        };
+        self.row_swipe.reset();
+        self.row_swipe.more_menu_key = None;
+        self.reader_host.resign_focus();
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.key_help_open = false;
+        self.search.reset(false);
+        self.reader_more_open = false;
+        self.when_picker.open_mode(
+            WhenPickerMode::ThreadReminder {
+                account_id,
+                thread_key,
+                message_id,
+            },
+            normie_core::current_epoch_ms(),
+        );
+        self.resolver.reset();
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Persists a `Reminder` due timestamp for an already-sent `Thread` and wakes the scheduler.
+    pub fn set_thread_reminder(
+        &mut self,
+        account_id: &str,
+        thread_key: &str,
+        message_id: &str,
+        due_at_ms: i64,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        if self
+            .store
+            .upsert_reminder(account_id, message_id, due_at_ms)
+            .is_err()
+        {
+            self.push_toast(ToastKind::Error, "Couldn't save Reminder.");
+            self.restore_reader_focus_if_needed(tx);
+            return false;
+        }
+        if let Some(ref notifier) = self.outbox_notifier {
+            notifier.notify_one();
+        }
+        let now_ms = normie_core::current_epoch_ms();
+        let when_label = normie_core::when::describe_when_ms(due_at_ms, now_ms, true);
+        let note = format!("Reminder set for {when_label} if nobody replies");
+        if let Some(open) = self.reader.as_mut()
+            && open.account_id == account_id
+            && open.thread_key == thread_key
+        {
+            open.reminder_due_at = Some(due_at_ms);
+            open.status_note = Some(note);
+        } else {
+            self.push_toast(ToastKind::Note, note);
+        }
+        self.version = self.version.wrapping_add(1);
+        self.restore_reader_focus_if_needed(tx);
+        true
+    }
+
+    /// Refreshes the `Unified Inbox` and clears any stale open-Reader reminder state when a
+    /// scheduled `Reminder` fires in the background [`Scheduler`].
+    pub fn on_reminder_fired(&mut self, account_id: &str, thread_key: &str) {
+        let _ = self.refresh_inbox();
+        self.pending_status = self.store.pending_status().unwrap_or_default();
+        if let Some(open) = self.reader.as_mut()
+            && open.account_id == account_id
+            && open.thread_key == thread_key
+        {
+            open.reminder_due_at = None;
+            open.status_note = Some("Reminder due — returned to Unified Inbox".to_string());
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
     /// Snoozes `key` until `until_ms`, moving it locally and remotely into `Snoozed`.
     pub fn snooze_thread(&mut self, key: &str, until_ms: i64, mut tx: Option<&mut Tx>) -> bool {
         if self.rows.iter().any(|r| r.key == key) {

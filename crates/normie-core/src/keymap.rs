@@ -206,6 +206,12 @@ pub const DEFAULT_ACTIONS: &[ActionDef] = &[
         contexts: LIST_READER,
     },
     ActionDef {
+        id: "thread.remind",
+        name: "Reminder",
+        default_keys: &[],
+        contexts: LIST_READER,
+    },
+    ActionDef {
         id: "thread.mute",
         name: "Mute",
         default_keys: &["m"],
