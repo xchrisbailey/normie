@@ -12,3 +12,7 @@ normie-core.workspace = true
 normie-sync.workspace = true
 rune.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

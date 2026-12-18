@@ -8,6 +8,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        if ProcessInfo.processInfo.arguments.contains("--fake")
+            || ProcessInfo.processInfo.environment["NORMIE_PROVIDER"] == "fake"
+        {
+            normie_ios_set_use_fake(true)
+        }
         if let appSupport = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first

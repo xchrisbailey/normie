@@ -77,6 +77,14 @@ impl NormieApp {
         self.push_toast(ToastKind::Error, msg);
     }
 
+    /// Updates network reachability state and bumps `version` to refresh the status indicator.
+    pub fn set_network_offline(&mut self, offline: bool) {
+        if self.network_offline != offline {
+            self.network_offline = offline;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
     /// Updates sync status for `account_id` and bumps `version` to refresh UI badges.
     pub fn set_sync_status(&mut self, account_id: &str, status: AccountSyncStatus) {
         if let AccountSyncStatus::Error(ref msg) = status
@@ -271,7 +279,9 @@ impl NormieApp {
         rt
     }
 
-    pub(super) fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
+    /// Builds a [`SyncObserver`] forwarding engine status, inbox refreshes, arrived `Thread`s,
+    /// pending counts, and rollback notices onto `handle`.
+    pub fn sync_observer_for_app(handle: AppHandle<NormieApp>) -> SyncObserver {
         let status_handle = handle.clone();
         let inbox_handle = handle.clone();
         let arrived_handle = handle.clone();

@@ -1,3 +1,4 @@
+import Network
 import NormieCoreBinary
 import RuneView
 import UIKit
@@ -5,6 +6,9 @@ import UIKit
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private(set) var runeViewController: RuneViewController?
+    private var pathMonitor: NWPathMonitor?
+    private let monitorQueue = DispatchQueue(label: "dev.normie.app.networkMonitor")
+    private var didEnterBackground = false
 
     func scene(
         _ scene: UIScene,
@@ -21,6 +25,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
         window.makeKeyAndVisible()
 
+        startNetworkMonitor()
+
         for urlContext in connectionOptions.urlContexts {
             RuneViewHandle.openURL(urlContext.url)
         }
@@ -29,6 +35,33 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         {
             RuneViewHandle.openURL(webpageURL)
         }
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        didEnterBackground = true
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "dev.normie.pauseSync") {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+        normie_ios_scene_did_enter_background()
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        guard didEnterBackground else { return }
+        didEnterBackground = false
+        normie_ios_scene_will_enter_foreground()
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
@@ -41,5 +74,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let webpageURL = userActivity.webpageURL {
             RuneViewHandle.openURL(webpageURL)
         }
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            normie_ios_set_network_offline(path.status != .satisfied)
+        }
+        monitor.start(queue: monitorQueue)
+        self.pathMonitor = monitor
     }
 }

@@ -1600,11 +1600,13 @@ dependencies = [
 name = "normie-ios"
 version = "0.2.6"
 dependencies = [
+ "async-trait",
  "normie-app",
  "normie-core",
  "normie-sync",
  "rune",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

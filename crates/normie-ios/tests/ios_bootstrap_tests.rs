@@ -1,4 +1,4 @@
-use normie_ios::{bootstrap_app, resolve_ios_user_data_dir, set_user_data_dir};
+use normie_ios::{bootstrap_fake_app, resolve_ios_user_data_dir, set_user_data_dir};
 use rune::Env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +30,7 @@ fn ios_bootstrap_seeds_fake_inbox_and_renders_at_iphone_safe_area() {
     set_user_data_dir(tmp.dir.clone());
     assert_eq!(resolve_ios_user_data_dir().unwrap(), tmp.dir);
 
-    let app = bootstrap_app(&tmp.dir).expect("bootstrap_app should succeed");
+    let app = bootstrap_fake_app(&tmp.dir).expect("bootstrap_fake_app should succeed");
     assert!(tmp.dir.join("normie-fake.sqlite").is_file());
 
     let mut rt = app.headless_runtime((393.0, 852.0), Env::new(true, 3.0));

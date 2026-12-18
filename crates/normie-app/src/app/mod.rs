@@ -149,6 +149,7 @@ pub struct NormieApp {
     pub sync_runtime: Option<Arc<tokio::runtime::Runtime>>,
     pub sign_in_errors: BTreeMap<AccountId, String>,
     pub sync_states: BTreeMap<AccountId, AccountSyncStatus>,
+    pub network_offline: bool,
     pub pending_status: PendingStatus,
     pub toasts: Vec<ToastMessage>,
     pub next_toast_id: u64,
@@ -260,7 +261,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     let palette = state.active_palette(system_dark);
     let titlebar_inset = cx.titlebar_inset();
     if state.settings_open {
-        return settings::view(state, palette, system_dark, titlebar_inset);
+        return settings::view(state, cx, palette, system_dark, titlebar_inset);
     }
     let mut root = if let Some(open) = &state.reader {
         reader_ui::view(state, open, palette, titlebar_inset)
@@ -276,7 +277,9 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     } else if let Some(toast) = composer_ui::outbox_toast_view(state, palette) {
         root = root.child(toast);
     }
-    if state.when_picker.open {
+    if state.add_account.open {
+        root = root.child(crate::ui::add_account::view(state, cx, palette));
+    } else if state.when_picker.open {
         root = root.child(when_picker::view(state, palette));
     } else if state.palette.open {
         root = root.child(palette::view(state, palette));
@@ -384,6 +387,7 @@ impl NormieApp {
             sync_runtime: None,
             sign_in_errors: BTreeMap::new(),
             sync_states: BTreeMap::new(),
+            network_offline: false,
             pending_status,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -743,19 +747,20 @@ impl NormieApp {
 
     /// Routes keyboard events uniformly through Settings/overlay dismissal and the central command registry.
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: Option<&mut Tx>) -> bool {
-        if self.settings_open {
-            if self.add_account.open {
-                if !ev.mods.cmd
-                    && !ev.mods.ctrl
-                    && !ev.mods.alt
-                    && matches!(ev.key, Key::Escape)
-                    && !self.add_account.busy
-                {
-                    self.add_account.close();
-                    return true;
-                }
-                return false;
+        if self.add_account.open {
+            if !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && matches!(ev.key, Key::Escape)
+                && !self.add_account.busy
+            {
+                self.add_account.close();
+                return true;
             }
+            return false;
+        }
+
+        if self.settings_open {
             if ev.mods.cmd
                 && !ev.mods.ctrl
                 && !ev.mods.alt

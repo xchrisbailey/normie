@@ -16,8 +16,8 @@ use normie_sync::accounts::{PasswordAccountSettings, PasswordProvider};
 #[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{
-    Color, Cursor, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el,
-    row, text, text_input,
+    Color, Cursor, Cx, El, Family, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col,
+    el, row, text, text_input,
 };
 
 /// Active tab inside the Settings panel.
@@ -68,6 +68,7 @@ impl SettingsTab {
 /// Builds the Settings panel view centered at the configured zen column width.
 pub fn view(
     state: &NormieApp,
+    cx: &Cx<NormieApp>,
     palette: &ThemePalette,
     system_dark: bool,
     titlebar_inset: f32,
@@ -79,7 +80,56 @@ pub fn view(
     let label_style = TextStyle::new(base_size, 500.0).family(Family::Sans);
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let col_w = state.appearance.column_width_px();
-    let top_drag_h = if titlebar_inset > 0.0 { 40.0 } else { 16.0 };
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let is_compact = cx.window_size().0 < 600.0;
+    let side_pad = if is_compact { 12.0 } else { 24.0 };
+    let top_drag_h = if titlebar_inset > 0.0 {
+        40.0_f32
+    } else {
+        16.0_f32
+    }
+    .max(safe_top);
+
+    let mut close_btn = row()
+        .key("settings-close-btn")
+        .role("button")
+        .label("Close Settings")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(if is_compact { 12.0 } else { 8.0 })
+        .py(if is_compact { 10.0 } else { 5.0 })
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .fill(palette.well)
+        .border(1.0, palette.line)
+        .on_press(|app: &mut NormieApp| {
+            app.close_settings();
+        })
+        .child(icons::svg_icon(&icons::BACK_ICON, 15.0, palette.fg2))
+        .child(text("Back").font(label_style).color(palette.fg));
+    if is_compact {
+        close_btn = close_btn.min_h(44.0).min_w(44.0);
+    }
+
+    let mut header_row = row()
+        .w_full()
+        .max_w(col_w)
+        .min_h(if is_compact { 44.0 } else { 36.0 })
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(close_btn)
+                .child(text("Settings").font(title_style).color(palette.fg)),
+        );
+    if !is_compact {
+        header_row = header_row.child(text("Esc to close").font(note_style).color(palette.fg3));
+    }
 
     let header = col()
         .key("settings-header")
@@ -90,42 +140,7 @@ pub fn view(
         .items_center()
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line)
-        .child(
-            row()
-                .w_full()
-                .max_w(col_w)
-                .h(36.0)
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            row()
-                                .key("settings-close-btn")
-                                .role("button")
-                                .label("Close Settings")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(8.0)
-                                .py(5.0)
-                                .gap(4.0)
-                                .center_y()
-                                .radius(6.0)
-                                .fill(palette.well)
-                                .border(1.0, palette.line)
-                                .on_press(|app: &mut NormieApp| {
-                                    app.close_settings();
-                                })
-                                .child(icons::svg_icon(&icons::BACK_ICON, 15.0, palette.fg2))
-                                .child(text("Back").font(label_style).color(palette.fg)),
-                        )
-                        .child(text("Settings").font(title_style).color(palette.fg)),
-                )
-                .child(text("Esc to close").font(note_style).color(palette.fg3)),
-        );
+        .child(header_row);
 
     let mut tabs = row()
         .key("settings-tabs")
@@ -133,35 +148,39 @@ pub fn view(
         .w_full()
         .max_w(col_w)
         .py(8.0)
-        .gap(6.0)
+        .gap(if is_compact { 4.0 } else { 6.0 })
         .fill(palette.ground)
         .border_sides([0.0, 0.0, 1.0, 0.0], palette.line);
 
     for &tab in SettingsTab::ALL {
         let active = state.settings_tab == tab;
-        tabs = tabs.child(
-            el().key(tab.key())
-                .role("tab")
-                .label(tab.label())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(12.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(if active {
-                    palette.sel
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |app: &mut NormieApp| {
-                    app.settings_tab = tab;
-                })
-                .child(text(tab.label()).font(label_style).color(if active {
-                    palette.fg
-                } else {
-                    palette.fg2
-                })),
-        );
+        let mut tab_el = el()
+            .key(tab.key())
+            .role("tab")
+            .label(tab.label())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(if is_compact { 10.0 } else { 12.0 })
+            .py(if is_compact { 10.0 } else { 6.0 })
+            .center()
+            .radius(6.0)
+            .fill(if active {
+                palette.sel
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |app: &mut NormieApp| {
+                app.settings_tab = tab;
+            })
+            .child(text(tab.label()).font(label_style).color(if active {
+                palette.fg
+            } else {
+                palette.fg2
+            }));
+        if is_compact {
+            tab_el = tab_el.min_h(44.0);
+        }
+        tabs = tabs.child(tab_el);
     }
 
     let body_content = match state.settings_tab {
@@ -176,6 +195,7 @@ pub fn view(
         ),
         SettingsTab::Accounts => accounts_tab(
             state,
+            is_compact,
             palette,
             heading_style,
             body_style,
@@ -230,14 +250,16 @@ pub fn view(
         .key("settings-panel")
         .w_full()
         .h_full()
-        .px(24.0)
+        .pl(side_pad + safe_left)
+        .pr(side_pad + safe_right)
+        .pb(bottom_pad)
         .items_center()
         .fill(palette.ground)
         .child(header)
         .child(tabs)
         .child(body);
     if state.add_account.open {
-        panel = panel.child(add_account::view(state, palette));
+        panel = panel.child(add_account::view(state, cx, palette));
     }
     panel
 }
@@ -261,6 +283,7 @@ fn account_kind_label(state: &NormieApp, acct: &Account) -> &'static str {
 
 fn accounts_tab(
     state: &NormieApp,
+    is_compact: bool,
     palette: &ThemePalette,
     heading_style: TextStyle,
     body_style: TextStyle,
@@ -332,9 +355,10 @@ fn accounts_tab(
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text("Its mail on this Mac is deleted; the server keeps it.")
+                        text("Its mail on this device is deleted; the server keeps it.")
                             .font(note_style)
-                            .color(palette.fg2),
+                            .color(palette.fg2)
+                            .wrap(),
                     )
                     .child(action_pill(
                         format!("settings-account-remove-cancel-{id_cancel}"),
@@ -353,8 +377,10 @@ fn accounts_tab(
                             .label(format!("Remove {} forever", acct.email))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
+                            .min_h(if is_compact { 44.0 } else { 0.0 })
                             .px(10.0)
-                            .py(5.0)
+                            .py(if is_compact { 10.0 } else { 5.0 })
+                            .center()
                             .radius(6.0)
                             .fill(palette.ansi[1])
                             .on_press(move |app: &mut NormieApp| {
@@ -376,8 +402,10 @@ fn accounts_tab(
                             .label(format!("Sign in to {} again", acct.email))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
+                            .min_h(if is_compact { 44.0 } else { 0.0 })
                             .px(10.0)
-                            .py(5.0)
+                            .py(if is_compact { 10.0 } else { 5.0 })
+                            .center()
                             .radius(6.0)
                             .fill(palette.sel)
                             .border(1.0, palette.accent)
@@ -388,32 +416,50 @@ fn accounts_tab(
                     );
                 }
                 let id_idents = acct_id.clone();
-                row_actions = row_actions.child(action_pill(
-                    format!("account-identities-btn-{id_idents}"),
-                    "Identities…",
-                    format!("Identities for {}", acct.email),
-                    true,
-                    palette,
-                    note_style,
-                    move |app| {
-                        app.open_identity_editor(&id_idents);
-                    },
-                ));
+                row_actions = row_actions.child(
+                    action_pill(
+                        format!("account-identities-btn-{id_idents}"),
+                        "Identities…",
+                        format!("Identities for {}", acct.email),
+                        true,
+                        palette,
+                        note_style,
+                        move |app| {
+                            app.open_identity_editor(&id_idents);
+                        },
+                    )
+                    .min_h(if is_compact { 44.0 } else { 0.0 }),
+                );
                 let id_rem = acct_id.clone();
-                row_actions.child(action_pill(
-                    format!("settings-account-remove-{id_rem}"),
-                    "Remove…",
-                    format!("Remove {}", acct.email),
-                    true,
-                    palette,
-                    note_style,
-                    move |app| {
-                        app.removing_account_id = Some(id_rem.clone());
-                    },
-                ))
+                row_actions.child(
+                    action_pill(
+                        format!("settings-account-remove-{id_rem}"),
+                        "Remove…",
+                        format!("Remove {}", acct.email),
+                        true,
+                        palette,
+                        note_style,
+                        move |app| {
+                            app.removing_account_id = Some(id_rem.clone());
+                        },
+                    )
+                    .min_h(if is_compact { 44.0 } else { 0.0 }),
+                )
             };
 
-            list = list.child(
+            let card_el = if is_compact {
+                col()
+                    .key(format!("settings-account-{}", acct.id))
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .gap(10.0)
+                    .fill(palette.paper)
+                    .border(1.0, palette.line)
+                    .child(info)
+                    .child(actions)
+            } else {
                 row()
                     .key(format!("settings-account-{}", acct.id))
                     .w_full()
@@ -426,51 +472,70 @@ fn accounts_tab(
                     .fill(palette.paper)
                     .border(1.0, palette.line)
                     .child(info)
-                    .child(actions),
-            );
+                    .child(actions)
+            };
+            list = list.child(card_el);
         }
         root = root.child(list);
     }
 
-    let add_bar = row()
-        .key("settings-accounts-add")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(text("Add an Account").font(body_style).color(palette.fg2))
-        .child(action_pill(
-            "settings-add-gmail".to_string(),
-            "Gmail…",
-            "Add Gmail Account".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                app.open_add_account(AddAccountMode::Gmail);
-            },
-        ))
-        .child(action_pill(
-            "settings-add-icloud".to_string(),
-            "iCloud…",
-            "Add iCloud Account".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                app.open_add_account(AddAccountMode::Icloud);
-            },
-        ))
-        .child(action_pill(
-            "settings-add-imap".to_string(),
-            "Other IMAP…",
-            "Add IMAP Account".to_string(),
-            true,
-            palette,
-            label_style,
-            |app| {
-                app.open_add_account(AddAccountMode::Imap);
-            },
-        ));
+    let gmail_btn = action_pill(
+        "settings-add-gmail".to_string(),
+        "Gmail…",
+        "Add Gmail Account".to_string(),
+        true,
+        palette,
+        label_style,
+        |app| {
+            app.open_add_account(AddAccountMode::Gmail);
+        },
+    )
+    .min_h(if is_compact { 44.0 } else { 0.0 });
+    let icloud_btn = action_pill(
+        "settings-add-icloud".to_string(),
+        "iCloud…",
+        "Add iCloud Account".to_string(),
+        true,
+        palette,
+        label_style,
+        |app| {
+            app.open_add_account(AddAccountMode::Icloud);
+        },
+    )
+    .min_h(if is_compact { 44.0 } else { 0.0 });
+    let imap_btn = action_pill(
+        "settings-add-imap".to_string(),
+        "Other IMAP…",
+        "Add IMAP Account".to_string(),
+        true,
+        palette,
+        label_style,
+        |app| {
+            app.open_add_account(AddAccountMode::Imap);
+        },
+    )
+    .min_h(if is_compact { 44.0 } else { 0.0 });
+
+    let add_bar = if is_compact {
+        col()
+            .key("settings-accounts-add")
+            .w_full()
+            .gap(8.0)
+            .child(text("Add an Account").font(body_style).color(palette.fg2))
+            .child(icloud_btn.w_full())
+            .child(imap_btn.w_full())
+            .child(gmail_btn.w_full())
+    } else {
+        row()
+            .key("settings-accounts-add")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text("Add an Account").font(body_style).color(palette.fg2))
+            .child(gmail_btn)
+            .child(icloud_btn)
+            .child(imap_btn)
+    };
 
     root = root.child(add_bar);
     if let Some(ed) = &state.identity_editor {

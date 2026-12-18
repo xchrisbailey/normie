@@ -9,8 +9,8 @@ use normie_sync::accounts::{
     SecurityMode, ServerEndpointInput,
 };
 use rune::{
-    Color, Cursor, El, Family, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text,
-    text_input,
+    Color, Cursor, Cx, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    row, text, text_input,
 };
 
 /// Provider mode selected in the Add `Account` modal.
@@ -208,13 +208,18 @@ fn parse_port(raw: &str, kind: &str, field: &str) -> Result<u16, AccountSetupErr
 }
 
 /// Renders the Add / Re-auth `Account` modal overlay.
-pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
+pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El {
     let f = &state.add_account;
     let base_size = f32::from(state.appearance.size);
     let title_style = TextStyle::new(base_size + 2.0, 600.0).family(Family::Sans);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let label_style = TextStyle::new(base_size, 500.0).family(Family::Sans);
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
+    let is_compact = cx.window_size().0 < 600.0;
+    let min_touch = if is_compact { 44.0 } else { 0.0 };
+    let body_max_h = (cx.window_size().1 - safe_top - bottom_pad - 200.0).max(110.0);
 
     let title = if let Some(ref email) = f.reauth_email {
         format!("Sign in to {email} again")
@@ -230,8 +235,10 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .key("add-account-modal")
         .role("dialog")
         .label(title.clone())
-        .w(500.0)
-        .padding(20.0)
+        .w_full()
+        .max_w(500.0)
+        .max_h_full()
+        .padding(if is_compact { 16.0 } else { 20.0 })
         .gap(12.0)
         .radius(12.0)
         .fill(palette.paper)
@@ -272,8 +279,10 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     .label(label)
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .px(10.0)
-                    .py(5.0)
+                    .min_h(min_touch)
+                    .px(if is_compact { 12.0 } else { 10.0 })
+                    .py(if is_compact { 10.0 } else { 5.0 })
+                    .center()
                     .radius(6.0)
                     .fill(if active { palette.sel } else { palette.well })
                     .border(1.0, if active { palette.accent } else { palette.line })
@@ -294,14 +303,23 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         card = card.child(mode_bar);
     }
 
+    let mut form_body = col()
+        .key("add-account-body")
+        .w_full()
+        .max_h(body_max_h)
+        .min_h(0.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default());
+
     match f.mode {
         AddAccountMode::Gmail => {
-            card = card
+            form_body = form_body
                 .child(
                     text("Sign in with Google in your browser. Normie uses PKCE with a local loopback redirect.")
                         .key("add-account-gmail-help")
                         .font(note_style)
-                        .color(palette.fg2),
+                        .color(palette.fg2)
+                        .wrap(),
                 )
                 .child(
                     col()
@@ -314,6 +332,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                             "you@gmail.com",
                             false,
                             f.error_field.as_deref() == Some("email"),
+                            min_touch,
                             palette,
                             body_style,
                             |app| &mut app.add_account.email,
@@ -322,11 +341,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         }
         AddAccountMode::Icloud | AddAccountMode::Imap => {
             if f.mode == AddAccountMode::Icloud {
-                card = card.child(
+                form_body = form_body.child(
                     text("Sign in with your @icloud.com address and an app-specific password from account.apple.com.")
                         .key("add-account-icloud-help")
                         .font(note_style)
-                        .color(palette.fg2),
+                        .color(palette.fg2)
+                        .wrap(),
                 );
             }
 
@@ -335,7 +355,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             } else {
                 "you@example.com"
             };
-            card = card.child(
+            form_body = form_body.child(
                 col()
                     .key("add-account-email-row")
                     .gap(4.0)
@@ -346,6 +366,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                         email_ph,
                         false,
                         f.error_field.as_deref() == Some("email"),
+                        min_touch,
                         palette,
                         body_style,
                         |app| &mut app.add_account.email,
@@ -353,7 +374,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             );
 
             if f.mode == AddAccountMode::Imap {
-                card = card.child(
+                form_body = form_body.child(
                     col()
                         .key("add-account-user-row")
                         .gap(4.0)
@@ -364,6 +385,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                             "Same as email",
                             false,
                             false,
+                            min_touch,
                             palette,
                             body_style,
                             |app| &mut app.add_account.user,
@@ -382,6 +404,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 pw_ph,
                 true,
                 f.error_field.as_deref() == Some("password"),
+                min_touch,
                 palette,
                 body_style,
                 |app| &mut app.add_account.password,
@@ -389,7 +412,7 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             if f.reauth_account_id.is_some() {
                 pw_field = pw_field.autofocus();
             }
-            card = card.child(
+            form_body = form_body.child(
                 col()
                     .key("add-account-password-row")
                     .gap(4.0)
@@ -398,10 +421,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
             );
 
             if f.mode == AddAccountMode::Imap {
-                card = card
+                form_body = form_body
                     .child(
                         server_row(
                             "IMAP",
+                            is_compact,
+                            min_touch,
                             "add-account-imap-host",
                             "imap.example.com",
                             &f.imap_host,
@@ -423,6 +448,8 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     .child(
                         server_row(
                             "SMTP",
+                            is_compact,
+                            min_touch,
                             "add-account-smtp-host",
                             "smtp.example.com",
                             &f.smtp_host,
@@ -453,8 +480,10 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                                     .checked(f.saves_sent)
                                     .focusable(true)
                                     .cursor(Cursor::Pointer)
+                                    .min_h(min_touch)
                                     .px(10.0)
-                                    .py(5.0)
+                                    .py(if is_compact { 10.0 } else { 5.0 })
+                                    .center_y()
                                     .radius(6.0)
                                     .fill(if f.saves_sent {
                                         palette.sel
@@ -488,13 +517,16 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
     }
 
     if let Some(ref err) = f.error {
-        card = card.child(
+        form_body = form_body.child(
             text(err)
                 .key("add-account-error")
                 .font(note_style)
-                .color(palette.ansi[1]),
+                .color(palette.ansi[1])
+                .wrap(),
         );
     }
+
+    card = card.child(form_body);
 
     let submit_label = if f.busy {
         if f.mode == AddAccountMode::Gmail {
@@ -525,8 +557,11 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 } else {
                     Cursor::Pointer
                 })
-                .px(12.0)
-                .py(6.0)
+                .min_h(min_touch)
+                .min_w(min_touch)
+                .px(14.0)
+                .py(if is_compact { 10.0 } else { 6.0 })
+                .center()
                 .radius(6.0)
                 .fill(palette.well)
                 .border(1.0, palette.line)
@@ -547,8 +582,11 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                 } else {
                     Cursor::Pointer
                 })
-                .px(14.0)
-                .py(6.0)
+                .min_h(min_touch)
+                .min_w(min_touch)
+                .px(16.0)
+                .py(if is_compact { 10.0 } else { 6.0 })
+                .center()
                 .radius(6.0)
                 .fill(palette.accent)
                 .on_press(|app: &mut NormieApp, tx: &mut Tx| {
@@ -575,6 +613,10 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
 
     el().key("add-account-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
+        .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
+        .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
+        .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
         .center()
         .fill(Color {
             r: 0.0,
@@ -592,6 +634,7 @@ fn input_field(
     placeholder: &'static str,
     secure: bool,
     bad: bool,
+    min_touch: f32,
     palette: &ThemePalette,
     body_style: TextStyle,
     selector: fn(&mut NormieApp) -> &mut TextEdit,
@@ -600,8 +643,9 @@ fn input_field(
         .key(key)
         .label(placeholder)
         .w_full()
+        .min_h(min_touch)
         .px(10.0)
-        .py(7.0)
+        .py(if min_touch > 0.0 { 11.0 } else { 7.0 })
         .radius(6.0)
         .fill(palette.well)
         .border(1.0, if bad { palette.ansi[1] } else { palette.line2 })
@@ -619,6 +663,8 @@ fn input_field(
 #[allow(clippy::too_many_arguments)]
 fn server_row(
     title: &'static str,
+    is_compact: bool,
+    min_touch: f32,
     host_key: &'static str,
     host_ph: &'static str,
     host_edit: &TextEdit,
@@ -648,8 +694,10 @@ fn server_row(
                 .label(format!("{title} {label}"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(5.0)
+                .min_h(min_touch)
+                .px(if is_compact { 10.0 } else { 8.0 })
+                .py(if is_compact { 10.0 } else { 5.0 })
+                .center()
                 .radius(5.0)
                 .fill(if active { palette.sel } else { palette.well })
                 .border(1.0, if active { palette.accent } else { palette.line })
@@ -664,20 +712,38 @@ fn server_row(
         );
     }
 
-    col()
-        .gap(4.0)
-        .child(text(title).font(note_style).color(palette.fg2))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(el().grow(1.0).child(input_field(
-                    host_key, host_edit, host_ph, false, host_bad, palette, body_style, host_sel,
-                )))
-                .child(el().w(72.0).child(input_field(
-                    port_key, port_edit, "Port", false, port_bad, palette, body_style, port_sel,
-                )))
-                .child(sec_row),
-        )
+    let host_el = el().grow(1.0).min_w(0.0).child(input_field(
+        host_key, host_edit, host_ph, false, host_bad, min_touch, palette, body_style, host_sel,
+    ));
+    let port_el = el().w(72.0).child(input_field(
+        port_key, port_edit, "Port", false, port_bad, min_touch, palette, body_style, port_sel,
+    ));
+
+    if is_compact {
+        col()
+            .gap(6.0)
+            .child(text(title).font(note_style).color(palette.fg2))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(host_el)
+                    .child(port_el),
+            )
+            .child(sec_row)
+    } else {
+        col()
+            .gap(4.0)
+            .child(text(title).font(note_style).color(palette.fg2))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(host_el)
+                    .child(port_el)
+                    .child(sec_row),
+            )
+    }
 }
