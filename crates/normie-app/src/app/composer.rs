@@ -199,7 +199,7 @@ impl NormieApp {
             }
             return 0;
         }
-        let current_bytes: usize = self
+        let mut total_bytes: usize = self
             .composer
             .as_ref()
             .map(|c| {
@@ -209,8 +209,6 @@ impl NormieApp {
                     .sum()
             })
             .unwrap_or(0);
-        let mut total_bytes = current_bytes;
-        let mut added = 0usize;
         let mut first_err: Option<String> = None;
         let mut new_payloads = Vec::new();
         for path in paths {
@@ -225,13 +223,75 @@ impl NormieApp {
                     }
                     total_bytes += size;
                     new_payloads.push(payload);
-                    added += 1;
                 }
                 Err(err) => {
                     first_err.get_or_insert(err);
                 }
             }
         }
+        self.finish_composer_attach(new_payloads, first_err, tx)
+    }
+
+    /// Materializes picked Rune [`rune::FileHandle`]s into the app-managed staging area
+    /// and attaches them to the active Composer.
+    pub fn attach_composer_handles(
+        &mut self,
+        handles: &[rune::FileHandle],
+        tx: Option<&mut Tx>,
+    ) -> usize {
+        if self.composer.is_none() || handles.is_empty() {
+            if let Some(c) = self.composer.as_mut() {
+                c.drop_hover = false;
+            }
+            return 0;
+        }
+        let mut total_bytes: usize = self
+            .composer
+            .as_ref()
+            .map(|c| {
+                c.attachments
+                    .iter()
+                    .map(|a| a.size_bytes.unwrap_or(0) as usize)
+                    .sum()
+            })
+            .unwrap_or(0);
+        let mut first_err: Option<String> = None;
+        let mut new_payloads = Vec::new();
+        for handle in handles {
+            if let Some(size) = handle.size()
+                && total_bytes + size as usize > MAX_ATTACHMENT_BYTES
+            {
+                first_err.get_or_insert_with(|| "Attachments exceed the 25 MB limit.".to_string());
+                break;
+            }
+            match self.attachments.stage_composer_handle(handle) {
+                Ok(payload) => {
+                    let size = payload.size_bytes.unwrap_or(0) as usize;
+                    if total_bytes + size > MAX_ATTACHMENT_BYTES {
+                        self.attachments.remove_staged_file(&payload);
+                        first_err.get_or_insert_with(|| {
+                            "Attachments exceed the 25 MB limit.".to_string()
+                        });
+                        break;
+                    }
+                    total_bytes += size;
+                    new_payloads.push(payload);
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        self.finish_composer_attach(new_payloads, first_err, tx)
+    }
+
+    fn finish_composer_attach(
+        &mut self,
+        new_payloads: Vec<AttachmentPayload>,
+        first_err: Option<String>,
+        tx: Option<&mut Tx>,
+    ) -> usize {
+        let added = new_payloads.len();
         if let Some(c) = self.composer.as_mut() {
             c.drop_hover = false;
             c.attachments.extend(new_payloads);
@@ -244,9 +304,50 @@ impl NormieApp {
         added
     }
 
-    /// Opens the native file chooser (`NSOpenPanel` / test stub) and attaches selected files.
+    /// Opens the native file chooser (`UIDocumentPickerViewController` via Rune `Tx::pick_files`
+    /// on iOS, `NSOpenPanel` on macOS, or an injected test stub) and attaches selected files.
     pub fn pick_composer_attachments(&mut self, tx: Option<&mut Tx>) -> usize {
         if self.composer.is_none() {
+            return 0;
+        }
+        if !self.attachments.uses_system_open_chooser() {
+            return match self.attachments.choose_attachments() {
+                Ok(paths) => self.attach_composer_paths(&paths, tx),
+                Err(err) => {
+                    if let Some(c) = self.composer.as_mut() {
+                        c.error = Some(err);
+                    }
+                    self.version = self.version.wrapping_add(1);
+                    0
+                }
+            };
+        }
+        if self.attachments.uses_rune_file_picker() {
+            if let Some(tx) = tx {
+                tx.pick_files(
+                    rune::FileDialogOptions {
+                        title: "Attach Files".to_string(),
+                        ..Default::default()
+                    },
+                    |app: &mut NormieApp, res, tx| match res {
+                        Ok(Some(handles)) => {
+                            app.attach_composer_handles(&handles, Some(tx));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if let Some(c) = app.composer.as_mut() {
+                                c.error = Some(err.to_string());
+                            }
+                            app.version = app.version.wrapping_add(1);
+                        }
+                    },
+                );
+                return 0;
+            }
+            if let Some(c) = self.composer.as_mut() {
+                c.error = Some("file picker requires an active UI transaction".to_string());
+            }
+            self.version = self.version.wrapping_add(1);
             return 0;
         }
         match self.attachments.choose_attachments() {
@@ -261,19 +362,99 @@ impl NormieApp {
         }
     }
 
-    /// Removes attachment at `index` from the active Composer.
-    pub fn remove_composer_attachment(&mut self, index: usize, tx: Option<&mut Tx>) -> bool {
-        let Some(c) = self.composer.as_mut() else {
+    /// Opens the native photo library picker (`PHPickerViewController` via Rune `Tx::pick_photos`
+    /// on iOS, or an injected test stub) and attaches selected photos.
+    pub fn pick_composer_photos(&mut self, tx: Option<&mut Tx>) -> usize {
+        if self.composer.is_none() {
+            return 0;
+        }
+        if !self.attachments.uses_system_photo_chooser() {
+            return match self.attachments.choose_photos() {
+                Ok(handles) => self.attach_composer_handles(&handles, tx),
+                Err(err) => {
+                    if let Some(c) = self.composer.as_mut() {
+                        c.error = Some(err);
+                    }
+                    self.version = self.version.wrapping_add(1);
+                    0
+                }
+            };
+        }
+        if let Some(tx) = tx {
+            tx.pick_photos(
+                rune::PhotoPickerOptions::new()
+                    .filter(rune::PhotoFilter::Images)
+                    .unlimited()
+                    .representation(rune::PhotoRepresentation::Compatible),
+                |app: &mut NormieApp, res, tx| match res {
+                    Ok(Some(handles)) => {
+                        app.attach_composer_handles(&handles, Some(tx));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if let Some(c) = app.composer.as_mut() {
+                            c.error = Some(err.to_string());
+                        }
+                        app.version = app.version.wrapping_add(1);
+                    }
+                },
+            );
+            return 0;
+        }
+        match self.attachments.choose_photos() {
+            Ok(handles) => self.attach_composer_handles(&handles, None),
+            Err(err) => {
+                if let Some(c) = self.composer.as_mut() {
+                    c.error = Some(err);
+                }
+                self.version = self.version.wrapping_add(1);
+                0
+            }
+        }
+    }
+
+    fn is_attachment_referenced_in_outbox(&self, payload: &AttachmentPayload) -> bool {
+        let Some(ref path) = payload.path else {
             return false;
         };
-        if index >= c.attachments.len() {
-            return false;
+        self.outbox_items.iter().any(|item| {
+            item.message
+                .attachments
+                .iter()
+                .any(|att| att.path.as_deref() == Some(path.as_str()))
+        })
+    }
+
+    /// Removes attachment at `index` from the active Composer.
+    pub fn remove_composer_attachment(&mut self, index: usize, tx: Option<&mut Tx>) -> bool {
+        let removed = {
+            let Some(c) = self.composer.as_mut() else {
+                return false;
+            };
+            if index >= c.attachments.len() {
+                return false;
+            }
+            let removed = c.attachments.remove(index);
+            c.error = None;
+            removed
+        };
+        if !self.is_attachment_referenced_in_outbox(&removed) {
+            self.attachments.remove_staged_file(&removed);
         }
-        c.attachments.remove(index);
-        c.error = None;
         self.mark_composer_dirty(tx);
         self.version = self.version.wrapping_add(1);
         true
+    }
+
+    /// Cleans up stale Composer staged attachment files no longer referenced by active Composer,
+    /// saved `Drafts`, or pending `Outbox` items.
+    pub fn cleanup_stale_composer_attachments(&self) {
+        let active = self
+            .composer
+            .as_ref()
+            .map_or(&[][..], |c| c.attachments.as_slice());
+        self.attachments
+            .cleanup_stale_staged_files(&self.store, active);
     }
 
     /// Discards the active Composer draft from SQLite (and queues server Drafts deletion) and closes Composer.
@@ -281,6 +462,11 @@ impl NormieApp {
         let Some(composer) = self.composer.take() else {
             return false;
         };
+        for att in &composer.attachments {
+            if !self.is_attachment_referenced_in_outbox(att) {
+                self.attachments.remove_staged_file(att);
+            }
+        }
         if let Some(draft_id) = composer.draft_id
             && let Ok(Some(account_id)) = self.store.delete_draft(draft_id)
             && let Some(ref req) = self.drafts_requester
@@ -563,6 +749,7 @@ impl NormieApp {
         self.outbox_items = self.store.list_outbox().unwrap_or_default();
         self.pending_status = self.store.pending_status().unwrap_or_default();
         self.outbox_clock_ms = normie_core::current_epoch_ms();
+        self.cleanup_stale_composer_attachments();
         if let Some(ref handler) = self.outbox_bg_task_handler {
             handler(has_pending_immediate_outbox_items(&self.outbox_items));
         }

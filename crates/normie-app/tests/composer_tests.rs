@@ -1288,6 +1288,578 @@ fn mobile_composer_flushes_dirty_draft_on_background_rest_before_autosave_deboun
     assert!(!rt.state.composer.as_ref().unwrap().dirty);
 }
 
+struct ProviderDoc {
+    bytes: Vec<u8>,
+    mime: &'static str,
+}
+
+impl rune::FileHandleProvider for ProviderDoc {
+    fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        Ok(Box::new(std::io::Cursor::new(self.bytes.clone())))
+    }
+
+    fn mime(&self) -> Option<&str> {
+        Some(self.mime)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(self.bytes.len() as u64)
+    }
+}
+
+#[test]
+fn attachment_service_materializes_file_handles_into_staging_dir_and_cleans_stale_files() {
+    use base64::Engine as _;
+    use normie_app::attachments::{MAX_ATTACHMENT_BYTES, staged_attachment_cleanup_needed};
+    use normie_core::domain::{DraftContent, OutgoingMessage};
+
+    let tmp = TempDir::new("staging");
+    let staging_dir = tmp.0.join("composer-attachments");
+    let external_file = tmp.0.join("external.txt");
+    std::fs::write(&external_file, b"keep external file").unwrap();
+
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let service = AttachmentService::default().with_staging_dir(staging_dir.clone());
+
+    // 1. Materialize a pathless security-scoped style FileHandle and an ephemeral photo FileHandle.
+    let doc_bytes = b"%PDF-1.4\nsecurity-scoped-doc".to_vec();
+    let doc_handle = rune::FileHandle::from_provider(
+        "../../report:final.pdf",
+        ProviderDoc {
+            bytes: doc_bytes.clone(),
+            mime: "application/pdf",
+        },
+    );
+    let photo_bytes = b"\xff\xd8\xff\xe0jpeg-photo-bytes".to_vec();
+    let photo_handle =
+        rune::FileHandle::from_bytes("IMG_0001.jpeg", photo_bytes.clone()).with_mime("image/jpeg");
+
+    let doc_payload = service.stage_composer_handle(&doc_handle).unwrap();
+    let photo_payload = service.stage_composer_handle(&photo_handle).unwrap();
+
+    assert_eq!(doc_payload.filename, "report_final.pdf");
+    assert_eq!(doc_payload.content_type, "application/pdf");
+    assert_eq!(doc_payload.size_bytes, Some(doc_bytes.len() as u64));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&doc_payload.content_base64)
+            .unwrap(),
+        doc_bytes
+    );
+    let doc_staged = PathBuf::from(doc_payload.path.as_deref().unwrap());
+    assert!(doc_staged.starts_with(&staging_dir));
+    assert_eq!(std::fs::read(&doc_staged).unwrap(), doc_bytes);
+
+    assert_eq!(photo_payload.filename, "IMG_0001.jpeg");
+    assert_eq!(photo_payload.content_type, "image/jpeg");
+    let photo_staged = PathBuf::from(photo_payload.path.as_deref().unwrap());
+    assert!(photo_staged.starts_with(&staging_dir));
+    assert_eq!(std::fs::read(&photo_staged).unwrap(), photo_bytes);
+
+    // Dropping original FileHandles leaves materialized staged copies intact across suspension.
+    drop(doc_handle);
+    drop(photo_handle);
+    assert!(doc_staged.is_file());
+    assert!(photo_staged.is_file());
+
+    // 2. Oversized FileHandle (> 25 MB) is refused without leaving a staged file behind.
+    let huge_handle = rune::FileHandle::from_provider(
+        "huge.bin",
+        ProviderDoc {
+            bytes: vec![0u8; MAX_ATTACHMENT_BYTES + 1],
+            mime: "application/octet-stream",
+        },
+    );
+    assert!(service.stage_composer_handle(&huge_handle).is_err());
+
+    // 3. Stale staged files are cleaned up while active composer, draft, and outbox files stay.
+    let stale_handle = rune::FileHandle::from_bytes("stale.txt", b"old".to_vec());
+    let stale_payload = service.stage_composer_handle(&stale_handle).unwrap();
+    let stale_path = PathBuf::from(stale_payload.path.as_deref().unwrap());
+    assert!(stale_path.is_file());
+
+    let draft_handle = rune::FileHandle::from_bytes("draft.txt", b"draft".to_vec());
+    let draft_payload = service.stage_composer_handle(&draft_handle).unwrap();
+    let draft_path = PathBuf::from(draft_payload.path.as_deref().unwrap());
+    store
+        .save_draft(
+            None,
+            &DraftContent {
+                account_id: "fake:me@example.com".to_string(),
+                attachments: vec![draft_payload],
+                ..DraftContent::default()
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+    store
+        .enqueue_outbox(
+            &OutgoingMessage {
+                account_id: "fake:me@example.com".to_string(),
+                from: Address {
+                    name: None,
+                    address: "me@example.com".to_string(),
+                },
+                to: vec![Address {
+                    name: None,
+                    address: "alice@example.com".to_string(),
+                }],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Outbox".to_string(),
+                body: "Body".to_string(),
+                in_reply_to: None,
+                references: None,
+                attachments: vec![photo_payload.clone()],
+                remind_at: None,
+            },
+            "<outbox-stage@example.com>",
+            1_700_000_005_000,
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+    assert!(staged_attachment_cleanup_needed(&staging_dir));
+    service.cleanup_stale_staged_files(&store, std::slice::from_ref(&doc_payload));
+
+    assert!(!stale_path.exists(), "stale staged file must be removed");
+    assert!(
+        doc_staged.is_file(),
+        "active composer staged file must stay"
+    );
+    assert!(photo_staged.is_file(), "outbox staged file must stay");
+    assert!(draft_path.is_file(), "draft staged file must stay");
+    assert!(
+        external_file.is_file(),
+        "external file must never be touched"
+    );
+
+    // 4. remove_staged_file deletes staged files inside staging_dir, never external files.
+    service.remove_staged_file(&doc_payload);
+    assert!(!doc_staged.exists());
+    service.remove_staged_file(&normie_core::domain::AttachmentPayload {
+        filename: "external.txt".to_string(),
+        content_type: "text/plain".to_string(),
+        content_base64: String::new(),
+        path: Some(external_file.to_string_lossy().to_string()),
+        size_bytes: Some(18),
+    });
+    assert!(external_file.is_file());
+}
+
+#[test]
+fn mobile_composer_attaches_files_and_photos_via_rune_pickers_and_removes_staged_files() {
+    let tmp = TempDir::new("mobile-pickers");
+    let db = tmp.0.join("test.sqlite");
+    let staging_dir = tmp.0.join("composer-attachments");
+    let staging_dir_init = staging_dir.clone();
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_attachment_service(
+                    AttachmentService::default()
+                        .with_staging_dir(staging_dir_init.clone())
+                        .with_rune_file_picker(true),
+                )
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+
+    let kb_top = 852.0 - 310.0;
+    let (photo_btn_rect, _) = rt
+        .presented("composer-attach-photo-btn")
+        .expect("mobile composer-attach-photo-btn");
+    assert!(
+        photo_btn_rect[3] >= 44.0
+            && photo_btn_rect[1] >= safe_area[0]
+            && photo_btn_rect[1] + photo_btn_rect[3] <= kb_top,
+        "composer-attach-photo-btn geometry invalid: {photo_btn_rect:?}"
+    );
+    assert!(rt.overflow_warnings().is_empty());
+
+    // 1. Tap Attach Files -> triggers Tx::pick_files -> resolve with pathless security-scoped FileHandle.
+    rt.try_click("composer-attach-btn").unwrap();
+    assert!(rt.file_dialog().is_some(), "expected Rune file picker open");
+    assert!(rt.file_dialog_handles());
+    assert!(rt.file_dialog_multiple());
+    let file_bytes = b"%PDF-1.4\nmobile-agenda".to_vec();
+    let doc_handle = rune::FileHandle::from_provider(
+        "agenda.pdf",
+        ProviderDoc {
+            bytes: file_bytes.clone(),
+            mime: "application/pdf",
+        },
+    );
+    rt.resolve_file_dialog_handles(Some(vec![doc_handle]))
+        .unwrap();
+    rt.frame(1.0 / 60.0);
+
+    let c = rt.state.composer.as_ref().unwrap();
+    assert_eq!(c.attachments.len(), 1);
+    assert_eq!(c.attachments[0].filename, "agenda.pdf");
+    let staged_doc = PathBuf::from(c.attachments[0].path.as_deref().unwrap());
+    assert!(staged_doc.starts_with(&staging_dir));
+    assert_eq!(std::fs::read(&staged_doc).unwrap(), file_bytes);
+
+    // 2. Tap Attach Photos -> triggers Tx::pick_photos -> resolve with photo FileHandle.
+    rt.try_click("composer-attach-photo-btn").unwrap();
+    assert!(
+        rt.file_dialog().is_some(),
+        "expected Rune photo picker open"
+    );
+    assert!(rt.file_dialog_handles());
+    assert!(rt.file_dialog_multiple());
+    let photo_bytes = b"\xff\xd8\xff\xe0mobile-jpeg-bytes".to_vec();
+    let photo_handle =
+        rune::FileHandle::from_bytes("IMG_0042.jpeg", photo_bytes.clone()).with_mime("image/jpeg");
+    rt.resolve_file_dialog_handles(Some(vec![photo_handle]))
+        .unwrap();
+    rt.frame(1.0 / 60.0);
+
+    let c = rt.state.composer.as_ref().unwrap();
+    assert_eq!(c.attachments.len(), 2);
+    assert_eq!(c.attachments[1].filename, "IMG_0042.jpeg");
+    let staged_photo = PathBuf::from(c.attachments[1].path.as_deref().unwrap());
+    assert!(staged_photo.starts_with(&staging_dir));
+    assert_eq!(std::fs::read(&staged_photo).unwrap(), photo_bytes);
+
+    // 3. Cancelling photo picker preserves existing attachments and sets no error.
+    rt.try_click("composer-attach-photo-btn").unwrap();
+    rt.resolve_file_dialog_handles(None).unwrap();
+    rt.frame(1.0 / 60.0);
+    let c = rt.state.composer.as_ref().unwrap();
+    assert_eq!(c.attachments.len(), 2);
+    assert!(c.error.is_none());
+
+    // 4. Mobile attachment chips and remove buttons must be >= 44 pt and have no overflow warnings.
+    for idx in 0..2 {
+        let (chip_rect, _) = rt
+            .presented(&format!("composer-attachment-{idx}"))
+            .expect("attachment chip");
+        let (rem_rect, _) = rt
+            .presented(&format!("composer-attachment-remove-{idx}"))
+            .expect("attachment remove button");
+        assert!(
+            chip_rect[3] >= 44.0,
+            "attachment chip {idx} height {} < 44pt",
+            chip_rect[3]
+        );
+        assert!(
+            rem_rect[2] >= 44.0 && rem_rect[3] >= 44.0,
+            "attachment remove button {idx} size {:?} < 44x44pt",
+            &rem_rect[2..4]
+        );
+    }
+    let warnings = rt.overflow_warnings();
+    assert!(
+        warnings.is_empty(),
+        "unexpected overflow warnings with mobile attachment chips: {warnings:?}"
+    );
+
+    // 5. Remove first attachment -> removed from Composer and its staged file is cleaned up.
+    rt.try_click("composer-attachment-remove-0").unwrap();
+    let c = rt.state.composer.as_ref().unwrap();
+    assert_eq!(c.attachments.len(), 1);
+    assert_eq!(c.attachments[0].filename, "IMG_0042.jpeg");
+    assert!(
+        !staged_doc.exists(),
+        "removed staged file should be deleted"
+    );
+    assert!(staged_photo.is_file(), "remaining staged file must stay");
+}
+
+#[test]
+fn mobile_composer_file_and_photo_attachments_send_multipart_mime_over_mock_smtp_and_exclude_removed()
+ {
+    use normie_core::mime::{extract_attachment_content, extract_attachments};
+    use normie_sync::mock_smtp::{MockSmtpAuthMode, MockSmtpConfig, MockSmtpServer};
+    use normie_sync::scheduler::{MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent};
+    use normie_sync::smtp::{MailSendTransport, SmtpAuth, SmtpConfig, SmtpSecurity};
+
+    let tmp = TempDir::new("mobile-smtp-mime");
+    let db = tmp.0.join("test.sqlite");
+    let staging_dir = tmp.0.join("composer-attachments");
+    let staging_dir_init = staging_dir.clone();
+    let store = Store::open(&db).unwrap();
+    let acct_id = "imap:me@example.com";
+    store
+        .upsert_account(acct_id, AccountKind::Imap, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct_id, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct_id,
+            &[Mailbox {
+                path: "INBOX".to_string(),
+                role: Some(MailboxRole::Inbox),
+            }],
+        )
+        .unwrap();
+    let store_check = store.clone();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Imap,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_undo_send_ms(20)
+                .with_attachment_service(
+                    AttachmentService::default()
+                        .with_staging_dir(staging_dir_init.clone())
+                        .with_rune_file_picker(true),
+                )
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.try_click("composer-to").unwrap();
+    for ch in "recipient@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject").unwrap();
+    for ch in "iPhone Attachments".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body").unwrap();
+    for ch in "See attached **files**.".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    // Attach document via Tx::pick_files
+    let pdf_bytes = b"%PDF-1.4\niPhone-document-bytes".to_vec();
+    rt.try_click("composer-attach-btn").unwrap();
+    rt.resolve_file_dialog_handles(Some(vec![rune::FileHandle::from_provider(
+        "report.pdf",
+        ProviderDoc {
+            bytes: pdf_bytes.clone(),
+            mime: "application/pdf",
+        },
+    )]))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+
+    // Attach two photos via Tx::pick_photos
+    let removed_jpg = b"\xff\xd8\xff\xe0removed-photo".to_vec();
+    let kept_png = b"\x89PNG\r\n\x1a\nkept-photo".to_vec();
+    rt.try_click("composer-attach-photo-btn").unwrap();
+    rt.resolve_file_dialog_handles(Some(vec![
+        rune::FileHandle::from_bytes("IMG_0001.jpeg", removed_jpg).with_mime("image/jpeg"),
+        rune::FileHandle::from_bytes("IMG_0002.png", kept_png.clone()).with_mime("image/png"),
+    ]))
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.composer.as_ref().unwrap().attachments.len(), 3);
+
+    // Remove the middle photo before sending
+    rt.try_click("composer-attachment-remove-1").unwrap();
+    assert_eq!(rt.state.composer.as_ref().unwrap().attachments.len(), 2);
+
+    // Send -> queues Outbox in SQLite
+    rt.try_click("composer-send-btn").unwrap();
+    assert!(rt.state.composer.is_none());
+    let outbox = store_check.list_outbox().unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].message.attachments.len(), 2);
+    let staged_paths: Vec<PathBuf> = outbox[0]
+        .message
+        .attachments
+        .iter()
+        .map(|a| PathBuf::from(a.path.as_deref().unwrap()))
+        .collect();
+    assert!(
+        staged_paths
+            .iter()
+            .all(|p| p.starts_with(&staging_dir) && p.is_file())
+    );
+
+    // Drop UI runtime to simulate app suspension/handle drop; send from SQLite Outbox via Scheduler + MockSmtpServer.
+    drop(rt);
+
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let _guard = tokio_rt.enter();
+    let smtp_srv = tokio_rt
+        .block_on(MockSmtpServer::start(MockSmtpConfig {
+            auth: MockSmtpAuthMode::None,
+        }))
+        .unwrap();
+
+    let router = Arc::new(MapSmtpRouter::new());
+    router.insert(
+        acct_id,
+        Arc::new(MailSendTransport::new(SmtpConfig {
+            host: "127.0.0.1".to_string(),
+            port: smtp_srv.port(),
+            security: SmtpSecurity::Plaintext,
+            auth: SmtpAuth::None,
+            tls_config: None,
+            timeout: std::time::Duration::from_secs(5),
+        })),
+    );
+    let sent_events = Arc::new(std::sync::Mutex::new(Vec::<SchedulerEvent>::new()));
+    let sent_events_cb = Arc::clone(&sent_events);
+    let sched = Arc::new(
+        Scheduler::new(store_check.clone(), router, SchedulerConfig::default())
+            .with_event_callback(Arc::new(move |ev| {
+                sent_events_cb.lock().unwrap().push(ev);
+            })),
+    );
+    let sched_handle = sched.spawn();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if sent_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SchedulerEvent::OutboxSent { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    tokio_rt.block_on(sched_handle.stop());
+
+    let received = tokio_rt.block_on(async { smtp_srv.state().lock().await.received.clone() });
+    assert_eq!(received.len(), 1, "expected 1 SMTP message");
+    let raw = &received[0].raw_data;
+    let parsed_atts = extract_attachments(raw);
+    let names: Vec<&str> = parsed_atts.iter().map(|a| a.filename.as_str()).collect();
+    assert_eq!(names, vec!["report.pdf", "IMG_0002.png"]);
+
+    let att0 = extract_attachment_content(raw, 0).unwrap();
+    assert_eq!(att0.filename, "report.pdf");
+    assert_eq!(att0.content_type, "application/pdf");
+    assert_eq!(att0.content, pdf_bytes);
+
+    let att1 = extract_attachment_content(raw, 1).unwrap();
+    assert_eq!(att1.filename, "IMG_0002.png");
+    assert_eq!(att1.content_type, "image/png");
+    assert_eq!(att1.content, kept_png);
+
+    // Refreshing Outbox after send cleans up now-sent staged files.
+    let app_after = NormieApp::from_store(store_check, Appearance::default(), ColorMode::Dark)
+        .unwrap()
+        .with_attachment_staging_dir(staging_dir);
+    for p in staged_paths {
+        assert!(
+            !p.exists(),
+            "sent staged attachment {} should be cleaned",
+            p.display()
+        );
+    }
+    drop(app_after);
+}
+
+struct StubPhotoChooser {
+    handles: Vec<rune::FileHandle>,
+}
+
+impl normie_app::attachments::AttachmentPhotoChooser for StubPhotoChooser {
+    fn choose_photo_handles(&self) -> Result<Vec<rune::FileHandle>, String> {
+        Ok(self.handles.clone())
+    }
+}
+
+#[test]
+fn mobile_reply_attaches_photo_via_injected_photo_chooser_seam_and_stages_cleanly() {
+    let tmp = TempDir::new("photo-chooser-seam");
+    let db = tmp.0.join("test.sqlite");
+    let staging_dir = tmp.0.join("composer-attachments");
+    let staging_dir_init = staging_dir.clone();
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let photo_bytes = b"\x89PNG\r\n\x1a\nreply-photo".to_vec();
+    let photo_chooser = Arc::new(StubPhotoChooser {
+        handles: vec![
+            rune::FileHandle::from_bytes("reply_pic.png", photo_bytes.clone())
+                .with_mime("image/png"),
+        ],
+    });
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_attachment_service(
+                    AttachmentService::default()
+                        .with_staging_dir(staging_dir_init.clone())
+                        .with_photo_chooser(photo_chooser),
+                )
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+
+    // Open first thread and tap Reply
+    let row_key = format!(
+        "row-{}-{}",
+        rt.state.rows[0].account_id, rt.state.rows[0].thread_key
+    );
+    rt.try_click(&row_key).unwrap();
+    rt.try_click("reader-reply").unwrap();
+    assert!(rt.state.composer.is_some());
+
+    // Tap Photos -> uses StubPhotoChooser synchronously without modal dialog
+    rt.try_click("composer-attach-photo-btn").unwrap();
+    assert!(rt.file_dialog().is_none());
+    let c = rt.state.composer.as_ref().unwrap();
+    assert_eq!(c.attachments.len(), 1);
+    assert_eq!(c.attachments[0].filename, "reply_pic.png");
+    let staged_path = PathBuf::from(c.attachments[0].path.as_deref().unwrap());
+    assert!(staged_path.starts_with(&staging_dir));
+    assert_eq!(std::fs::read(&staged_path).unwrap(), photo_bytes);
+
+    // Discarding Composer cleans up the staged photo file
+    rt.try_click("composer-discard-btn").unwrap();
+    assert!(rt.state.composer.is_none());
+    assert!(!staged_path.exists());
+}
+
 #[test]
 fn mobile_send_later_picker_shows_best_effort_copy_and_respects_safe_area_and_keyboard() {
     let tmp = TempDir::new("mobile-send-later-picker");

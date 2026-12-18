@@ -1572,7 +1572,7 @@ pub fn view(
         .key("composer-body")
         .label("Message body")
         .w_full()
-        .min_h(if is_compact { 120.0 } else { 220.0 })
+        .min_h(if is_compact { 96.0 } else { 220.0 })
         .color(palette.fg)
         .placeholder(
             if is_compact {
@@ -1669,23 +1669,22 @@ pub fn view(
                     app.remove_composer_attachment(idx, Some(tx));
                 })
                 .child(text("×").font(label_style).color(palette.fg2));
+            let mut chip = row()
+                .key(format!("composer-attachment-{idx}"))
+                .px(if is_compact { 10.0 } else { 8.0 })
+                .py(if is_compact { 0.0 } else { 4.0 })
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(palette.well)
+                .border(1.0, palette.line)
+                .child(text(&att.filename).font(label_style).color(palette.fg))
+                .child(text(size_label).font(mono_style).color(palette.fg3));
             if is_compact {
-                remove_att_btn = remove_att_btn.min_h(36.0).min_w(36.0);
+                remove_att_btn = remove_att_btn.min_h(44.0).min_w(44.0);
+                chip = chip.min_h(44.0).max_w_full();
             }
-            strip = strip.child(
-                row()
-                    .key(format!("composer-attachment-{idx}"))
-                    .px(8.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(palette.well)
-                    .border(1.0, palette.line)
-                    .child(text(&att.filename).font(label_style).color(palette.fg))
-                    .child(text(size_label).font(mono_style).color(palette.fg3))
-                    .child(remove_att_btn),
-            );
+            strip = strip.child(chip.child(remove_att_btn));
         }
         if composer.drop_hover {
             strip = strip.child(
@@ -1769,11 +1768,18 @@ pub fn view(
             .gap(6.0)
             .center_y()
             .child(
-                footer_btn("composer-attach-btn", "Attach", false)
+                footer_btn("composer-attach-btn", "Attach Files", false)
                     .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                         app.pick_composer_attachments(Some(tx));
                     })
-                    .child(text("Attach").font(label_style).color(palette.fg2)),
+                    .child(text("Files").font(label_style).color(palette.fg2)),
+            )
+            .child(
+                footer_btn("composer-attach-photo-btn", "Attach Photos", false)
+                    .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                        app.pick_composer_photos(Some(tx));
+                    })
+                    .child(text("Photos").font(label_style).color(palette.fg2)),
             )
             .child(
                 footer_btn(
@@ -1973,7 +1979,11 @@ pub fn view(
 
     if is_compact {
         let avail_h = (cx.window_size().1 - safe_top - bottom_pad - 12.0).max(200.0);
-        let footer_est_h = if composer.error.is_some() { 92.0 } else { 62.0 };
+        let footer_est_h = if composer.error.is_some() {
+            142.0
+        } else {
+            112.0
+        };
         let middle_max_h = (avail_h - 54.0 - footer_est_h).max(110.0);
         let mut middle = col()
             .key("composer-scroll-body")
