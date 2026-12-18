@@ -2,13 +2,14 @@
 
 use crate::app::NormieApp;
 use crate::commands::token_of_key_event;
+use crate::ui::inbox::is_compact_viewport;
 use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::{AccountId, SNOOZED_LABEL};
 use normie_core::keymap::{PaletteItem, rank_items};
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
-    text_input,
+    Color, Cursor, Cx, El, Family, Haptic, HapticOutcome, Key, KeyEvent, ScrollSpec, TextEdit,
+    TextStyle, Tx, col, el, row, text, text_input,
 };
 
 /// State for the `l` `Label` picker overlay.
@@ -122,7 +123,11 @@ pub fn apply_label_item(
     };
     let label = item.label.clone();
     app.close_overlays(tx.as_deref_mut());
-    app.apply_label_to_selected(&label, on, tx)
+    let applied = app.apply_label_to_selected(&label, on, tx.as_deref_mut());
+    if applied && let Some(tx_ref) = tx {
+        tx_ref.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+    applied
 }
 
 /// Executes the currently highlighted item in the `Label` picker.
@@ -162,7 +167,10 @@ fn handle_nav_key(app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx, allow_jk: boo
 }
 
 /// Renders the `l` `Label` picker modal overlay.
-pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
+pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El {
+    let is_compact = is_compact_viewport(cx);
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_pad = safe_bottom.max(cx.keyboard_inset());
     let base_size = f32::from(state.appearance.size);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
@@ -183,12 +191,12 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         state.label_picker.selected.min(items.len() - 1)
     };
 
-    let input = text_input(&state.label_picker.query, body_style)
+    let mut input = text_input(&state.label_picker.query, body_style)
         .key("label-picker-input")
         .label(placeholder)
         .w_full()
         .px(12.0)
-        .py(10.0)
+        .py(if is_compact { 12.0 } else { 10.0 })
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.line2)
@@ -196,7 +204,6 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .placeholder(placeholder, palette.fg3)
         .caret(palette.accent, palette.sel)
         .single_line()
-        .autofocus()
         .on_edit(|app: &mut NormieApp| &mut app.label_picker.query)
         .on_input_change(|app: &mut NormieApp, _tx| {
             app.label_picker.selected = 0;
@@ -207,13 +214,18 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .on_input_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
             handle_nav_key(app, ev, tx, false)
         });
+    if is_compact {
+        input = input.min_h(44.0);
+    } else {
+        input = input.autofocus();
+    }
 
     let mut list = col()
         .key("label-picker-list")
         .role("listbox")
         .label("Labels")
         .w_full()
-        .max_h(320.0)
+        .max_h(if is_compact { 260.0 } else { 320.0 })
         .gap(2.0)
         .focusable(true)
         .scroll(ScrollSpec::default())
@@ -268,9 +280,13 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
 
             let mut item_row = row()
                 .key(row_key)
+                .role("button")
+                .label(item.label.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
                 .w_full()
                 .px(12.0)
-                .py(8.0)
+                .py(if is_compact { 10.0 } else { 8.0 })
                 .radius(6.0)
                 .justify_between()
                 .center_y()
@@ -283,6 +299,9 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
                     apply_label_item(app, &item_clone, Some(tx));
                 })
                 .child(left);
+            if is_compact {
+                item_row = item_row.min_h(44.0);
+            }
 
             let hint = if item.is_create {
                 Some("New")
@@ -305,11 +324,37 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         }
     }
 
-    let dialog = col()
+    let mut header_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(text(dialog_title).font(bold_style).color(palette.fg));
+    if is_compact {
+        header_row = header_row.child(
+            el().key("label-picker-close-btn")
+                .role("button")
+                .label("Close")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .min_w(44.0)
+                .min_h(44.0)
+                .px(12.0)
+                .center()
+                .radius(8.0)
+                .fill(palette.well)
+                .on_press(|app: &mut NormieApp, tx: &mut Tx| {
+                    app.close_overlays(Some(tx));
+                })
+                .child(text("Close").font(badge_style).color(palette.fg2)),
+        );
+    }
+
+    let mut dialog = col()
         .key("label-picker-modal")
         .role("dialog")
         .label(dialog_title)
-        .w(460.0)
+        .w_full()
+        .max_w(460.0)
         .px(14.0)
         .py(14.0)
         .gap(10.0)
@@ -319,12 +364,20 @@ pub fn view(state: &NormieApp, palette: &ThemePalette) -> El {
         .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_overlays(Some(tx));
         })
-        .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| handle_nav_key(app, ev, tx, true))
-        .child(input)
-        .child(list);
+        .on_key(|app: &mut NormieApp, ev: &KeyEvent, tx: &mut Tx| {
+            handle_nav_key(app, ev, tx, true)
+        });
+    if is_compact {
+        dialog = dialog.child(header_row);
+    }
+    dialog = dialog.child(input).child(list);
 
     el().key("label-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
+        .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
+        .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
+        .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
         .center()
         .fill(Color {
             r: 0.0,

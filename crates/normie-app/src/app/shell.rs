@@ -6,19 +6,57 @@ use super::*;
 impl NormieApp {
     /// Pushes a floating toast notification (status note or rollback error).
     pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) -> u64 {
-        let text = text.into();
+        self.push_toast_inner(kind, text.into(), false, None)
+    }
+
+    /// Pushes a brief floating toast with an `Undo` action button (auto-expires after 5 seconds).
+    pub fn push_undo_toast(&mut self, text: impl Into<String>) -> u64 {
+        self.push_toast_inner(
+            ToastKind::Note,
+            text.into(),
+            true,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+    }
+
+    fn push_toast_inner(
+        &mut self,
+        kind: ToastKind,
+        text: String,
+        can_undo: bool,
+        expires_at: Option<Instant>,
+    ) -> u64 {
         if kind == ToastKind::Note {
             self.toasts.retain(|t| t.kind != ToastKind::Note);
         }
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
-        self.toasts.push(ToastMessage { id, kind, text });
+        self.toasts.push(ToastMessage {
+            id,
+            kind,
+            text,
+            can_undo,
+            expires_at,
+        });
         if self.toasts.len() > 6 {
             let drain = self.toasts.len() - 6;
             self.toasts.drain(..drain);
         }
         self.version = self.version.wrapping_add(1);
         id
+    }
+
+    /// Expires any brief auto-dismissing toasts whose deadline has passed.
+    pub fn poll_toasts(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|t| t.expires_at.is_none_or(|deadline| now < deadline));
+        let changed = self.toasts.len() != before;
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// Dismisses a visible toast notification by `id`.
