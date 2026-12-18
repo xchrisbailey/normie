@@ -447,6 +447,8 @@ pub struct OpenReader {
     pub session_allowed_messages: HashSet<i64>,
     pub last_attachment_event: Option<String>,
     pub status_note: Option<String>,
+    pub can_remind: bool,
+    pub reminder_due_at: Option<i64>,
     pub render_revision: u64,
 }
 

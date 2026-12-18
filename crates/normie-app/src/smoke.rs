@@ -2217,6 +2217,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_reader_smoke()?;
     verify_mobile_composer_and_undo_send_smoke()?;
     verify_mobile_search_and_labels_smoke()?;
+    verify_mobile_send_later_and_reminder_smoke()?;
 
     Ok(())
 }
@@ -3945,6 +3946,229 @@ Older orbital smoke-telemetry-needle record.\r\n"
     rt.frame(1.0 / 60.0);
     if rt.state.rows.iter().any(|r| r.key == ic_row.key) {
         return Err("single-move to Projects did not remove iCloud row from Inbox".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies mobile `Send Later` best-effort copy (`"Sends on next refresh or when Normie opens"`),
+/// safe-area/keyboard geometry, non-`beginBackgroundTask` queueing, and setting a `Reminder` on a
+/// sent `Thread` from Reader `More` returning it to `Unified Inbox` at `393×852 @3x`.
+pub fn verify_mobile_send_later_and_reminder_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open send-later smoke store: {e}"))?;
+    let base_ms = 1_700_000_000_000i64;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(base_ms),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed send-later smoke store: {e}"))?;
+
+    let acct_id = "fake:me@example.com";
+    store
+        .apply_changes(
+            acct_id,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 951,
+                    highest_modseq: Some("950".to_string()),
+                }),
+                reset: false,
+                headers: vec![RemoteHeader {
+                    uid: 950,
+                    remote_id: "950".to_string(),
+                    thread_id: Some("th-smoke-sent-rem".to_string()),
+                    message_id: Some("<smoke-sent-rem@normie.test>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    from: Some(Address {
+                        name: Some("Me".to_string()),
+                        address: "me@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }],
+                    subject: "Smoke Sent Followup".to_string(),
+                    date: base_ms - 60_000,
+                    flags: vec!["\\Seen".to_string()],
+                    labels: vec!["\\Sent".to_string()],
+                    is_list: Some(false),
+                }],
+                flag_changes: vec![],
+                vanished: vec![],
+            },
+            base_ms,
+        )
+        .map_err(|e| format!("apply sent thread smoke: {e}"))?;
+    store
+        .put_bodies(
+            acct_id,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 950,
+                raw: b"From: Me <me@example.com>\r\nTo: Ada <ada@example.com>\r\nSubject: Smoke Sent Followup\r\nMessage-ID: <smoke-sent-rem@normie.test>\r\n\r\nChecking in.\r\n".to_vec(),
+                text: "Checking in.".to_string(),
+            }],
+        )
+        .map_err(|e| format!("put sent thread smoke body: {e}"))?;
+
+    let store_check = store.clone();
+    let bg_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let bg_events_cb = Arc::clone(&bg_events);
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init mobile send-later smoke NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+                .with_outbox_bg_task_handler(Arc::new(move |active| {
+                    bg_events_cb.lock().unwrap().push(active);
+                }))
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Send Later picker shows honest ADR-0002 copy, fits above keyboard, and skips bg task.
+    rt.try_click("tool-compose-btn")
+        .map_err(|e| format!("open composer for Send Later smoke: {e}"))?;
+    rt.try_click("composer-to")
+        .map_err(|e| format!("focus composer-to: {e}"))?;
+    for ch in "alice@example.com".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-subject")
+        .map_err(|e| format!("focus composer-subject: {e}"))?;
+    for ch in "Smoke Send Later".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click("composer-body")
+        .map_err(|e| format!("focus composer-body: {e}"))?;
+    for ch in "Schedule me".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+
+    rt.try_click("composer-send-later-btn")
+        .map_err(|e| format!("open Send Later picker: {e}"))?;
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("when-picker-send-later-note").is_none()
+        || !rt
+            .accessibility_json()
+            .to_string()
+            .contains("Sends on next refresh or when Normie opens")
+    {
+        return Err("Send Later picker missing honest best-effort copy on mobile".to_string());
+    }
+    let kb_top = 852.0 - 310.0;
+    for key in [
+        "when-picker-close-btn",
+        "when-picker-input",
+        "when-picker-choice-0",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .ok_or_else(|| format!("missing WhenPicker target {key}"))?;
+        if rect[3] < 44.0 || rect[1] < safe_area[0] || rect[1] + rect[3] > kb_top {
+            return Err(format!(
+                "WhenPicker target {key} invalid geometry {rect:?} for safe_top={} kb_top={kb_top}",
+                safe_area[0]
+            ));
+        }
+    }
+    let warnings = rt.overflow_warnings();
+    if !warnings.is_empty() {
+        return Err(format!(
+            "overflow warnings in Send Later picker: {warnings:?}"
+        ));
+    }
+
+    rt.try_click("when-picker-input")
+        .map_err(|e| format!("focus when-picker-input: {e}"))?;
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    rt.set_keyboard_inset(0.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.when_picker.open || rt.state.composer.is_some() {
+        return Err("confirming Send Later must close WhenPicker and Composer".to_string());
+    }
+    let outbox = store_check
+        .list_outbox()
+        .map_err(|e| format!("list outbox after Send Later: {e}"))?;
+    if outbox.len() != 1 || outbox[0].send_at - outbox[0].created_at <= 60_000 {
+        return Err(format!("unexpected Send Later outbox item: {outbox:?}"));
+    }
+    if bg_events.lock().unwrap().contains(&true) {
+        return Err("Send Later must not activate beginBackgroundTask".to_string());
+    }
+
+    // 2. Sent Thread Reminder from Reader More -> returns to Unified Inbox when due.
+    rt.try_click("tool-search-btn")
+        .map_err(|e| format!("open search for sent thread: {e}"))?;
+    for ch in "Smoke Sent Followup".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click(&format!("search-result-{acct_id}-th-smoke-sent-rem"))
+        .map_err(|e| format!("open sent thread search result: {e}"))?;
+    rt.try_click("reader-more")
+        .map_err(|e| format!("open Reader More on sent thread: {e}"))?;
+    let (rem_rect, _) = rt
+        .presented("reader-more-remind")
+        .ok_or_else(|| "missing reader-more-remind on sent Thread".to_string())?;
+    if rem_rect[3] < 44.0 {
+        return Err(format!("reader-more-remind height {} < 44pt", rem_rect[3]));
+    }
+    rt.try_click("reader-more-remind")
+        .map_err(|e| format!("tap reader-more-remind: {e}"))?;
+    rt.try_click("when-picker-input")
+        .map_err(|e| format!("focus when-picker-input for Reminder: {e}"))?;
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    let reminders = store_check
+        .list_reminders()
+        .map_err(|e| format!("list reminders: {e}"))?;
+    if reminders.len() != 1 {
+        return Err(format!("expected 1 Reminder in SQLite, got {reminders:?}"));
+    }
+    let due_at = reminders[0].due_at;
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close Reader via reader-back: {e}"))?;
+    let fired = store_check
+        .fire_reminders(due_at + 1_000)
+        .map_err(|e| format!("fire due reminder in smoke: {e}"))?;
+    if fired.len() != 1 {
+        return Err(format!("expected 1 FiredReminder, got {fired:?}"));
+    }
+    rt.state
+        .refresh_inbox()
+        .map_err(|e| format!("refresh inbox after reminder fired: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .rows
+        .first()
+        .is_some_and(|r| r.thread_key == "th-smoke-sent-rem" && r.tags.reminder)
+    {
+        return Err("due Reminder did not return sent Thread to top of Inbox".to_string());
     }
 
     Ok(())

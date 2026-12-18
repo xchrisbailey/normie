@@ -876,3 +876,76 @@ async fn outbox_appends_to_sent_when_saves_sent_is_false_and_skips_when_true() {
     assert!(store.list_outbox().unwrap().is_empty());
     assert_eq!(smtp.state().lock().await.received.len(), 3);
 }
+
+#[tokio::test]
+async fn send_later_dispatches_promptly_when_already_due_on_open() {
+    let db = TempDb::new("send_later_due_on_open");
+    let server = MockSmtpServer::start(MockSmtpConfig::default())
+        .await
+        .unwrap();
+
+    // Enqueue a Send Later item whose scheduled send_at has already passed while the app was closed.
+    let now = now_ms();
+    let created_at = now - 3_600_000;
+    let past_due_at = now - 60_000;
+    let scheduled_id = {
+        let store = Store::open(&db.0).unwrap();
+        let id = store
+            .enqueue_outbox(
+                &test_message("Due On Open Subject"),
+                "<due-on-open@example.com>",
+                past_due_at,
+                created_at,
+            )
+            .unwrap();
+        store.close().unwrap();
+        id
+    };
+
+    // Reopen Store (simulating Normie opening) and spawn Scheduler.
+    let reopened = Store::open(&db.0).unwrap();
+    let router = Arc::new(MapSmtpRouter::new());
+    router.insert(
+        "gmail:me@example.com",
+        Arc::new(MailSendTransport::new(SmtpConfig {
+            host: "127.0.0.1".to_string(),
+            port: server.port(),
+            security: SmtpSecurity::Plaintext,
+            auth: SmtpAuth::None,
+            tls_config: None,
+            timeout: Duration::from_secs(5),
+        })),
+    );
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let scheduler = Arc::new(
+        Scheduler::new(reopened.clone(), router, SchedulerConfig::default()).with_event_callback(
+            Arc::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }),
+        ),
+    );
+    let handle = scheduler.spawn();
+
+    // Dispatches immediately on open without waiting for any long timer.
+    let ev = tokio::time::timeout(Duration::from_millis(800), ev_rx.recv())
+        .await
+        .expect("timed out waiting for due-on-open Send Later dispatch")
+        .unwrap();
+    assert_eq!(
+        ev,
+        SchedulerEvent::OutboxSent {
+            id: scheduled_id,
+            account_id: "gmail:me@example.com".to_string(),
+            message_id: "<due-on-open@example.com>".to_string(),
+        }
+    );
+    assert!(reopened.list_outbox().unwrap().is_empty());
+    let st = server.state().lock().await;
+    assert_eq!(st.received.len(), 1);
+    let wire = String::from_utf8_lossy(&st.received[0].raw_data);
+    assert!(wire.contains("Subject: Due On Open Subject"));
+
+    handle.stop().await;
+    reopened.close().unwrap();
+}

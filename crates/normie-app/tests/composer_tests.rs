@@ -1287,3 +1287,248 @@ fn mobile_composer_flushes_dirty_draft_on_background_rest_before_autosave_deboun
     assert_eq!(drafts_requested.load(Ordering::Relaxed), 1);
     assert!(!rt.state.composer.as_ref().unwrap().dirty);
 }
+
+#[test]
+fn mobile_send_later_picker_shows_best_effort_copy_and_respects_safe_area_and_keyboard() {
+    let tmp = TempDir::new("mobile-send-later-picker");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    seed_fake_store_if_empty(&store, FakeSeedOptions::default()).unwrap();
+
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: "fake:me@example.com".to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    let safe_area = [59.0, 0.0, 34.0, 0.0];
+    rt.set_safe_area(safe_area);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.try_click("tool-compose-btn").unwrap();
+    rt.set_keyboard_inset(310.0);
+    rt.frame(1.0 / 60.0);
+
+    // Reminder mode should NOT display the Send Later best-effort note.
+    rt.try_click("composer-remind-btn").unwrap();
+    assert!(rt.find("when-picker-modal").is_some());
+    assert!(rt.find("when-picker-send-later-note").is_none());
+    rt.try_click("when-picker-close-btn").unwrap();
+
+    // Send Later mode MUST display honest ADR-0002 best-effort copy.
+    rt.try_click("composer-send-later-btn").unwrap();
+    assert!(rt.find("when-picker-modal").is_some());
+    assert!(
+        rt.find("when-picker-send-later-note").is_some(),
+        "Send Later picker must render when-picker-send-later-note on mobile"
+    );
+    let a11y = rt.accessibility_json().to_string();
+    assert!(
+        a11y.contains("Sends on next refresh or when Normie opens"),
+        "expected best-effort Send Later copy in accessibility tree, got: {a11y}"
+    );
+
+    let kb_top = 852.0 - 310.0;
+    let (modal_rect, _) = rt.presented("when-picker-modal").unwrap();
+    assert!(
+        modal_rect[1] >= safe_area[0] && modal_rect[1] + modal_rect[3] <= kb_top,
+        "when-picker-modal {modal_rect:?} obscured by safe_top={} or kb_top={kb_top}",
+        safe_area[0]
+    );
+    for key in [
+        "when-picker-close-btn",
+        "when-picker-input",
+        "when-picker-choice-0",
+    ] {
+        let (rect, _) = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing presented rect for {key}"));
+        assert!(
+            rect[3] >= 44.0,
+            "mobile WhenPicker control {key} height {} < 44pt",
+            rect[3]
+        );
+        assert!(
+            rect[1] >= safe_area[0] && rect[1] + rect[3] <= kb_top,
+            "mobile WhenPicker control {key} rect {rect:?} obscured by safe_top or keyboard"
+        );
+    }
+    let warnings = rt.overflow_warnings();
+    assert!(
+        warnings.is_empty(),
+        "unexpected overflow warnings in mobile Send Later picker: {warnings:?}"
+    );
+}
+
+#[test]
+fn mobile_sent_thread_reminder_from_reader_more_schedules_and_returns_to_inbox() {
+    let tmp = TempDir::new("mobile-sent-reminder");
+    let db = tmp.0.join("test.sqlite");
+    let store = Store::open(&db).unwrap();
+    let base_ms = 1_700_000_000_000i64;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(base_ms),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .unwrap();
+
+    let acct_id = "fake:me@example.com";
+    store
+        .apply_changes(
+            acct_id,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 901,
+                    highest_modseq: Some("900".to_string()),
+                }),
+                reset: false,
+                headers: vec![RemoteHeader {
+                    uid: 900,
+                    remote_id: "900".to_string(),
+                    thread_id: Some("th-sent-followup".to_string()),
+                    message_id: Some("<sent-followup@example.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    from: Some(Address {
+                        name: Some("Me".to_string()),
+                        address: "me@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }],
+                    subject: "Sent Followup Proposal".to_string(),
+                    date: base_ms - 60_000,
+                    flags: vec!["\\Seen".to_string()],
+                    labels: vec!["\\Sent".to_string()],
+                    is_list: Some(false),
+                }],
+                flag_changes: vec![],
+                vanished: vec![],
+            },
+            base_ms,
+        )
+        .unwrap();
+    store
+        .put_bodies(
+            acct_id,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 900,
+                raw: b"From: Me <me@example.com>\r\nTo: Ada <ada@example.com>\r\nSubject: Sent Followup Proposal\r\nMessage-ID: <sent-followup@example.com>\r\n\r\nLet me know your thoughts.\r\n".to_vec(),
+                text: "Let me know your thoughts.".to_string(),
+            }],
+        )
+        .unwrap();
+
+    let store_check = store.clone();
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: acct_id.to_string(),
+                    kind: AccountKind::Fake,
+                    email: "me@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Sent thread is NOT in Unified Inbox initially.
+    assert!(
+        !rt.state
+            .rows
+            .iter()
+            .any(|r| r.thread_key == "th-sent-followup")
+    );
+
+    // Inbound-only thread should NOT offer reader-more-remind.
+    let first_row = rt.state.rows[0].clone();
+    rt.try_click(&format!(
+        "row-{}-{}",
+        first_row.account_id, first_row.thread_key
+    ))
+    .unwrap();
+    rt.try_click("reader-more").unwrap();
+    assert!(rt.find("reader-more-remind").is_none());
+    rt.try_click("reader-more-cancel").unwrap();
+    rt.try_click("reader-back").unwrap();
+
+    // Search for the sent Thread and open it in Reader.
+    rt.try_click("tool-search-btn").unwrap();
+    for ch in "Followup".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    rt.try_click(&format!("search-result-{acct_id}-th-sent-followup"))
+        .unwrap();
+    assert_eq!(
+        rt.state.reader.as_ref().map(|r| r.thread_key.as_str()),
+        Some("th-sent-followup")
+    );
+
+    // Reader More sheet offers Reminder… with >= 44pt target.
+    rt.try_click("reader-more").unwrap();
+    let (rem_rect, _) = rt
+        .presented("reader-more-remind")
+        .expect("expected reader-more-remind on sent Thread");
+    assert!(
+        rem_rect[3] >= 44.0,
+        "reader-more-remind height {} < 44pt",
+        rem_rect[3]
+    );
+    rt.try_click("reader-more-remind").unwrap();
+
+    assert!(rt.state.when_picker.open);
+    assert!(rt.find("when-picker-modal").is_some());
+    assert!(rt.find("when-picker-send-later-note").is_none());
+
+    rt.try_click("when-picker-input").unwrap();
+    for ch in "in 2 hours".chars() {
+        send_text(&mut rt, &ch.to_string());
+    }
+    send_key(&mut rt, Key::Enter);
+    assert!(!rt.state.when_picker.open);
+
+    let reminders = store_check.list_reminders().unwrap();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0].message_id, "<sent-followup@example.com>");
+    let due_at = reminders[0].due_at;
+    assert_eq!(
+        rt.state.reader.as_ref().and_then(|r| r.reminder_due_at),
+        Some(due_at)
+    );
+
+    // Close Reader; when Reminder fires, Thread returns to Unified Inbox with Reminder badge.
+    rt.try_click("reader-back").unwrap();
+    let fired = store_check.fire_reminders(due_at + 1_000).unwrap();
+    assert_eq!(fired.len(), 1);
+    rt.state.refresh_inbox().unwrap();
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.rows[0].thread_key, "th-sent-followup");
+    assert!(rt.state.rows[0].tags.reminder);
+    assert!(
+        rt.accessibility_json().to_string().contains("Reminder"),
+        "expected Reminder badge in Unified Inbox"
+    );
+}
