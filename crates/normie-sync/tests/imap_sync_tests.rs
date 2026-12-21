@@ -1626,3 +1626,83 @@ async fn sync_inbox_delta_cancels_promptly_mid_flight_preserving_partial_replay_
             .any(|r| r.subject == "Stalled New Msg")
     );
 }
+
+#[tokio::test]
+async fn sync_once_emits_on_threads_changed_including_archived_bodies() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.db).unwrap();
+    let server = MockImapServer::start_generic_imap().await.unwrap();
+    let base_ms = now_ms() - 30_000;
+
+    let inbox_raw = sample_rfc5322(
+        "Ada <ada@example.com>",
+        "me@example.com",
+        "Inbox Sync Msg",
+        "Tue, 08 Dec 2026 12:00:00 +0000",
+        "<sync-inbox@example.com>",
+        "Inbox body text",
+    );
+    let archive_raw = sample_rfc5322(
+        "Grace <grace@example.com>",
+        "me@example.com",
+        "Archive Sync Msg",
+        "Tue, 08 Dec 2026 12:01:00 +0000",
+        "<sync-archive@example.com>",
+        "Archive body text",
+    );
+    server
+        .deliver_message("INBOX", inbox_raw, vec![], vec![], None, base_ms)
+        .await;
+    server
+        .deliver_message(
+            "Archive",
+            archive_raw,
+            vec!["\\Seen".to_string()],
+            vec![],
+            None,
+            base_ms + 1_000,
+        )
+        .await;
+
+    let acct_id = "imap:me@example.com".to_string();
+    let cfg = ImapConfig {
+        host: "127.0.0.1".to_string(),
+        port: server.port(),
+        security: ImapSecurity::Plaintext,
+        user: "me@example.com".to_string(),
+        auth: ImapAuth::Password("secret".to_string()),
+        saves_sent: true,
+        tls_config: None,
+        idle_timeout: Duration::from_secs(30),
+    };
+
+    let threads_changed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let threads_changed_cb = Arc::clone(&threads_changed);
+    let observer = SyncObserver {
+        on_threads_changed: Arc::new(move |keys| {
+            threads_changed_cb.lock().unwrap().extend(keys);
+        }),
+        ..SyncObserver::default()
+    };
+
+    let engine = SyncEngine::new(
+        SyncEngineConfig::new(acct_id.clone(), AccountKind::Imap, "me@example.com"),
+        Box::new(ImapProvider::new(cfg)),
+        store.clone(),
+        observer,
+    );
+    engine.start().await.unwrap();
+    engine.sync_once().await.unwrap();
+
+    let emitted = threads_changed.lock().unwrap().clone();
+    let inbox_key = normie_core::domain::thread_row_key(&acct_id, "<sync-inbox@example.com>");
+    let archive_key = normie_core::domain::thread_row_key(&acct_id, "<sync-archive@example.com>");
+    assert!(
+        emitted.contains(&inbox_key),
+        "expected inbox thread in on_threads_changed: {emitted:?}"
+    );
+    assert!(
+        emitted.contains(&archive_key),
+        "expected archived thread in on_threads_changed: {emitted:?}"
+    );
+}

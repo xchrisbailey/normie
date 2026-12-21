@@ -1,7 +1,7 @@
 //! `/` structured Search modal overlay with live SQLite FTS5 results and on-demand server search.
 
 use crate::app::NormieApp;
-use crate::ui::inbox::is_compact_viewport;
+use crate::ui::inbox::{is_compact_viewport, is_wide_touch_viewport};
 use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::ThreadRow;
@@ -495,6 +495,7 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         }
     }
 
+    let is_wide_touch = is_wide_touch_viewport(cx);
     let mut dialog = col()
         .key("search-modal")
         .role("dialog")
@@ -502,9 +503,6 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .px(if is_compact { 12.0 } else { 14.0 })
         .py(if is_compact { 12.0 } else { 14.0 })
         .gap(10.0)
-        .radius(if is_compact { 14.0 } else { 12.0 })
-        .fill(palette.paper)
-        .border(1.0, palette.line2)
         .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
             app.close_search(Some(tx));
         })
@@ -514,11 +512,29 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .child(search_bar);
 
     if is_compact {
-        dialog = dialog.w_full().grow(1.0).min_h(0.0);
+        dialog = dialog.w_full().h_full().min_h(0.0).fill(palette.ground);
+        if is_wide_touch {
+            dialog = dialog.max_w(720.0);
+        }
         if let Some(action_bar) = mobile_action_bar {
             dialog = dialog.child(action_bar);
         }
         dialog = dialog.child(list);
+
+        let mut backdrop = col()
+            .key("search-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .pt(safe_top.max(8.0))
+            .pb(bottom_pad)
+            .pl(safe_left)
+            .pr(safe_right)
+            .fill(palette.ground);
+        if is_wide_touch {
+            backdrop = backdrop.items_center();
+        }
+        backdrop.child(dialog)
     } else {
         let footer = row()
             .key("search-footer")
@@ -535,26 +551,23 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
             )
             .child(text("↑↓ / j k select").font(kbd_style).color(palette.fg3))
             .child(text("esc close").font(kbd_style).color(palette.fg3));
-        dialog = dialog.w(740.0).child(list).child(footer);
-    }
+        dialog = dialog
+            .w(740.0)
+            .radius(12.0)
+            .fill(palette.paper)
+            .border(1.0, palette.line2)
+            .child(list)
+            .child(footer);
 
-    let mut backdrop = el()
-        .key("search-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.45,
-        });
-    if is_compact {
-        backdrop = backdrop
-            .pt(safe_top + 6.0)
-            .pb(bottom_pad + 6.0)
-            .pl(safe_left + 10.0)
-            .pr(safe_right + 10.0);
-    } else {
-        backdrop = backdrop.center();
+        el().key("search-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .fill(Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            })
+            .child(dialog)
     }
-    backdrop.child(dialog)
 }

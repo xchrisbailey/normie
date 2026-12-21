@@ -2245,6 +2245,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     verify_mobile_search_and_labels_smoke()?;
     verify_mobile_send_later_and_reminder_smoke()?;
     verify_mobile_settings_smoke()?;
+    verify_iphone_duo_smoke()?;
 
     Ok(())
 }
@@ -2834,6 +2835,15 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         calls_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         vec!["fake:me@example.com".to_string()]
     }));
+    let (ind_rest, ind_rest_op) = rt
+        .presented("pull-refresh-indicator")
+        .ok_or_else(|| "missing pull-refresh-indicator at rest".to_string())?;
+    if ind_rest[3] > 0.5 || ind_rest_op > 0.01 {
+        return Err(format!(
+            "pull-refresh-indicator was visible at rest (h={}, op={ind_rest_op})",
+            ind_rest[3]
+        ));
+    }
     let _ = rt.take_haptics();
     let pull_start_y = scroll_rect[1] + 60.0;
     rt.touch(3, TouchPhase::Started, 196.0, pull_start_y, 0.5);
@@ -2853,6 +2863,22 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
             ind_rect[3]
         ));
     }
+    let (spin_rect, _) = rt
+        .presented("pull-refresh-spinner")
+        .ok_or_else(|| "missing pull-refresh-spinner while pulling".to_string())?;
+    if spin_rect[2] < 15.0 || spin_rect[3] < 15.0 {
+        return Err(format!(
+            "pull-refresh-spinner did not lay out during pull ({spin_rect:?})"
+        ));
+    }
+    let (lbl_rect, _) = rt
+        .presented("pull-refresh-label")
+        .ok_or_else(|| "missing pull-refresh-label while pulling".to_string())?;
+    if lbl_rect[2] <= 20.0 {
+        return Err(format!(
+            "pull-refresh-label had collapsed width during pull ({lbl_rect:?})"
+        ));
+    }
     rt.touch(3, TouchPhase::Ended, 196.0, pull_start_y + 130.0, 0.66);
     for _ in 0..30 {
         if !rt.frame(1.0 / 60.0) {
@@ -2868,6 +2894,14 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
             rt.state.mail_check
         ));
     }
+    let (lbl_checking, _) = rt
+        .presented("pull-refresh-label")
+        .ok_or_else(|| "missing pull-refresh-label while checking".to_string())?;
+    if lbl_checking[2] <= 20.0 {
+        return Err(format!(
+            "pull-refresh-label had collapsed width while checking ({lbl_checking:?})"
+        ));
+    }
     if !rt
         .take_haptics()
         .contains(&Haptic::Impact(ImpactStrength::Light))
@@ -2876,8 +2910,11 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
     }
     rt.state
         .set_sync_status("fake:me@example.com", AccountSyncStatus::Idle);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
     if !matches!(
         rt.state.mail_check,
         MailCheck::Done {
@@ -2886,6 +2923,15 @@ pub fn verify_mobile_inbox_smoke() -> Result<(), String> {
         }
     ) {
         return Err("pull-to-refresh did not complete on Idle sync status".to_string());
+    }
+    let (ind_after, ind_after_op) = rt
+        .presented("pull-refresh-indicator")
+        .ok_or_else(|| "missing pull-refresh-indicator after completion".to_string())?;
+    if ind_after[3] > 0.5 || ind_after_op > 0.01 {
+        return Err(format!(
+            "pull-refresh-indicator did not collapse after completion (h={}, op={ind_after_op})",
+            ind_after[3]
+        ));
     }
 
     // 4. Vertical scroll down + status-bar tap (`scroll_to_top`) restores top of list.
@@ -3418,6 +3464,116 @@ pub fn verify_mobile_reader_smoke() -> Result<(), String> {
         return Err("left-edge swipe back did not close Reader to Unified Inbox".into());
     }
 
+    // Pending-body Thread: opens with "Downloading this message…", reloads live when body
+    // arrives via on_threads_changed, and does not serve a stale cached placeholder on reopen.
+    let pending_acct = "fake:me@example.com";
+    let pending_uid = 9999;
+    let pending_tid = "smoke-pending-body";
+    rt.state
+        .store
+        .apply_changes(
+            pending_acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: None,
+                reset: false,
+                headers: vec![RemoteHeader {
+                    uid: pending_uid,
+                    remote_id: "gm-9999".to_string(),
+                    thread_id: Some(pending_tid.to_string()),
+                    message_id: Some("<smoke-pending-9999@normie.test>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Smoke Pending Body".to_string(),
+                    from: Some(Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "me@example.com".to_string(),
+                    }],
+                    date: 1_700_000_010_000,
+                    flags: vec![],
+                    labels: vec!["\\Inbox".to_string()],
+                    is_list: Some(false),
+                }],
+                flag_changes: vec![],
+                vanished: vec![],
+            },
+            1_700_000_010_000,
+        )
+        .map_err(|e| format!("apply header-only thread in mobile reader smoke: {e}"))?;
+    rt.state
+        .refresh_inbox()
+        .map_err(|e| format!("refresh inbox for pending-body smoke: {e}"))?;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let _ = rt.scroll_to_top();
+    rt.frame(1.0 / 60.0);
+
+    let pending_row_key = format!("row-{pending_acct}-{pending_tid}");
+    rt.try_click(&pending_row_key)
+        .map_err(|e| format!("open pending-body thread in mobile Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let placeholder_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing placeholder Reader HTML snapshot".to_string())?;
+    if !placeholder_html.contains("Downloading this message…") {
+        return Err("expected 'Downloading this message…' before body download".into());
+    }
+
+    let put_res = rt
+        .state
+        .store
+        .put_bodies(
+            pending_acct,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: pending_uid,
+                raw: b"From: Ada <ada@example.com>\r\nSubject: Smoke Pending Body\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Mobile Smoke Body Loaded</p>\r\n".to_vec(),
+                text: "Mobile Smoke Body Loaded".to_string(),
+            }],
+        )
+        .map_err(|e| format!("put pending body in mobile smoke: {e}"))?;
+    rt.state.on_threads_changed(&put_res.thread_keys);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let live_loaded_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing reloaded Reader HTML snapshot".to_string())?;
+    if live_loaded_html.contains("Downloading this message…")
+        || !live_loaded_html.contains("Mobile Smoke Body Loaded")
+    {
+        return Err(
+            "mobile Reader stayed stuck on 'Downloading this message…' after body arrival".into(),
+        );
+    }
+
+    rt.try_click("reader-back")
+        .map_err(|e| format!("close reloaded mobile Reader: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let _ = rt.scroll_to_top();
+    rt.frame(1.0 / 60.0);
+    rt.try_click(&pending_row_key)
+        .map_err(|e| format!("reopen mobile Reader after body arrival: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let reopened_html = rt
+        .state
+        .reader_host
+        .last_html_snapshot()
+        .ok_or_else(|| "missing reopened Reader HTML snapshot".to_string())?;
+    if reopened_html.contains("Downloading this message…")
+        || !reopened_html.contains("Mobile Smoke Body Loaded")
+    {
+        return Err("reopened mobile Reader served stale 'Downloading this message…' cache".into());
+    }
+
     Ok(())
 }
 
@@ -3570,6 +3726,29 @@ pub fn verify_mobile_composer_and_undo_send_smoke() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
 
     let kb_top = 852.0 - 310.0;
+    let (modal_rect, _) = rt
+        .presented("composer-modal")
+        .ok_or_else(|| "missing mobile composer-modal".to_string())?;
+    if modal_rect[0] > 0.5
+        || modal_rect[2] < 392.0
+        || modal_rect[1] > safe_area[0] + 0.5
+        || modal_rect[1] + modal_rect[3] < kb_top - 1.0
+    {
+        return Err(format!(
+            "mobile composer-modal did not fill full viewport (safe_top={}, kb_top={kb_top}): {modal_rect:?}",
+            safe_area[0]
+        ));
+    }
+    let (footer_rect, _) = rt
+        .presented("composer-footer")
+        .ok_or_else(|| "missing mobile composer-footer".to_string())?;
+    if footer_rect[1] + footer_rect[3] < kb_top - 1.0
+        || footer_rect[1] + footer_rect[3] > kb_top + 0.5
+    {
+        return Err(format!(
+            "mobile composer-footer not docked above kb_top={kb_top}: {footer_rect:?}"
+        ));
+    }
     for key in [
         "composer-close-btn",
         "composer-send-btn",
@@ -4275,6 +4454,29 @@ pub fn verify_mobile_send_later_and_reminder_smoke() -> Result<(), String> {
         return Err("Send Later picker missing honest best-effort copy on mobile".to_string());
     }
     let kb_top = 852.0 - 310.0;
+    let (modal_rect, _) = rt
+        .presented("composer-modal")
+        .ok_or_else(|| "missing mobile composer-modal".to_string())?;
+    if modal_rect[0] > 0.5
+        || modal_rect[2] < 392.0
+        || modal_rect[1] > safe_area[0] + 0.5
+        || modal_rect[1] + modal_rect[3] < kb_top - 1.0
+    {
+        return Err(format!(
+            "mobile composer-modal did not fill full viewport (safe_top={}, kb_top={kb_top}): {modal_rect:?}",
+            safe_area[0]
+        ));
+    }
+    let (footer_rect, _) = rt
+        .presented("composer-footer")
+        .ok_or_else(|| "missing mobile composer-footer".to_string())?;
+    if footer_rect[1] + footer_rect[3] < kb_top - 1.0
+        || footer_rect[1] + footer_rect[3] > kb_top + 0.5
+    {
+        return Err(format!(
+            "mobile composer-footer not docked above kb_top={kb_top}: {footer_rect:?}"
+        ));
+    }
     for key in [
         "when-picker-close-btn",
         "when-picker-input",
@@ -4711,6 +4913,76 @@ pub fn verify_mobile_settings_smoke() -> Result<(), String> {
     if persisted_settings.theme != "catppuccin" || persisted_settings.color_mode != ColorMode::Light
     {
         return Err("mobile Settings did not persist theme/color_mode".to_string());
+    }
+
+    Ok(())
+}
+
+/// Verifies iPhone Duo closed outer-rail layout (`466x678`, `safe_right=80`) and unfolded
+/// landscape two-pane Inbox + Reader (`890x626`) plus live fold/unfold transitions.
+pub fn verify_iphone_duo_smoke() -> Result<(), String> {
+    let tmp = TempSmokeDir::new()?;
+    let store = Store::open(&tmp.db).map_err(|e| format!("open duo smoke store: {e}"))?;
+    seed_fake_store_if_empty(
+        &store,
+        FakeSeedOptions {
+            now_ms: Some(1_700_000_000_000),
+            ..FakeSeedOptions::default()
+        },
+    )
+    .map_err(|e| format!("seed duo smoke store: {e}"))?;
+
+    let mut rt = App::new(app_spec(placeholder_init))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::System)
+                .expect("init duo smoke NormieApp")
+        })
+        .headless_runtime((466.0, 678.0), Env::new(true, 3.0));
+    let outer_safe = [0.0, 80.0, 20.0, 0.0];
+    rt.set_safe_area(outer_safe);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    if rt.find("two-pane-inbox").is_some() {
+        return Err("Duo outer display must stay single-pane".to_string());
+    }
+    let (scroll_rect, _) = rt
+        .presented("inbox-scroll")
+        .ok_or_else(|| "missing Duo outer inbox-scroll".to_string())?;
+    if scroll_rect[0] + scroll_rect[2] > 466.0 - outer_safe[1] + 0.5 {
+        return Err(format!(
+            "Duo outer inbox-scroll {scroll_rect:?} encroached on 80pt right rail"
+        ));
+    }
+
+    rt.set_viewport((890.0, 626.0), 3.0);
+    rt.set_safe_area([24.0, 0.0, 24.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    if rt.presented("two-pane-inbox").is_none() || rt.presented("two-pane-reader-empty").is_none() {
+        return Err("Duo unfolded landscape must render two-pane Inbox + empty Reader".to_string());
+    }
+
+    let first_key = format!(
+        "row-{}-{}",
+        rt.state.rows[0].account_id, rt.state.rows[0].thread_key
+    );
+    rt.try_click(&first_key)
+        .map_err(|e| format!("open Thread in Duo two-pane: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    if rt.presented("two-pane-inbox").is_none() || rt.presented("two-pane-reader").is_none() {
+        return Err("Duo two-pane did not show Inbox and Reader side-by-side".to_string());
+    }
+
+    // Live fold preserves open Reader in single-pane mode.
+    rt.set_viewport((466.0, 678.0), 3.0);
+    rt.set_safe_area(outer_safe);
+    rt.frame(1.0 / 60.0);
+    if rt.find("two-pane-inbox").is_some() || rt.presented("reader-root").is_none() {
+        return Err("Duo fold did not collapse to single-pane Reader".to_string());
+    }
+    let warnings = overflow_warnings_excluding_split_measure(&rt);
+    if !warnings.is_empty() {
+        return Err(format!("Duo smoke overflow warnings: {warnings:?}"));
     }
 
     Ok(())

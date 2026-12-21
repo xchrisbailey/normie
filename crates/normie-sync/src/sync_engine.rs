@@ -11,7 +11,7 @@ use normie_core::domain::{
     OutgoingMessage, PendingStatus, RemoteHeader, SNOOZED_LABEL, parse_addresses,
 };
 use normie_core::store::{ApplyChangesBatch, BodyInput, MAX_REJECTIONS, Store};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
@@ -101,6 +101,8 @@ pub type StatusCallback = Arc<dyn Fn(&str, AccountSyncStatus) + Send + Sync>;
 pub type InboxChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// Callback invoked with newly arrived `Thread` keys (`"account_id:thread_key"`) after incremental sync.
 pub type ArrivedThreadsCallback = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+/// Callback invoked with `Thread` keys (`"account_id:thread_key"`) whose headers or bodies changed.
+pub type ThreadsChangedCallback = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 /// Callback invoked when the pending triage/outbox status changes.
 pub type PendingStatusCallback = Arc<dyn Fn(PendingStatus) + Send + Sync>;
 /// Callback invoked when a change fails permanently and is rolled back locally.
@@ -112,6 +114,7 @@ pub struct SyncObserver {
     pub on_status: StatusCallback,
     pub on_inbox_changed: InboxChangedCallback,
     pub on_arrived_threads: ArrivedThreadsCallback,
+    pub on_threads_changed: ThreadsChangedCallback,
     pub on_pending_changed: PendingStatusCallback,
     pub on_change_failed: ChangeFailedCallback,
 }
@@ -122,6 +125,7 @@ impl Default for SyncObserver {
             on_status: Arc::new(|_, _| {}),
             on_inbox_changed: Arc::new(|_| {}),
             on_arrived_threads: Arc::new(|_| {}),
+            on_threads_changed: Arc::new(|_| {}),
             on_pending_changed: Arc::new(|_| {}),
             on_change_failed: Arc::new(|_| {}),
         }
@@ -251,6 +255,12 @@ impl SyncEngine {
 
     fn emit_inbox_changed(&self) {
         (self.observer.on_inbox_changed)(&self.cfg.account_id);
+    }
+
+    fn emit_threads_changed(&self, keys: Vec<String>) {
+        if !keys.is_empty() {
+            (self.observer.on_threads_changed)(keys);
+        }
     }
 
     fn emit_pending_changed(&self) {
@@ -822,6 +832,7 @@ impl SyncEngine {
         if outcome.inbox_changed {
             self.emit_inbox_changed();
         }
+        self.emit_threads_changed(outcome.updated_threads);
         Ok(outcome.fetched)
     }
 
@@ -948,6 +959,7 @@ impl SyncEngine {
         let mut any_inbox_changed = false;
         let mut any_replay_needed = false;
         let mut arrived_threads = Vec::new();
+        let mut touched_threads = BTreeSet::new();
 
         if cs.headers.is_empty() {
             let batch = ApplyChangesBatch {
@@ -964,6 +976,7 @@ impl SyncEngine {
             any_inbox_changed |= res.inbox_changed;
             any_replay_needed |= res.replay_needed;
             arrived_threads.extend(res.arrived_threads);
+            touched_threads.extend(res.touched_threads);
         } else {
             let total = cs.headers.len();
             let mut flag_changes = Some(cs.flag_changes);
@@ -995,12 +1008,14 @@ impl SyncEngine {
                 any_inbox_changed |= res.inbox_changed;
                 any_replay_needed |= res.replay_needed;
                 arrived_threads.extend(res.arrived_threads);
+                touched_threads.extend(res.touched_threads);
             }
         }
 
         if any_inbox_changed {
             self.emit_inbox_changed();
         }
+        self.emit_threads_changed(touched_threads.into_iter().collect());
         if !arrived_threads.is_empty() {
             (self.observer.on_arrived_threads)(arrived_threads.clone());
         }
@@ -1056,6 +1071,7 @@ impl SyncEngine {
             if put_res.inbox_changed {
                 self.emit_inbox_changed();
             }
+            self.emit_threads_changed(put_res.thread_keys);
         }
     }
 

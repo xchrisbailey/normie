@@ -11,7 +11,7 @@ use normie_core::domain::{
 use normie_core::mime::extract_attachments;
 pub use normie_core::search::{SearchField, ServerQuery, server_query};
 use normie_core::store::{ApplyChangesBatch, BodyInput, Store};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -632,10 +632,11 @@ impl AsyncMailProvider for FakeMailProvider {
 const MAX_SERVER_SEARCH_PER_MAILBOX: usize = 200;
 
 /// Summary returned by [`search_server_with_async_provider`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerSearchOutcome {
     pub fetched: usize,
     pub inbox_changed: bool,
+    pub updated_threads: Vec<String>,
 }
 
 /// Selects target mailboxes for server search: Gmail searches `[Gmail]/All Mail` (or `All`);
@@ -723,6 +724,7 @@ pub async fn search_server_with_async_provider<P: AsyncMailProvider + ?Sized>(
     let targets = search_target_mailboxes(provider.caps(), mailboxes, query);
     let now_ms = current_epoch_ms();
     let mut outcome = ServerSearchOutcome::default();
+    let mut updated_threads = BTreeSet::new();
 
     for mailbox in targets {
         let hits = provider.search(&mailbox, query).await?;
@@ -745,6 +747,7 @@ pub async fn search_server_with_async_provider<P: AsyncMailProvider + ?Sized>(
                 )
                 .map_err(|e| SyncError::Other(e.to_string()))?;
             outcome.inbox_changed |= apply_res.inbox_changed;
+            updated_threads.extend(apply_res.touched_threads);
         }
         for chunk in missing.chunks(50) {
             let raws = provider.fetch_bodies(&mailbox, chunk).await?;
@@ -764,11 +767,13 @@ pub async fn search_server_with_async_provider<P: AsyncMailProvider + ?Sized>(
                     .put_bodies(account_id, &mailbox, &inputs)
                     .map_err(|e| SyncError::Other(e.to_string()))?;
                 outcome.inbox_changed |= put_res.inbox_changed;
+                updated_threads.extend(put_res.thread_keys);
             }
         }
         outcome.fetched += header_count;
     }
 
+    outcome.updated_threads = updated_threads.into_iter().collect();
     Ok(outcome)
 }
 

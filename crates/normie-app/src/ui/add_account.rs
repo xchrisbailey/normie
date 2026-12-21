@@ -1,6 +1,7 @@
 //! Add `Account` and `needs-sign-in` re-authentication modal UI (`Gmail` OAuth2 PKCE, `iCloud`, and generic `IMAP+SMTP`).
 
 use crate::app::NormieApp;
+use crate::ui::inbox::{is_compact_viewport, is_wide_touch_viewport};
 use crate::ui::theme::ThemePalette;
 use normie_core::domain::AccountId;
 use normie_core::safe_storage::AccountRecord;
@@ -217,7 +218,9 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
     let note_style = TextStyle::new((base_size - 1.0).max(11.0), 400.0).family(Family::Sans);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_pad = safe_bottom.max(cx.keyboard_inset());
-    let is_compact = cx.window_size().0 < 600.0;
+    let is_compact = is_compact_viewport(cx) || cx.window_size().0 < 600.0;
+    let is_wide_touch = is_wide_touch_viewport(cx);
+    let is_narrow = is_compact && !is_wide_touch;
     let min_touch = if is_compact { 44.0 } else { 0.0 };
     let body_max_h = (cx.window_size().1 - safe_top - bottom_pad - 200.0).max(110.0);
 
@@ -235,14 +238,20 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .key("add-account-modal")
         .role("dialog")
         .label(title.clone())
-        .w_full()
-        .max_w(500.0)
-        .max_h_full()
-        .padding(if is_compact { 16.0 } else { 20.0 })
-        .gap(12.0)
-        .radius(12.0)
-        .fill(palette.paper)
-        .border(1.0, palette.line2)
+        .w_full();
+    if is_narrow {
+        card = card.h_full().padding(14.0).gap(12.0).fill(palette.ground);
+    } else {
+        card = card
+            .max_w(if is_wide_touch { 540.0 } else { 500.0 })
+            .max_h_full()
+            .padding(if is_compact { 16.0 } else { 20.0 })
+            .gap(12.0)
+            .radius(12.0)
+            .fill(palette.paper)
+            .border(1.0, palette.line2);
+    }
+    card = card
         .focusable(true)
         .modal_tx(true, |app: &mut NormieApp, _tx| {
             if !app.add_account.busy {
@@ -306,10 +315,14 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
     let mut form_body = col()
         .key("add-account-body")
         .w_full()
-        .max_h(body_max_h)
         .min_h(0.0)
         .gap(12.0)
         .scroll(ScrollSpec::default());
+    if is_narrow {
+        form_body = form_body.grow(1.0);
+    } else {
+        form_body = form_body.max_h(body_max_h);
+    }
 
     match f.mode {
         AddAccountMode::Gmail => {
@@ -620,20 +633,34 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
 
     card = card.child(footer);
 
-    el().key("add-account-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
-        .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
-        .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
-        .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
-        .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.45,
-        })
-        .child(card)
+    if is_narrow {
+        col()
+            .key("add-account-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .pt(safe_top.max(8.0))
+            .pb(bottom_pad)
+            .pl(safe_left)
+            .pr(safe_right)
+            .fill(palette.ground)
+            .child(card)
+    } else {
+        el().key("add-account-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
+            .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
+            .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
+            .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
+            .center()
+            .fill(Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            })
+            .child(card)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

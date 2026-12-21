@@ -302,6 +302,7 @@ impl NormieApp {
         let status_handle = handle.clone();
         let inbox_handle = handle.clone();
         let arrived_handle = handle.clone();
+        let threads_handle = handle.clone();
         let pending_handle = handle.clone();
         let failed_handle = handle;
         SyncObserver {
@@ -320,6 +321,11 @@ impl NormieApp {
                 arrived_handle.update(move |app, _| {
                     let _ = app.refresh_inbox();
                     app.on_arrived_threads(&keys);
+                });
+            }),
+            on_threads_changed: Arc::new(move |keys| {
+                threads_handle.update(move |app, _| {
+                    app.on_threads_changed(&keys);
                 });
             }),
             on_pending_changed: Arc::new(move |pending| {

@@ -165,3 +165,111 @@ fn prefetcher_loads_adjacent_threads_in_background_and_respects_sender_allowlist
     let html_allowed = reloaded.messages[0].sanitized_html(false).unwrap();
     assert!(html_allowed.html.contains("tracker.example"));
 }
+
+#[test]
+fn prefetcher_does_not_cache_pending_body_threads_and_serves_body_once_stored() {
+    use normie_core::domain::{
+        AccountKind, Address, Mailbox, MailboxRole, RemoteHeader, SyncState,
+    };
+    use normie_core::store::{ApplyChangesBatch, BodyInput};
+
+    let db = TempDb::new("pending-body");
+    let store = Store::open(&db.0).unwrap();
+    let acct = "gmail:me@example.com";
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 2,
+                    highest_modseq: Some("10".to_string()),
+                }),
+                reset: true,
+                headers: vec![RemoteHeader {
+                    uid: 101,
+                    remote_id: "gm-101".to_string(),
+                    thread_id: Some("thr-pending".to_string()),
+                    message_id: Some("<pending-101@example.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Pending Body Subject".to_string(),
+                    from: Some(Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "me@example.com".to_string(),
+                    }],
+                    date: 1_700_000_000_000,
+                    flags: vec![],
+                    labels: vec!["\\Inbox".to_string()],
+                    is_list: Some(false),
+                }],
+                flag_changes: vec![],
+                vanished: vec![],
+            },
+            1_700_000_001_000,
+        )
+        .unwrap();
+
+    let rows = store.unified_inbox(50).unwrap();
+    assert_eq!(rows.len(), 1);
+    let thread_key = rows[0].thread_key.clone();
+
+    let prefetcher = ReaderPrefetcher::new(store.clone());
+
+    // 1. Open while body has not been downloaded yet: returns placeholder without text/html.
+    let pending_doc = prefetcher
+        .open_sync(acct, &thread_key, "Pending Body Subject")
+        .unwrap();
+    assert_eq!(pending_doc.messages.len(), 1);
+    assert!(pending_doc.messages[0].text.is_none());
+    assert!(pending_doc.messages[0].raw_html.is_none());
+
+    // Also drive background prefetch while header-only.
+    prefetcher.prefetch_adjacent(&rows, 0, 1);
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 2. Body download completes and persists to SQLite.
+    let raw = b"From: Ada <ada@example.com>\r\nSubject: Pending Body Subject\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDownloaded body content.\r\n".to_vec();
+    store
+        .put_bodies(
+            acct,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 101,
+                raw,
+                text: "Downloaded body content.".to_string(),
+            }],
+        )
+        .unwrap();
+
+    // 3. Subsequent open_sync must see the downloaded body, not a stale bodyless cache entry.
+    let loaded_doc = prefetcher
+        .open_sync(acct, &thread_key, "Pending Body Subject")
+        .unwrap();
+    assert_eq!(loaded_doc.messages.len(), 1);
+    assert_eq!(
+        loaded_doc.messages[0].text.as_deref(),
+        Some("Downloaded body content.")
+    );
+}

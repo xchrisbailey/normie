@@ -3,7 +3,7 @@
 
 use crate::app::NormieApp;
 use crate::attachments::{MAX_ATTACHMENT_BYTES, format_attachment_size};
-use crate::ui::inbox::is_compact_viewport;
+use crate::ui::inbox::{is_compact_viewport, is_wide_touch_viewport};
 use crate::ui::palette::is_palette_toggle_key;
 use crate::ui::theme::ThemePalette;
 use normie_core::current_epoch_ms;
@@ -1248,7 +1248,7 @@ pub fn view(
             .key("composer-header")
             .w_full()
             .min_h(52.0)
-            .px(10.0)
+            .px(row_px)
             .py(4.0)
             .gap(8.0)
             .center_y()
@@ -1572,7 +1572,7 @@ pub fn view(
         .key("composer-body")
         .label("Message body")
         .w_full()
-        .min_h(if is_compact { 96.0 } else { 220.0 })
+        .min_h(if is_compact { 120.0 } else { 220.0 })
         .color(palette.fg)
         .placeholder(
             if is_compact || cfg!(target_os = "ios") {
@@ -1619,6 +1619,9 @@ pub fn view(
         .on_submit(|app: &mut NormieApp, tx: &mut Tx| {
             app.send_composer(Some(tx));
         });
+    if is_compact {
+        body_input = body_input.grow(1.0);
+    }
     if composer.initial_focus == ComposerFocus::Body {
         body_input = body_input.autofocus();
     }
@@ -1627,6 +1630,7 @@ pub fn view(
         col()
             .key("composer-body-scroll")
             .w_full()
+            .grow(1.0)
             .px(row_px)
             .py(10.0)
             .child(body_input)
@@ -1808,9 +1812,10 @@ pub fn view(
         let mut f = col()
             .key("composer-footer")
             .w_full()
-            .px(10.0)
-            .py(6.0)
+            .px(row_px)
+            .py(8.0)
             .gap(6.0)
+            .fill(palette.ground)
             .border_sides([1.0, 0.0, 0.0, 0.0], palette.line)
             .child(actions);
         if let Some(err) = &composer.error {
@@ -1931,49 +1936,41 @@ pub fn view(
             .child(status_el)
     };
 
-    let border_color = if composer.drop_hover {
-        palette.accent
-    } else {
-        palette.line2
-    };
-    let modal_w = state.appearance.column_width_px().min(720.0);
-    let mut dialog = col()
-        .key("composer-modal")
-        .role("dialog")
-        .label("Compose")
-        .w_full()
-        .max_w(modal_w)
-        .max_h_full()
-        .radius(12.0)
-        .fill(palette.paper)
-        .border(if composer.drop_hover { 2.0 } else { 1.0 }, border_color)
-        .hit()
-        .on_drop_hover(|app: &mut NormieApp, over, _| {
-            if let Some(c) = app.composer.as_mut() {
-                c.drop_hover = over;
-            }
-        })
-        .on_drop_files(|app: &mut NormieApp, paths, tx| {
-            app.attach_composer_paths(paths, Some(tx));
-        })
-        .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
-            app.close_composer(Some(tx));
-        })
-        .on_key_preview(handle_composer_preview_key)
-        .child(header);
-
     if is_compact {
-        let avail_h = (cx.window_size().1 - safe_top - bottom_pad - 12.0).max(200.0);
-        let footer_est_h = if composer.error.is_some() {
-            142.0
-        } else {
-            112.0
-        };
-        let middle_max_h = (avail_h - 54.0 - footer_est_h).max(110.0);
+        let is_wide_touch = is_wide_touch_viewport(cx);
+        let mut dialog = col()
+            .key("composer-modal")
+            .role("dialog")
+            .label("Compose")
+            .w_full()
+            .h_full()
+            .fill(palette.ground);
+        if is_wide_touch {
+            dialog = dialog.max_w(720.0);
+        }
+        if composer.drop_hover {
+            dialog = dialog.border(2.0, palette.accent);
+        }
+        dialog = dialog
+            .hit()
+            .on_drop_hover(|app: &mut NormieApp, over, _| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.drop_hover = over;
+                }
+            })
+            .on_drop_files(|app: &mut NormieApp, paths, tx| {
+                app.attach_composer_paths(paths, Some(tx));
+            })
+            .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
+                app.close_composer(Some(tx));
+            })
+            .on_key_preview(handle_composer_preview_key)
+            .child(header);
+
         let mut middle = col()
             .key("composer-scroll-body")
             .w_full()
-            .max_h(middle_max_h)
+            .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(fields)
@@ -1986,17 +1983,53 @@ pub fn view(
         }
         dialog = dialog.child(middle).child(footer);
 
-        el().key("composer-backdrop")
+        let mut backdrop = col()
+            .key("composer-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pt(safe_top + 6.0)
-            .pb(bottom_pad + 6.0)
-            .pl(safe_left + 8.0)
-            .pr(safe_right + 8.0)
-            .center()
-            .fill(palette.scrim)
-            .child(dialog)
+            .w_full()
+            .h_full()
+            .pt(safe_top.max(8.0))
+            .pb(bottom_pad)
+            .pl(safe_left)
+            .pr(safe_right)
+            .fill(palette.ground);
+        if is_wide_touch {
+            backdrop = backdrop.items_center();
+        }
+        backdrop.child(dialog)
     } else {
-        dialog = dialog.child(fields).child(body_wrap);
+        let border_color = if composer.drop_hover {
+            palette.accent
+        } else {
+            palette.line2
+        };
+        let modal_w = state.appearance.column_width_px().min(720.0);
+        let mut dialog = col()
+            .key("composer-modal")
+            .role("dialog")
+            .label("Compose")
+            .w_full()
+            .max_w(modal_w)
+            .max_h_full()
+            .radius(12.0)
+            .fill(palette.paper)
+            .border(if composer.drop_hover { 2.0 } else { 1.0 }, border_color)
+            .hit()
+            .on_drop_hover(|app: &mut NormieApp, over, _| {
+                if let Some(c) = app.composer.as_mut() {
+                    c.drop_hover = over;
+                }
+            })
+            .on_drop_files(|app: &mut NormieApp, paths, tx| {
+                app.attach_composer_paths(paths, Some(tx));
+            })
+            .modal_tx(true, |app: &mut NormieApp, tx: &mut Tx| {
+                app.close_composer(Some(tx));
+            })
+            .on_key_preview(handle_composer_preview_key)
+            .child(header)
+            .child(fields)
+            .child(body_wrap);
         if let Some(rem) = reminder_strip {
             dialog = dialog.child(rem);
         }

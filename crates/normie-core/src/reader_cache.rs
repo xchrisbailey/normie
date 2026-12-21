@@ -116,6 +116,11 @@ impl PreparedMessage {
             && !session_allowed.contains(&self.id)
             && self.remote_image_count() > 0
     }
+
+    /// Returns `true` when this message's body has not been downloaded into SQLite yet.
+    pub fn is_body_pending(&self) -> bool {
+        self.raw_html.is_none() && self.text.is_none()
+    }
 }
 
 /// Pre-sanitized Reader document for a single `Thread`.
@@ -188,6 +193,11 @@ impl PreparedThread {
             .filter(|m| m.has_blocked_remote_images(session_allowed))
             .map(|m| m.id)
             .collect()
+    }
+
+    /// Returns `true` when any message in this `Thread` still awaits body download.
+    pub fn has_pending_bodies(&self) -> bool {
+        self.messages.iter().any(PreparedMessage::is_body_pending)
     }
 }
 
@@ -420,16 +430,20 @@ impl ReaderPrefetcher {
                         .store
                         .thread_messages(&target.account_id, &target.thread_key);
                     let cb = if let Ok(mut g) = shared_arc.shared.lock() {
-                        g.inflight.remove(&target.key);
-                        if let Ok(messages) = loaded {
+                        let still_inflight = g.inflight.remove(&target.key);
+                        if still_inflight && let Ok(messages) = loaded {
                             let doc = PreparedThread::from_messages(
                                 &target.account_id,
                                 &target.thread_key,
                                 &target.subject,
                                 messages,
                             );
-                            g.cache.insert(doc);
-                            g.on_ready.clone()
+                            if !doc.has_pending_bodies() {
+                                g.cache.insert(doc);
+                                g.on_ready.clone()
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -495,13 +509,18 @@ impl ReaderPrefetcher {
     ) -> Result<PreparedThread, StoreError> {
         let key = crate::domain::thread_row_key(account_id, thread_key);
         if let Some(hit) = self.get(&key) {
-            return Ok(hit);
+            if !hit.has_pending_bodies() {
+                return Ok(hit);
+            }
+            self.invalidate(&key);
         }
         let messages = self.inner.store.thread_messages(account_id, thread_key)?;
         let doc = PreparedThread::from_messages(account_id, thread_key, subject, messages);
         if let Ok(mut g) = self.inner.shared.lock() {
             g.inflight.remove(&key);
-            g.cache.insert(doc.clone());
+            if !doc.has_pending_bodies() {
+                g.cache.insert(doc.clone());
+            }
         }
         Ok(doc)
     }

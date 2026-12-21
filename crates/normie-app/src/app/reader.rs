@@ -5,6 +5,7 @@ use super::*;
 impl NormieApp {
     /// Opens `row` in the Reader (works both for Inbox rows and archived/server Search results).
     pub fn open_thread_row(&mut self, row: ThreadRow, tx: Option<&mut Tx>) -> bool {
+        self.pull_refresh.reset_if_idle();
         self.row_swipe.reset();
         self.row_swipe.more_menu_key = None;
         if let Some(pos) = self.rows.iter().position(|r| r.key == row.key) {
@@ -289,17 +290,123 @@ impl NormieApp {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// Reloads the currently open Reader document from SQLite when its bodies/messages change.
+    ///
+    /// Preserves session-unlocked remote images and skips re-rendering when the prepared
+    /// document and reminder metadata are unchanged (avoiding WebView flicker on flag-only updates).
+    pub(super) fn reload_open_reader_from_store(&mut self) -> bool {
+        let Some((key, account_id, thread_key, subject, session_allowed)) =
+            self.reader.as_ref().map(|open| {
+                (
+                    open.key.clone(),
+                    open.account_id.clone(),
+                    open.thread_key.clone(),
+                    open.subject.clone(),
+                    open.session_allowed_messages.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+
+        self.prefetcher.invalidate(&key);
+        let Ok(mut fresh_doc) = self
+            .prefetcher
+            .open_sync(&account_id, &thread_key, &subject)
+        else {
+            return false;
+        };
+        for m in &mut fresh_doc.messages {
+            if session_allowed.contains(&m.id) {
+                let _ = m.sanitized_html(true);
+            }
+        }
+
+        let can_remind = self
+            .store
+            .latest_sent_message_id(&account_id, &thread_key)
+            .ok()
+            .flatten()
+            .is_some();
+        let reminder_due_at = self
+            .store
+            .reminder_due_for_thread(&account_id, &thread_key)
+            .ok()
+            .flatten();
+
+        let changed = if let Some(open) = self.reader.as_mut()
+            && open.key == key
+        {
+            if open.doc.as_ref() == Some(&fresh_doc)
+                && open.can_remind == can_remind
+                && open.reminder_due_at == reminder_due_at
+            {
+                return false;
+            }
+            open.doc = Some(fresh_doc);
+            open.can_remind = can_remind;
+            open.reminder_due_at = reminder_due_at;
+            open.render_revision = open.render_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if !changed {
+            return false;
+        }
+        if let Some(open) = self.reader.as_ref() {
+            let palette = self.active_palette(self.last_system_dark());
+            self.reader_host
+                .sync_document(open, palette, self.has_modal_overlay());
+        }
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Invalidates cached Reader documents for `keys` and reloads the active Reader if affected.
+    pub fn on_threads_changed(&mut self, keys: &[String]) {
+        for key in keys {
+            self.prefetcher.invalidate(key);
+        }
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|open| keys.iter().any(|k| k == &open.key))
+        {
+            let _ = self.reload_open_reader_from_store();
+        }
+    }
+
     /// Refreshes the open Reader if a background prefetch completed for its active `Thread`.
     pub fn on_thread_prefetched(&mut self, key: &str) {
-        let Some(open) = self.reader.as_mut() else {
+        let should_reload = self.reader.as_ref().is_some_and(|open| {
+            open.key == key
+                && open
+                    .doc
+                    .as_ref()
+                    .is_none_or(PreparedThread::has_pending_bodies)
+        });
+        if !should_reload {
+            return;
+        }
+        let Some(doc) = self.prefetcher.get(key) else {
             return;
         };
-        if open.key == key
-            && open.doc.is_none()
-            && let Some(doc) = self.prefetcher.get(key)
+        let updated = if let Some(open) = self.reader.as_mut()
+            && open.key == key
         {
             open.doc = Some(doc);
             open.render_revision = open.render_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        };
+        if updated {
+            if let Some(open) = self.reader.as_ref() {
+                let palette = self.active_palette(self.last_system_dark());
+                self.reader_host
+                    .sync_document(open, palette, self.has_modal_overlay());
+            }
             self.version = self.version.wrapping_add(1);
         }
     }

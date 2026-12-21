@@ -853,3 +853,305 @@ fn opening_unread_thread_marks_read_in_ui_store_badge_and_replay_without_clobber
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reader_reloads_when_pending_body_arrives_while_open_and_on_reopen() {
+    use normie_core::domain::{AccountKind, Mailbox, MailboxRole, RemoteHeader, SyncState};
+    use normie_core::store::{ApplyChangesBatch, BodyInput};
+
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "normie-reader-pending-body-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("reader-pending.sqlite");
+    let store = Store::open(&db).expect("open store");
+    let acct = "gmail:me@example.com";
+    let now_ms = 1_700_000_000_000_i64;
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    let header = |uid: u32, tid: &str, subject: &str| RemoteHeader {
+        uid,
+        remote_id: format!("gm-{uid}"),
+        thread_id: Some(tid.to_string()),
+        message_id: Some(format!("<{tid}@example.com>")),
+        in_reply_to: None,
+        references: None,
+        subject: subject.to_string(),
+        from: Some(Address {
+            name: Some("Ada".to_string()),
+            address: "ada@example.com".to_string(),
+        }),
+        to: vec![Address {
+            name: None,
+            address: "me@example.com".to_string(),
+        }],
+        date: now_ms - (uid as i64) * 1_000,
+        flags: vec![],
+        labels: vec!["\\Inbox".to_string()],
+        is_list: Some(false),
+    };
+
+    store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 105,
+                    highest_modseq: Some("10".to_string()),
+                }),
+                reset: true,
+                headers: vec![
+                    header(101, "t-pending-1", "Pending One"),
+                    header(102, "t-pending-2", "Pending Two"),
+                ],
+                ..ApplyChangesBatch::default()
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::Dark)
+        .expect("init app");
+    // Allow background prefetcher to cache adjacent rows while header-only.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    assert_eq!(app.rows.len(), 2);
+    let row1 = app.rows[0].clone();
+    let row2 = app.rows[1].clone();
+
+    // 1. Open thread 1 while header-only: renders placeholder "Downloading this message…".
+    assert!(app.open_thread_row(row1.clone(), None));
+    let pending_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("pending html snapshot");
+    assert!(
+        pending_html.contains("Downloading this message…"),
+        "expected pending placeholder before body download: {pending_html}"
+    );
+
+    // 2. Bodies finish downloading into SQLite and refresh_inbox() fires.
+    let raw1 = b"From: Ada <ada@example.com>\r\nSubject: Pending One\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Body One Arrived</p>\r\n".to_vec();
+    let raw2 = b"From: Ada <ada@example.com>\r\nSubject: Pending Two\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Body Two Arrived</p>\r\n".to_vec();
+    store
+        .put_bodies(
+            acct,
+            "[Gmail]/All Mail",
+            &[
+                BodyInput {
+                    uid: 101,
+                    raw: raw1,
+                    text: "Body One Arrived".to_string(),
+                },
+                BodyInput {
+                    uid: 102,
+                    raw: raw2,
+                    text: "Body Two Arrived".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+    app.refresh_inbox().unwrap();
+
+    // Active open Reader must immediately reload with the downloaded body.
+    let live_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("live html snapshot");
+    assert!(
+        !live_html.contains("Downloading this message…"),
+        "open Reader stayed stuck on Downloading this message…: {live_html}"
+    );
+    assert!(
+        live_html.contains("Body One Arrived"),
+        "open Reader missing downloaded body: {live_html}"
+    );
+
+    // Closing and re-opening thread 1 must also show the downloaded body.
+    app.close_reader(None);
+    assert!(app.open_thread_row(row1, None));
+    let reopened_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("reopened html snapshot");
+    assert!(
+        !reopened_html.contains("Downloading this message…")
+            && reopened_html.contains("Body One Arrived"),
+        "reopened Reader stayed stuck or missing body: {reopened_html}"
+    );
+
+    // Opening thread 2 (which was prefetched while header-only) must also show the downloaded body.
+    assert!(app.open_thread_row(row2, None));
+    let html2 = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("thread 2 html snapshot");
+    assert!(
+        !html2.contains("Downloading this message…") && html2.contains("Body Two Arrived"),
+        "prefetched thread 2 stayed stuck on Downloading this message…: {html2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reader_reloads_archived_thread_on_threads_changed_and_skips_unchanged_flag_sync() {
+    use normie_core::domain::{
+        AccountKind, Mailbox, MailboxRole, RemoteHeader, SyncState, thread_row_key,
+    };
+    use normie_core::store::{ApplyChangesBatch, BodyInput};
+
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "normie-reader-archived-body-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db = dir.join("reader-archived.sqlite");
+    let store = Store::open(&db).expect("open store");
+    let acct = "gmail:me@example.com";
+    let now_ms = 1_700_000_000_000_i64;
+    store
+        .upsert_account(acct, AccountKind::Gmail, "me@example.com")
+        .unwrap();
+    store
+        .set_identities(acct, &["me@example.com".to_string()])
+        .unwrap();
+    store
+        .set_mailboxes(
+            acct,
+            &[Mailbox {
+                path: "[Gmail]/All Mail".to_string(),
+                role: Some(MailboxRole::All),
+            }],
+        )
+        .unwrap();
+
+    // Insert an archived (non-Inbox) header-only thread.
+    store
+        .apply_changes(
+            acct,
+            "[Gmail]/All Mail",
+            &ApplyChangesBatch {
+                state: Some(SyncState {
+                    uid_validity: "1".to_string(),
+                    uid_next: 202,
+                    highest_modseq: Some("10".to_string()),
+                }),
+                reset: true,
+                headers: vec![RemoteHeader {
+                    uid: 201,
+                    remote_id: "gm-201".to_string(),
+                    thread_id: Some("t-archived".to_string()),
+                    message_id: Some("<archived-201@example.com>".to_string()),
+                    in_reply_to: None,
+                    references: None,
+                    subject: "Archived Subject".to_string(),
+                    from: Some(Address {
+                        name: Some("Ada".to_string()),
+                        address: "ada@example.com".to_string(),
+                    }),
+                    to: vec![Address {
+                        name: None,
+                        address: "me@example.com".to_string(),
+                    }],
+                    date: now_ms,
+                    flags: vec![],
+                    labels: vec![],
+                    is_list: Some(false),
+                }],
+                ..ApplyChangesBatch::default()
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    let mut app = NormieApp::from_store(store.clone(), Appearance::default(), ColorMode::Dark)
+        .expect("init app");
+    assert!(app.rows.is_empty(), "archived thread must not be in Inbox");
+
+    let archived_row = store
+        .thread_row(acct, "t-archived")
+        .unwrap()
+        .expect("archived thread_row");
+    assert!(app.open_thread_row(archived_row, None));
+    assert!(
+        app.reader_host
+            .last_html_snapshot()
+            .unwrap()
+            .contains("Downloading this message…")
+    );
+
+    // 1. Body arrives for archived thread: put_bodies returns inbox_changed == false,
+    // so only on_threads_changed fires (no refresh_inbox()).
+    let raw = b"From: Ada <ada@example.com>\r\nSubject: Archived Subject\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Archived Body Loaded</p><img src=\"https://cdn.example/pic.png\">\r\n".to_vec();
+    let put_res = store
+        .put_bodies(
+            acct,
+            "[Gmail]/All Mail",
+            &[BodyInput {
+                uid: 201,
+                raw,
+                text: "Archived Body Loaded".to_string(),
+            }],
+        )
+        .unwrap();
+    assert!(!put_res.inbox_changed);
+    let expected_key = thread_row_key(acct, "t-archived");
+    assert_eq!(put_res.thread_keys, vec![expected_key.clone()]);
+
+    app.on_threads_changed(&put_res.thread_keys);
+
+    let loaded_html = app
+        .reader_host
+        .last_html_snapshot()
+        .expect("loaded archived html");
+    assert!(
+        !loaded_html.contains("Downloading this message…")
+            && loaded_html.contains("Archived Body Loaded"),
+        "archived Reader must reload via on_threads_changed: {loaded_html}"
+    );
+
+    // 2. Unlock session remote images, then simulate a flag-only update (e.g. \Seen echo).
+    assert!(app.load_reader_images(false));
+    let rev_before = app.reader.as_ref().unwrap().render_revision;
+    let allowed_before = app
+        .reader
+        .as_ref()
+        .unwrap()
+        .session_allowed_messages
+        .clone();
+    assert!(!allowed_before.is_empty());
+
+    app.on_threads_changed(&[expected_key]);
+
+    let open_after = app.reader.as_ref().unwrap();
+    assert_eq!(
+        open_after.render_revision, rev_before,
+        "flag/unchanged on_threads_changed must not bump render_revision"
+    );
+    assert_eq!(
+        open_after.session_allowed_messages, allowed_before,
+        "session_allowed_messages must be preserved across on_threads_changed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

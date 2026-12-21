@@ -6,6 +6,8 @@ use rune::{Haptic, ImpactStrength, Live, LiveText, ScrollPos, ScrollSource};
 
 /// Vertical overscroll distance (logical pt) required to trigger pull-to-refresh.
 pub const PULL_REFRESH_THRESHOLD: f32 = 44.0;
+/// Expanded height (logical pt) of the mobile pull-to-refresh indicator tray.
+pub const PULL_INDICATOR_HEIGHT: f32 = 40.0;
 
 #[derive(Debug)]
 struct PullRefreshInner {
@@ -30,6 +32,7 @@ pub struct PullRefreshState {
     inner: Arc<PullRefreshInner>,
     pub height: Live<f32>,
     pub opacity: Live<f32>,
+    pub rotation: Live<f32>,
     pub label: LiveText,
 }
 
@@ -39,21 +42,42 @@ impl Default for PullRefreshState {
             inner: Arc::new(PullRefreshInner::default()),
             height: Live::new(0.0),
             opacity: Live::new(0.0),
-            label: LiveText::new(""),
+            rotation: Live::new(0.0),
+            label: LiveText::new("Pull to sync"),
         }
     }
 }
 
 impl PullRefreshState {
+    /// Resets transient pull geometry when the inbox scroll list unmounts or rebinds while idle.
+    pub fn reset_if_idle(&self) {
+        if !self.inner.checking.load(Ordering::Relaxed) {
+            self.inner.armed.store(true, Ordering::Relaxed);
+            self.height.snap(0.0);
+            self.opacity.snap(0.0);
+            self.rotation.snap(0.0);
+        }
+    }
+
     /// Updates live indicator geometry and arms/fires a foreground sync trigger on direct pull.
     pub fn on_scroll_offset(&self, pos: ScrollPos, app_handle: Option<&AppHandle<NormieApp>>) {
         let checking = self.inner.checking.load(Ordering::Relaxed);
+        if checking {
+            self.height.snap(PULL_INDICATOR_HEIGHT);
+            self.opacity.snap(1.0);
+            self.label.set("Syncing…");
+            if pos.source != ScrollSource::Direct && pos.offset[1] >= -1.0 {
+                self.inner.armed.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         if pos.source == ScrollSource::Direct {
             if pos.offset[1] < -1.0 {
                 let pull = -pos.offset[1];
                 let progress = (pull / PULL_REFRESH_THRESHOLD).clamp(0.0, 1.0);
-                self.height.set(pull.min(36.0));
-                self.opacity.set(progress);
+                self.height.snap(pull.min(PULL_INDICATOR_HEIGHT));
+                self.opacity.snap(progress);
+                self.rotation.snap(progress * std::f32::consts::TAU);
                 if pull >= PULL_REFRESH_THRESHOLD {
                     if self.inner.armed.swap(false, Ordering::Relaxed) {
                         self.inner.pending_trigger.store(true, Ordering::Relaxed);
@@ -61,33 +85,38 @@ impl PullRefreshState {
                             handle.wake();
                         }
                     }
-                    self.label.set("Checking…");
+                    self.label.set("Syncing…");
                 } else {
-                    self.label.set(if checking {
-                        "Checking…"
-                    } else {
-                        "Pull to refresh"
-                    });
+                    self.label.set("Pull to sync");
                 }
-            } else if !checking {
-                self.height.set(0.0);
-                self.opacity.set(0.0);
-                self.label.set("");
+            } else {
+                self.height.snap(0.0);
+                self.opacity.snap(0.0);
+                self.rotation.snap(0.0);
             }
-        } else if pos.offset[1] >= -1.0 {
+        } else if pos.offset[1] < -1.0 {
+            let pull = -pos.offset[1];
+            let progress = (pull / PULL_REFRESH_THRESHOLD).clamp(0.0, 1.0);
+            self.height.snap(pull.min(PULL_INDICATOR_HEIGHT));
+            self.opacity.snap(progress);
+            self.rotation.snap(progress * std::f32::consts::TAU);
+        } else {
             self.inner.armed.store(true, Ordering::Relaxed);
-            if !checking {
-                self.height.set(0.0);
-                self.opacity.set(0.0);
-                self.label.set("");
-            }
+            self.height.snap(0.0);
+            self.opacity.snap(0.0);
+            self.rotation.snap(0.0);
         }
     }
 }
 
 impl NormieApp {
+    /// Returns whether an explicit pull-to-refresh / mail check is actively syncing.
+    pub fn is_pull_refreshing(&self) -> bool {
+        matches!(self.mail_check, MailCheck::Checking { .. })
+    }
+
     /// Drains any pending pull-to-refresh trigger and keeps the mobile refresh indicator
-    /// synchronized with active foreground sync state.
+    /// synchronized with active pull-to-refresh sync state.
     pub fn poll_pull_refresh(&mut self, tx: &mut Tx) -> bool {
         let triggered = self
             .pull_refresh
@@ -98,21 +127,20 @@ impl NormieApp {
             tx.haptic(Haptic::Impact(ImpactStrength::Light));
             self.check_for_new_mail();
         }
-        let is_checking = matches!(self.mail_check, MailCheck::Checking { .. })
-            || matches!(self.sync_status(), AccountSyncStatus::Syncing);
+        let is_checking = self.is_pull_refreshing();
         let was_checking = self
             .pull_refresh
             .inner
             .checking
             .swap(is_checking, Ordering::Relaxed);
         if is_checking {
-            self.pull_refresh.height.set(36.0);
+            self.pull_refresh.height.set(PULL_INDICATOR_HEIGHT);
             self.pull_refresh.opacity.set(1.0);
-            self.pull_refresh.label.set("Checking…");
+            self.pull_refresh.label.set("Syncing…");
         } else if was_checking {
             self.pull_refresh.height.set(0.0);
             self.pull_refresh.opacity.set(0.0);
-            self.pull_refresh.label.set("");
+            self.pull_refresh.rotation.snap(0.0);
         }
         triggered || was_checking != is_checking
     }
@@ -129,6 +157,13 @@ impl NormieApp {
         }
         self.prefetcher
             .prefetch_adjacent(&self.rows, self.selected, PREFETCH_RADIUS);
+        if self.reader.as_ref().is_some_and(|open| {
+            open.doc
+                .as_ref()
+                .is_none_or(PreparedThread::has_pending_bodies)
+        }) {
+            let _ = self.reload_open_reader_from_store();
+        }
         let _ = self.reconcile_scheduled_notifications();
         self.version = self.version.wrapping_add(1);
         Ok(self.rows.len())
@@ -148,6 +183,7 @@ impl NormieApp {
 
     /// Opens the Settings panel on `tab`, resigning `WKWebView` focus cleanly when Reader is open.
     pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.pull_refresh.reset_if_idle();
         self.row_swipe.reset();
         self.row_swipe.more_menu_key = None;
         self.reader_host.resign_focus();
@@ -544,6 +580,7 @@ impl NormieApp {
             return false;
         }
         let changed = self.active_split_id != id;
+        self.pull_refresh.reset_if_idle();
         self.row_swipe.reset();
         self.row_swipe.more_menu_key = None;
         self.close_reader(tx.as_deref_mut());
@@ -615,6 +652,7 @@ impl NormieApp {
         {
             return false;
         }
+        self.pull_refresh.reset_if_idle();
         self.row_swipe.reset();
         self.row_swipe.more_menu_key = None;
         self.close_reader(tx.as_deref_mut());

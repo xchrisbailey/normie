@@ -118,6 +118,18 @@ pub static TRASH_ICON: Icon = Icon {
     body: r#"<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 12.5a1.5 1.5 0 001.5 1.5h6a1.5 1.5 0 001.5-1.5L17.5 7M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static SPINNER_RING_ICON: Icon = Icon {
+    name: "normie.spinner.ring",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static SPINNER_ARC_ICON: Icon = Icon {
+    name: "normie.spinner.arc",
+    view: 16.0,
+    body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
 /// Returns the vector line icon associated with a `Split` id (`Tag` fallback for custom/account splits).
 pub fn split_icon(split_id: &str) -> &'static Icon {
     match split_id {
