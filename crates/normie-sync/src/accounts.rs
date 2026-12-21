@@ -776,6 +776,29 @@ impl AccountManager {
         Ok(())
     }
 
+    fn gmail_token_provider(
+        &self,
+        record: &AccountRecord,
+        access_token: String,
+        refresh_token: &str,
+        google_client: Option<GoogleClientConfig>,
+        on_sign_in_required: Option<SignInRequiredCallback>,
+    ) -> Result<Arc<dyn TokenProvider>, AccountManagerError> {
+        match google_client {
+            Some(client) => Ok(Arc::new(GoogleTokenProvider::new(
+                record.id.clone(),
+                client,
+                Arc::clone(&self.inner.cred_store),
+                on_sign_in_required.unwrap_or_else(|| Arc::new(|_, _| {})),
+            ))),
+            None if !refresh_token.trim().is_empty() => Err(AccountManagerError::InvalidSettings(
+                record.id.clone(),
+                "Google OAuth client is not configured (set GOOGLE_OAUTH_REVERSED_CLIENT_ID on iOS); cannot refresh Gmail token".to_string(),
+            )),
+            None => Ok(Arc::new(StaticTokenProvider(access_token))),
+        }
+    }
+
     /// Builds an [`ImapConfig`] for `record` using credentials stored in `CredentialStore`.
     pub fn imap_config_for_record(
         &self,
@@ -796,16 +819,21 @@ impl AccountManager {
         let payload = parse_account_secret(cred.secret())?;
 
         match (record.kind, payload) {
-            (AccountKind::Gmail, AccountSecretPayload::OAuthTokenSet { access_token, .. }) => {
-                let provider: Arc<dyn TokenProvider> = match google_client {
-                    Some(client) => Arc::new(GoogleTokenProvider::new(
-                        record.id.clone(),
-                        client,
-                        Arc::clone(&self.inner.cred_store),
-                        on_sign_in_required.unwrap_or_else(|| Arc::new(|_, _| {})),
-                    )),
-                    None => Arc::new(StaticTokenProvider(access_token)),
-                };
+            (
+                AccountKind::Gmail,
+                AccountSecretPayload::OAuthTokenSet {
+                    access_token,
+                    refresh_token,
+                    ..
+                },
+            ) => {
+                let provider = self.gmail_token_provider(
+                    record,
+                    access_token,
+                    &refresh_token,
+                    google_client,
+                    on_sign_in_required,
+                )?;
                 Ok(ImapConfig::gmail(record.email.clone(), provider))
             }
             (AccountKind::Imap, AccountSecretPayload::Password { password }) => {
@@ -857,16 +885,21 @@ impl AccountManager {
         let payload = parse_account_secret(cred.secret())?;
 
         match (record.kind, payload) {
-            (AccountKind::Gmail, AccountSecretPayload::OAuthTokenSet { access_token, .. }) => {
-                let provider: Arc<dyn TokenProvider> = match google_client {
-                    Some(client) => Arc::new(GoogleTokenProvider::new(
-                        record.id.clone(),
-                        client,
-                        Arc::clone(&self.inner.cred_store),
-                        on_sign_in_required.unwrap_or_else(|| Arc::new(|_, _| {})),
-                    )),
-                    None => Arc::new(StaticTokenProvider(access_token)),
-                };
+            (
+                AccountKind::Gmail,
+                AccountSecretPayload::OAuthTokenSet {
+                    access_token,
+                    refresh_token,
+                    ..
+                },
+            ) => {
+                let provider = self.gmail_token_provider(
+                    record,
+                    access_token,
+                    &refresh_token,
+                    google_client,
+                    on_sign_in_required,
+                )?;
                 Ok(SmtpConfig::gmail(record.email.clone(), provider))
             }
             (AccountKind::Imap, AccountSecretPayload::Password { password }) => {

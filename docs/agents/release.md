@@ -47,3 +47,7 @@ Procedure for bumping Normie's workspace version and shipping a signed/notarized
 - `APPLE_API_KEY_ID` (secret): App Store Connect API Key ID.
 - `APPLE_API_ISSUER` (secret): App Store Connect API Issuer UUID.
 - `IOS_GOOGLE_OAUTH_REVERSED_CLIENT_ID` (variable, optional): Reversed iOS Google OAuth client ID URL scheme (e.g. `com.googleusercontent.apps.<id>`) injected into `CFBundleURLTypes`.
+
+## iOS OTA (Tailscale)
+
+Run `./scripts/ios-ota.sh` (pass `--skip-rust` if only Swift/plist files changed) to rebuild `NormieCore.xcframework` for `aarch64-apple-ios` (Release), resolve and validate `IOS_GOOGLE_OAUTH_REVERSED_CLIENT_ID` (failing before archive or publish if empty or still `normie-ios-placeholder`), archive and export `Normie.ipa`, verify the baked `Info.plist` OAuth scheme inside the `.ipa`, and publish to `~/ota` for Tailscale OTA installation.

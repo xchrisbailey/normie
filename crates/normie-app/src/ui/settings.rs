@@ -6,6 +6,7 @@ use crate::shell::login_item_note;
 use crate::ui::add_account::{self, AddAccountMode};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
+use crate::ui::toasts::ToastKind;
 #[cfg(target_os = "macos")]
 use crate::updater::{UpdateState, update_note};
 use normie_core::config::{Appearance, ColorMode, ColumnWidth, Density, FontChoice, FontFamily};
@@ -13,6 +14,7 @@ use normie_core::domain::{Account, AccountKind, AccountStatus};
 use normie_core::splits::SplitEntry;
 use normie_core::themes::{ThemeSource, ThemeSummary, ThemeTokens, ThemeVariant};
 use normie_sync::accounts::{PasswordAccountSettings, PasswordProvider};
+use normie_sync::sync_engine::AccountSyncStatus;
 #[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
 use rune::{
@@ -284,6 +286,58 @@ pub fn view(
     panel
 }
 
+/// Redacts bearer tokens and credential key-value pairs before rendering or copying sync errors.
+fn redact_sync_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let bearer_pos = lower.find("bearer ");
+        let key_pos = [
+            "access_token=",
+            "refresh_token=",
+            "client_secret=",
+            "password=",
+        ]
+        .iter()
+        .filter_map(|pat| lower.find(pat).map(|pos| (pos, pat.len())))
+        .min_by_key(|(pos, _)| *pos);
+
+        enum Hit {
+            Bearer(usize),
+            KeyVal(usize, usize),
+        }
+        let next = match (bearer_pos, key_pos) {
+            (Some(b), Some((k, klen))) => {
+                if b <= k {
+                    Some(Hit::Bearer(b))
+                } else {
+                    Some(Hit::KeyVal(k, klen))
+                }
+            }
+            (Some(b), None) => Some(Hit::Bearer(b)),
+            (None, Some((k, klen))) => Some(Hit::KeyVal(k, klen)),
+            (None, None) => None,
+        };
+
+        let Some(hit) = next else {
+            out.push_str(rest);
+            break;
+        };
+        let (prefix_end, after_prefix) = match hit {
+            Hit::Bearer(pos) => (pos + "Bearer ".len(), &rest[pos + "Bearer ".len()..]),
+            Hit::KeyVal(pos, len) => (pos + len, &rest[pos + len..]),
+        };
+        out.push_str(&rest[..prefix_end]);
+        out.push_str("<redacted>");
+        let tok_len = after_prefix
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | '"' | '\''))
+            .unwrap_or(after_prefix.len());
+        rest = &after_prefix[tok_len..];
+    }
+    out
+}
+
 fn account_kind_label(state: &NormieApp, acct: &Account) -> &'static str {
     match acct.kind {
         AccountKind::Gmail => "Gmail",
@@ -351,6 +405,7 @@ fn accounts_tab(
 
             let mut info = col()
                 .gap(2.0)
+                .min_w(0.0)
                 .child(
                     row()
                         .gap(8.0)
@@ -359,13 +414,33 @@ fn accounts_tab(
                         .child(text(kind_label).font(note_style).color(palette.fg3)),
                 )
                 .child(text(idents_summary).font(note_style).color(palette.fg3));
-            if acct.status == AccountStatus::NeedsSignIn {
-                let err_text = state
-                    .sign_in_errors
-                    .get(&acct.id)
-                    .cloned()
-                    .unwrap_or_else(|| "Needs sign-in".to_string());
-                info = info.child(text(err_text).font(note_style).color(palette.ansi[1]));
+            info = if is_compact {
+                info.w_full()
+            } else {
+                info.grow(1.0)
+            };
+            let account_error: Option<String> = if acct.status == AccountStatus::NeedsSignIn {
+                Some(redact_sync_error(
+                    state
+                        .sign_in_errors
+                        .get(&acct.id)
+                        .map(String::as_str)
+                        .unwrap_or("Needs sign-in"),
+                ))
+            } else if let Some(AccountSyncStatus::Error(msg)) = state.sync_states.get(&acct.id) {
+                Some(redact_sync_error(msg))
+            } else {
+                None
+            };
+            if let Some(ref err_text) = account_error {
+                info = info.child(
+                    text(err_text)
+                        .key(format!("settings-account-error-{}", acct.id))
+                        .font(note_style)
+                        .color(palette.ansi[1])
+                        .min_w(0.0)
+                        .wrap(),
+                );
             }
 
             let actions = if confirming {
@@ -479,6 +554,29 @@ fn accounts_tab(
                         )
                         .min_h(0.0)
                         .min_w(0.0),
+                    );
+                }
+                if let Some(ref err_text) = account_error {
+                    let id_copy = acct_id.clone();
+                    let diag = format!(
+                        "Normie sync error ({kind_label}, {}): {err_text}",
+                        acct.email
+                    );
+                    row_actions = row_actions.child(
+                        action_pill_tx(
+                            format!("settings-account-copy-error-{id_copy}"),
+                            "Copy error",
+                            format!("Copy sync error for {}", acct.email),
+                            true,
+                            palette,
+                            note_style,
+                            move |app, tx| {
+                                tx.copy(diag.clone());
+                                app.push_toast(ToastKind::Note, "Copied sync error".to_string());
+                            },
+                        )
+                        .min_h(if is_compact { 44.0 } else { 0.0 })
+                        .min_w(if is_compact { 44.0 } else { 0.0 }),
                     );
                 }
                 let id_rem = acct_id.clone();

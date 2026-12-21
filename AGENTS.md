@@ -14,13 +14,9 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 
 ### Checks
 
-Every push (`.githooks/pre-push`) and CI (`.github/workflows/verify.yml`, macOS) runs:
+`main` is protected (`verify` check required): commit on a feature branch and open a PR.
 
-- `cargo fmt --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- `cargo run -p normie-app -- --smoke`
-- `cargo run --release -p normie-bench -- --smoke`
+Local push checks live in `.githooks/pre-push`; full macOS + iOS Simulator CI runs in `.github/workflows/verify.yml`.
 
 New UI gets coverage in `crates/normie-app/src/smoke.rs` (driven through `rune::HeadlessRuntime`); a bug fix's check fails on the old code first. Run `cargo run -p normie-app -- --webview-selftest` when touching the `WKWebView` Reader, `cargo run --release -p normie-bench` when touching the key path, memory, or startup, and `cargo run -p normie-app -- --fake` for looking at UI by hand.
 
@@ -28,7 +24,7 @@ Adding or debugging tear property/model tests: see `crates/normie-tear/README.md
 
 ### Releases
 
-Releasing or bumping version: see `docs/agents/release.md`.
+Releasing, bumping version, or sending iOS OTA / TestFlight builds: see `docs/agents/release.md`.
 
 ### Architecture (v0.2.0)
 

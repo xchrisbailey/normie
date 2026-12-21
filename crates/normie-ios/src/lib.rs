@@ -535,7 +535,13 @@ fn start_sync_for_records(
             eng_cfg.identities = acct.identities.into_iter().map(|i| i.address).collect();
         }
         let observer = NormieApp::sync_observer_for_app(app_handle.clone());
-        let _ = rt.block_on(mgr.start_sync_for_record(rec, eng_cfg, observer, None));
+        if let Err(err) = rt.block_on(mgr.start_sync_for_record(rec, eng_cfg, observer, None)) {
+            let acct_id = acct.id;
+            let msg = err.to_string();
+            app_handle.update(move |app, _| {
+                app.set_sync_status(&acct_id, AccountSyncStatus::Error(msg));
+            });
+        }
     }
 }
 

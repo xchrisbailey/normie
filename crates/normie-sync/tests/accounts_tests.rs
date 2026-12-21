@@ -831,3 +831,36 @@ async fn credential_store_denied_does_not_mark_needs_sign_in() {
     );
     store.close().unwrap();
 }
+
+#[test]
+fn gmail_with_refresh_token_requires_google_client_for_imap_and_smtp() {
+    use normie_sync::accounts::AccountManagerError;
+
+    let env = TempEnv::new("gmail_missing_client");
+    let store = Store::open(&env.db).unwrap();
+    let cred_store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    let mgr = AccountManager::new(&env.dir, Arc::clone(&cred_store), store.clone()).unwrap();
+
+    let rec = mgr
+        .upsert_gmail_tokens(
+            "noclient@gmail.com",
+            OAuthTokenSet {
+                access_token: "at-1".to_string(),
+                refresh_token: "rt-1".to_string(),
+                expires_at: now_ms() + 3_600_000,
+            },
+        )
+        .unwrap();
+
+    let imap_err = mgr.imap_config_for_record(&rec, None, None).unwrap_err();
+    assert!(
+        matches!(imap_err, AccountManagerError::InvalidSettings(_, ref msg) if msg.contains("GOOGLE_OAUTH_REVERSED_CLIENT_ID")),
+        "expected InvalidSettings mentioning GOOGLE_OAUTH_REVERSED_CLIENT_ID, got: {imap_err}"
+    );
+    let smtp_err = mgr.smtp_config_for_record(&rec, None, None).unwrap_err();
+    assert!(
+        matches!(smtp_err, AccountManagerError::InvalidSettings(_, ref msg) if msg.contains("GOOGLE_OAUTH_REVERSED_CLIENT_ID")),
+        "expected InvalidSettings mentioning GOOGLE_OAUTH_REVERSED_CLIENT_ID, got: {smtp_err}"
+    );
+    store.close().unwrap();
+}
