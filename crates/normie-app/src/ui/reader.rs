@@ -3,7 +3,7 @@
 use crate::app::NormieApp;
 use crate::commands::dispatch_command;
 use crate::reader::OpenReader;
-use crate::ui::inbox::is_compact_viewport;
+use crate::ui::inbox::{edge_pad, is_compact_viewport};
 use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::ToastKind;
 use crate::ui::{icons, sync_badge};
@@ -22,6 +22,18 @@ pub fn view(
     open: &OpenReader,
     palette: &ThemePalette,
     titlebar_inset: f32,
+) -> El {
+    view_pane(state, cx, open, palette, titlebar_inset, false)
+}
+
+/// Builds the Reader view, optionally as the detail pane in an unfolded two-pane layout.
+pub fn view_pane(
+    state: &NormieApp,
+    cx: &mut Cx<NormieApp>,
+    open: &OpenReader,
+    palette: &ThemePalette,
+    titlebar_inset: f32,
+    in_two_pane: bool,
 ) -> El {
     let base_size = f32::from(state.appearance.size);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
@@ -81,10 +93,15 @@ pub fn view(
         btn
     };
 
+    let back_title = if in_two_pane { "Close" } else { "Back" };
     let mut back_btn = row()
         .key("reader-back")
         .role("button")
-        .label("Back to Unified Inbox")
+        .label(if in_two_pane {
+            "Close Thread"
+        } else {
+            "Back to Unified Inbox"
+        })
         .focusable(true)
         .cursor(Cursor::Pointer)
         .gap(4.0)
@@ -95,7 +112,7 @@ pub fn view(
             dispatch_command(app, "reader.close", Some(tx));
         })
         .child(icons::svg_icon(&icons::BACK_ICON, 16.0, palette.fg2))
-        .child(text("Back").font(bold_style).color(palette.fg));
+        .child(text(back_title).font(bold_style).color(palette.fg));
     if is_compact {
         back_btn = back_btn.min_w(44.0).h(44.0).px(10.0);
     } else {
@@ -111,10 +128,10 @@ pub fn view(
         .child(back_btn);
 
     if is_compact {
-        toolbar_inner =
-            toolbar_inner
-                .min_h(44.0)
-                .child(sync_badge::view(state, palette, label_style));
+        toolbar_inner = toolbar_inner.min_h(44.0);
+        if !in_two_pane {
+            toolbar_inner = toolbar_inner.child(sync_badge::view(state, palette, label_style));
+        }
     } else {
         toolbar_inner = toolbar_inner.h(36.0).child(
             row()
@@ -267,18 +284,30 @@ pub fn view(
     }
     let subject_header = subject_col;
 
+    let pad_left = if in_two_pane {
+        16.0
+    } else if is_compact {
+        edge_pad(safe_left, 12.0)
+    } else {
+        24.0
+    };
+    let pad_right = if is_compact {
+        edge_pad(safe_right, 12.0)
+    } else {
+        24.0
+    };
     let mut root = col()
         .key("reader-root")
         .w_full()
         .h_full()
-        .pl(if is_compact { 12.0 + safe_left } else { 24.0 })
-        .pr(if is_compact { 12.0 + safe_right } else { 24.0 })
+        .pl(pad_left)
+        .pr(pad_right)
         .items_center()
         .fill(palette.ground)
         .child(toolbar)
         .child(subject_header);
 
-    if is_compact {
+    if is_compact && !in_two_pane {
         root = root.on_edge_drag(
             SwipeEdge::Left,
             EDGE_BACK_ZONE_PT,

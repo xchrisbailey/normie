@@ -80,6 +80,7 @@ pub struct ApplyChangesResult {
     pub inbox_changed: bool,
     pub arrived_threads: Vec<String>,
     pub replay_needed: bool,
+    pub touched_threads: Vec<String>,
 }
 
 /// Summary returned by [`Store::record_action`].

@@ -97,6 +97,17 @@ fn ios_info_plist_has_required_background_oauth_encryption_and_version_keys() {
         plist["CFBundleIdentifier"].as_str(),
         Some("$(PRODUCT_BUNDLE_IDENTIFIER)")
     );
+    for orientation in [
+        "UIInterfaceOrientationPortrait",
+        "UIInterfaceOrientationPortraitUpsideDown",
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight",
+    ] {
+        assert!(
+            string_array_contains(&plist["UISupportedInterfaceOrientations~ipad"], orientation),
+            "Info.plist UISupportedInterfaceOrientations~ipad missing {orientation}: {plist}"
+        );
+    }
 }
 
 #[test]
@@ -207,6 +218,38 @@ fn xcodeproj_wires_entitlements_privacy_manifest_and_oauth_build_setting() {
     assert!(
         pbxproj.contains("GoogleOAuthPresenter.swift in Sources"),
         "GoogleOAuthPresenter.swift must be included in PBXSourcesBuildPhase"
+    );
+    let universal_family_refs = pbxproj.matches("TARGETED_DEVICE_FAMILY = \"1,2\";").count();
+    assert!(
+        universal_family_refs >= 2,
+        "expected universal TARGETED_DEVICE_FAMILY = \"1,2\" in project.pbxproj, found {universal_family_refs}"
+    );
+    assert!(
+        pbxproj.contains("Assets.xcassets in Resources"),
+        "Assets.xcassets must be included in PBXResourcesBuildPhase"
+    );
+    let appicon_refs = pbxproj
+        .matches("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;")
+        .count();
+    assert!(
+        appicon_refs >= 2,
+        "expected ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon in Debug and Release, found {appicon_refs}"
+    );
+    let appicon_png =
+        repo_root().join("ios/Normie/Normie/Assets.xcassets/AppIcon.appiconset/AppIcon.png");
+    assert!(appicon_png.is_file(), "missing {}", appicon_png.display());
+    let sips_out = Command::new("/usr/bin/sips")
+        .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha"])
+        .arg(&appicon_png)
+        .output()
+        .expect("run sips on AppIcon.png");
+    assert!(sips_out.status.success(), "sips failed on AppIcon.png");
+    let sips_txt = String::from_utf8_lossy(&sips_out.stdout);
+    assert!(
+        sips_txt.contains("pixelWidth: 1024")
+            && sips_txt.contains("pixelHeight: 1024")
+            && sips_txt.contains("hasAlpha: no"),
+        "AppIcon.png must be opaque 1024x1024 RGB, got:\n{sips_txt}"
     );
 
     let header_path = repo_root().join("crates/normie-ios/include/normie_ios.h");

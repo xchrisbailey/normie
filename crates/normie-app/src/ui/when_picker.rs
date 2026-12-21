@@ -1,7 +1,7 @@
 //! Shared natural-language `WhenPicker` modal overlay for `Snooze`, `Reminder`, and `Send Later`.
 
 use crate::app::NormieApp;
-use crate::ui::inbox::is_compact_viewport;
+use crate::ui::inbox::{is_compact_viewport, is_wide_touch_viewport};
 use crate::ui::list_nav::{ListNavDirection, list_nav_direction, step_selection_clamped};
 use crate::ui::theme::ThemePalette;
 use normie_core::when::{describe_when_ms, parse_when_ms, suggestions_ms};
@@ -138,6 +138,7 @@ fn handle_when_picker_key(
 /// Renders the shared `WhenPicker` modal overlay.
 pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El {
     let is_compact = is_compact_viewport(cx);
+    let is_narrow = is_compact && !is_wide_touch_viewport(cx);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_pad = safe_bottom.max(cx.keyboard_inset());
     let base_size = f32::from(state.appearance.size);
@@ -305,7 +306,6 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         .role("dialog")
         .label(title)
         .w_full()
-        .max_w(480.0)
         .max_h_full()
         .px(14.0)
         .py(14.0)
@@ -321,6 +321,9 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
         })
         .child(header)
         .child(input);
+    if !is_narrow {
+        dialog = dialog.max_w(480.0);
+    }
     if show_send_later_note {
         dialog = dialog.child(
             text("Sends on next refresh or when Normie opens")
@@ -333,18 +336,30 @@ pub fn view(state: &NormieApp, cx: &Cx<NormieApp>, palette: &ThemePalette) -> El
     }
     let dialog = dialog.child(list);
 
-    el().key("when-picker-backdrop")
+    let mut backdrop = col()
+        .key("when-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
-        .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
-        .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
-        .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
-        .center()
         .fill(Color {
             r: 0.0,
             g: 0.0,
             b: 0.0,
             a: 0.45,
-        })
-        .child(dialog)
+        });
+    if is_narrow {
+        backdrop = backdrop
+            .pt(safe_top.max(8.0))
+            .pb(bottom_pad)
+            .pl(safe_left)
+            .pr(safe_right)
+            .justify_end()
+            .items_center();
+    } else {
+        backdrop = backdrop
+            .pt(safe_top + if is_compact { 8.0 } else { 20.0 })
+            .pb(bottom_pad + if is_compact { 8.0 } else { 20.0 })
+            .pl(safe_left + if is_compact { 12.0 } else { 20.0 })
+            .pr(safe_right + if is_compact { 12.0 } else { 20.0 })
+            .center();
+    }
+    backdrop.child(dialog)
 }

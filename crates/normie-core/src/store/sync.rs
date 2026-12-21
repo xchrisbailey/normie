@@ -824,11 +824,17 @@ fn apply_changes_tx(
         }
     }
 
+    let touched_threads = touched
+        .into_iter()
+        .map(|k| thread_row_key(account_id, &k))
+        .collect();
+
     tx.commit()?;
     Ok(ApplyChangesResult {
         inbox_changed,
         arrived_threads,
         replay_needed,
+        touched_threads,
     })
 }
 

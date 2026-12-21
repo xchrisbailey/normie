@@ -83,7 +83,15 @@ fn send_text(rt: &mut rune::Runtime<NormieApp>, text: &str) {
 }
 
 fn clear_and_type(rt: &mut rune::Runtime<NormieApp>, key: &str, value: &str) {
-    rt.try_click(key).unwrap();
+    if rt.try_click(key).is_err() {
+        if let Some((body_rect, _)) = rt.presented("add-account-body") {
+            let cx = body_rect[0] + body_rect[2] * 0.5;
+            let cy = body_rect[1] + body_rect[3] * 0.5;
+            rt.wheel(cx, cy, -360.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.try_click(key).unwrap();
+    }
     for _ in 0..16 {
         rt.key(KeyEvent {
             key: Key::Backspace,

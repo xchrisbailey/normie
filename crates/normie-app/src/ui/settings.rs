@@ -87,6 +87,7 @@ pub fn view(
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_pad = safe_bottom.max(cx.keyboard_inset());
     let is_compact = crate::ui::inbox::is_compact_viewport(cx) || cx.window_size().0 < 600.0;
+    let show_width = !is_compact || crate::ui::inbox::is_wide_touch_viewport(cx);
     let side_pad = if is_compact { 12.0 } else { 24.0 };
     let top_drag_h = if titlebar_inset > 0.0 {
         40.0_f32
@@ -197,7 +198,9 @@ pub fn view(
         note: note_style,
     };
     let body_content = match state.settings_tab {
-        SettingsTab::Appearance => appearance_tab(state, is_compact, palette, system_dark, styles),
+        SettingsTab::Appearance => {
+            appearance_tab(state, is_compact, show_width, palette, system_dark, styles)
+        }
         SettingsTab::Accounts => accounts_tab(
             state,
             is_compact,
@@ -253,12 +256,22 @@ pub fn view(
             ),
         );
 
+    let pad_left = if is_compact {
+        crate::ui::inbox::edge_pad(safe_left, side_pad)
+    } else {
+        side_pad + safe_left
+    };
+    let pad_right = if is_compact {
+        crate::ui::inbox::edge_pad(safe_right, side_pad)
+    } else {
+        side_pad + safe_right
+    };
     let mut panel = col()
         .key("settings-panel")
         .w_full()
         .h_full()
-        .pl(side_pad + safe_left)
-        .pr(side_pad + safe_right)
+        .pl(pad_left)
+        .pr(pad_right)
         .pb(bottom_pad)
         .items_center()
         .fill(palette.ground)
@@ -1977,6 +1990,7 @@ struct SettingsStyles {
 fn appearance_tab(
     state: &NormieApp,
     is_compact: bool,
+    show_width: bool,
     palette: &ThemePalette,
     system_dark: bool,
     styles: SettingsStyles,
@@ -2092,7 +2106,7 @@ fn appearance_tab(
         note_style,
     );
 
-    let width_row = (!is_compact).then(|| {
+    let mut width_row = show_width.then(|| {
         setting_row(
             "Column width",
             None,
@@ -2152,8 +2166,10 @@ fn appearance_tab(
         .child(font_row)
         .child(size_row)
         .child(density_row);
-    if let Some(width_row) = width_row {
-        look_section = look_section.child(width_row);
+    if !(is_compact || cfg!(target_os = "ios"))
+        && let Some(width_ctrl) = width_row.take()
+    {
+        look_section = look_section.child(width_ctrl);
     }
     look_section = look_section.child(motion_row);
 
@@ -2243,7 +2259,18 @@ fn appearance_tab(
     }
 
     if is_compact || cfg!(target_os = "ios") {
-        col().w_full().gap(28.0).child(theme_section)
+        let mut mobile_col = col().w_full().gap(28.0).child(theme_section);
+        if let Some(width_ctrl) = width_row {
+            mobile_col = mobile_col.child(
+                col()
+                    .key("settings-section-layout")
+                    .w_full()
+                    .gap(14.0)
+                    .child(text("Layout").font(heading_style).color(palette.fg))
+                    .child(width_ctrl),
+            );
+        }
+        mobile_col
     } else {
         col()
             .w_full()

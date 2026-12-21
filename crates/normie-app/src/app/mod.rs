@@ -19,7 +19,7 @@ pub use composer::has_pending_immediate_outbox_items;
 pub use editors::{
     IdentityEditorState, IdentityRowEdit, SnippetEditorState, SplitEditorState, TriRule,
 };
-pub use inbox::{PULL_REFRESH_THRESHOLD, PullRefreshState};
+pub use inbox::{PULL_INDICATOR_HEIGHT, PULL_REFRESH_THRESHOLD, PullRefreshState};
 pub use triage::{
     ReplayRequester, RowSwipeState, SWIPE_DONE_THRESHOLD, SWIPE_LEFT_TRAY_W,
     SWIPE_REVEAL_THRESHOLD, SWIPE_SNOOZE_FULL_THRESHOLD, SyncRequester, UndoEntry,
@@ -58,7 +58,7 @@ use crate::ui::theme::ThemePalette;
 use crate::ui::toasts::{ToastKind, ToastMessage};
 use crate::ui::{
     composer::{self as composer_ui, ComposerState},
-    inbox as inbox_ui, key_help, reader as reader_ui, toasts,
+    icons, inbox as inbox_ui, key_help, reader as reader_ui, toasts,
     when_picker::{self, WhenPickerMode, WhenPickerState},
 };
 #[cfg(target_os = "macos")]
@@ -76,7 +76,7 @@ use normie_core::keymap::{
     Context, DEFAULT_ACTIONS, KeyResolver, Resolution, ResolvedAction, load_keymap_or_default,
     merge_keymap,
 };
-use normie_core::reader_cache::ReaderPrefetcher;
+use normie_core::reader_cache::{PreparedThread, ReaderPrefetcher};
 use normie_core::reply::{Original, ReplyKind, plan_reply};
 use normie_core::safe_storage::{
     AccountIdentityRecord, AccountRecord, AccountSecretPayload, ElectronAccountStatus,
@@ -109,7 +109,10 @@ use normie_sync::sync_engine::{
 };
 #[cfg(target_os = "macos")]
 use rune::login_item::LoginItemStatus;
-use rune::{AppHandle, AppSpec, ColorScheme, Cx, El, Key, KeyEvent, TextEdit, Tx, WakeKey};
+use rune::{
+    AppHandle, AppSpec, ColorScheme, Cx, El, Family, Key, KeyEvent, TextEdit, TextStyle, Tx,
+    WakeKey, col, el, row, text,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -302,7 +305,62 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>) -> El {
     if state.settings_open {
         return settings::view(state, cx, palette, system_dark, titlebar_inset);
     }
-    let mut root = if let Some(open) = &state.reader {
+    let mut root = if inbox_ui::is_two_pane_viewport(cx) {
+        let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+        let usable_w = inbox_ui::usable_viewport_width(cx);
+        let inbox_pane_w = (usable_w * 0.40).clamp(300.0, 360.0) + safe_left;
+        let left_pane = el()
+            .key("two-pane-inbox")
+            .w(inbox_pane_w)
+            .h_full()
+            .border_sides([0.0, 1.0, 0.0, 0.0], palette.line)
+            .child(inbox_ui::view_pane(state, cx, palette, true));
+        let right_pane = if let Some(open) = &state.reader {
+            el().key("two-pane-reader")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(reader_ui::view_pane(
+                    state,
+                    cx,
+                    open,
+                    palette,
+                    titlebar_inset,
+                    true,
+                ))
+        } else {
+            let empty_style =
+                TextStyle::new(f32::from(state.appearance.size), 400.0).family(Family::Sans);
+            col()
+                .key("two-pane-reader-empty")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .pt(safe_top.max(8.0))
+                .pb(safe_bottom)
+                .pr(safe_right)
+                .center()
+                .gap(10.0)
+                .fill(palette.ground)
+                .child(icons::svg_icon(&icons::MAIL_ICON, 40.0, palette.fg3))
+                .child(
+                    text("Select a Thread to read")
+                        .font(empty_style)
+                        .color(palette.fg3),
+                )
+        };
+        let mut two_pane = row()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(palette.ground)
+            .child(left_pane)
+            .child(right_pane);
+        if let Some(toast_el) = toasts::view(state, cx, palette) {
+            two_pane = two_pane.child(toast_el);
+        }
+        two_pane
+    } else if let Some(open) = &state.reader {
         reader_ui::view(state, cx, open, palette, titlebar_inset)
     } else {
         let mut inbox_el = inbox_ui::view(state, cx, palette);

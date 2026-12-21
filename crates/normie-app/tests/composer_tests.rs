@@ -1105,6 +1105,26 @@ fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_r
     rt.frame(1.0 / 60.0);
 
     let kb_top = 852.0 - 310.0;
+    let (modal_rect, _) = rt
+        .presented("composer-modal")
+        .expect("missing composer-modal");
+    assert!(
+        modal_rect[0] <= 0.5 && modal_rect[2] >= 392.0,
+        "mobile composer-modal should span full width, got {modal_rect:?}"
+    );
+    assert!(
+        modal_rect[1] <= safe_area[0] + 0.5 && modal_rect[1] + modal_rect[3] >= kb_top - 1.0,
+        "mobile composer-modal should fill safe_top={}..kb_top={kb_top}, got {modal_rect:?}",
+        safe_area[0]
+    );
+    let (footer_rect, _) = rt
+        .presented("composer-footer")
+        .expect("missing composer-footer");
+    assert!(
+        footer_rect[1] + footer_rect[3] >= kb_top - 1.0
+            && footer_rect[1] + footer_rect[3] <= kb_top + 0.5,
+        "mobile composer-footer should dock above keyboard_top={kb_top}, got {footer_rect:?}"
+    );
     for key in [
         "composer-close-btn",
         "composer-send-btn",
@@ -1138,7 +1158,7 @@ fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_r
         .presented("composer-body")
         .expect("missing composer-body");
     assert!(
-        body_rect[3] >= 80.0
+        body_rect[3] >= 120.0
             && body_rect[1] >= safe_area[0]
             && body_rect[1] + body_rect[3] <= kb_top,
         "composer-body rect {body_rect:?} unusable above keyboard_top={kb_top}"
@@ -1215,6 +1235,16 @@ fn mobile_composer_respects_safe_area_and_keyboard_inset_with_44pt_targets_and_r
     rt.frame(1.0 / 60.0);
     let reply_c = rt.state.composer.as_ref().expect("reply composer");
     assert_eq!(reply_c.from.address, "work@example.com");
+    let (reply_modal, _) = rt
+        .presented("composer-modal")
+        .expect("reply composer-modal");
+    assert!(
+        reply_modal[0] <= 0.5
+            && reply_modal[2] >= 392.0
+            && reply_modal[1] <= safe_area[0] + 0.5
+            && reply_modal[1] + reply_modal[3] >= 852.0 - safe_area[2] - 1.0,
+        "reply composer-modal should fill full screen down to bottom safe area, got {reply_modal:?}"
+    );
 
     rt.try_click("composer-from-btn").unwrap();
     let (opt0_rect, _) = rt

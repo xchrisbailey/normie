@@ -1,6 +1,6 @@
 //! Virtualized `Unified Inbox` view.
 
-use crate::app::{NormieApp, SWIPE_LEFT_TRAY_W};
+use crate::app::{NormieApp, PULL_INDICATOR_HEIGHT, SWIPE_LEFT_TRAY_W};
 use crate::commands::dispatch_command;
 use crate::ui::add_account::AddAccountMode;
 use crate::ui::settings::SettingsTab;
@@ -10,8 +10,8 @@ use crate::ui::update_badge;
 use crate::ui::{icons, splits, sync_badge};
 use normie_core::when::describe_when_ms;
 use rune::{
-    Color, Cursor, Curve, Cx, Drag, Easing, El, Family, GrowthSpec, Haptic, HapticOutcome, Phase,
-    ScrollSpec, Spring, TextStyle, Transition, Tx, col, el, row, text,
+    Color, Cursor, Curve, Cx, Drag, Easing, El, Family, GrowthSpec, Haptic, HapticOutcome,
+    LoopSpec, Phase, ScrollSpec, Spring, TextStyle, Transition, Tx, col, el, row, text,
 };
 
 const SPLIT_SWIPE_THRESHOLD: f32 = 56.0;
@@ -32,14 +32,55 @@ fn attach_split_swipe(target: El) -> El {
         .touch_drag_axis(true)
 }
 
-/// Returns whether the current viewport should use the compact/mobile layout.
+/// Usable viewport width excluding horizontal safe-area insets (such as side status rails).
+pub fn usable_viewport_width(cx: &Cx<NormieApp>) -> f32 {
+    let [_, safe_right, _, safe_left] = cx.safe_area();
+    (cx.window_size().0 - safe_left - safe_right).max(0.0)
+}
+
+/// Returns whether the current viewport should use touch/mobile ergonomics
+/// (44pt touch targets, swipe triage, pull-to-refresh, iOS pickers, mobile toolbars).
 pub fn is_compact_viewport(cx: &Cx<NormieApp>) -> bool {
-    let [safe_top, _, safe_bottom, _] = cx.safe_area();
-    cfg!(target_os = "ios") || cx.window_size().0 < 420.0 || safe_top > 0.0 || safe_bottom > 0.0
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    cfg!(target_os = "ios")
+        || cx.window_size().0 < 420.0
+        || safe_top > 0.0
+        || safe_bottom > 0.0
+        || safe_left > 0.0
+        || safe_right > 0.0
+}
+
+/// Returns whether the current touch/mobile viewport has wide unfolded room (`>= 600pt` usable).
+pub fn is_wide_touch_viewport(cx: &Cx<NormieApp>) -> bool {
+    is_compact_viewport(cx) && usable_viewport_width(cx) >= 600.0
+}
+
+/// Returns whether an unfolded touch viewport has room for side-by-side Inbox + Reader (`>= 680pt` usable).
+pub fn is_two_pane_viewport(cx: &Cx<NormieApp>) -> bool {
+    is_compact_viewport(cx) && usable_viewport_width(cx) >= 680.0
+}
+
+/// Computes horizontal edge padding that avoids double-padding alongside a side rail / notch inset.
+pub fn edge_pad(safe_inset: f32, default_pad: f32) -> f32 {
+    if safe_inset > 0.0 {
+        safe_inset + 6.0
+    } else {
+        default_pad
+    }
 }
 
 /// Builds the root `Unified Inbox` element tree centered at the configured zen column width.
 pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -> El {
+    view_pane(state, cx, palette, false)
+}
+
+/// Builds the `Unified Inbox` view, optionally as the left pane of an unfolded two-pane layout.
+pub fn view_pane(
+    state: &NormieApp,
+    cx: &mut Cx<NormieApp>,
+    palette: &ThemePalette,
+    in_two_pane: bool,
+) -> El {
     let base_size = f32::from(state.appearance.size);
     let body_style = TextStyle::new(base_size, 400.0).family(Family::Sans);
     let bold_style = TextStyle::new(base_size, 600.0).family(Family::Sans);
@@ -690,21 +731,59 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
     };
 
     let content = if is_compact {
+        let is_syncing = state.is_pull_refreshing();
+        let spinner_size = 16.0;
+        let mut spinner_arc =
+            icons::svg_icon(&icons::SPINNER_ARC_ICON, spinner_size, palette.accent)
+                .key("pull-refresh-spinner-arc")
+                .absolute(0.0, 0.0);
+        spinner_arc = if is_syncing {
+            spinner_arc.looping(LoopSpec::rotation(0.85).essential(true))
+        } else {
+            spinner_arc.live_rotation(&state.pull_refresh.rotation)
+        };
+        let spinner = el()
+            .key("pull-refresh-spinner")
+            .size(spinner_size, spinner_size)
+            .child(
+                icons::svg_icon(&icons::SPINNER_RING_ICON, spinner_size, palette.accent)
+                    .absolute(0.0, 0.0)
+                    .opacity(0.22),
+            )
+            .child(spinner_arc);
+        let collapse_curve = Curve::tween(0.16, Easing::EASE_OUT);
         let indicator = row()
             .key("pull-refresh-indicator")
+            .role("status")
+            .label(if is_syncing {
+                "Syncing…"
+            } else {
+                "Pull to sync"
+            })
             .w_full()
-            .h(0.0)
+            .h(if is_syncing {
+                PULL_INDICATOR_HEIGHT
+            } else {
+                0.0
+            })
+            .min_h(0.0)
+            .opacity(if is_syncing { 1.0 } else { 0.0 })
             .clip_rounded(0.0)
-            .live_height(&state.pull_refresh.height)
-            .live_opacity(&state.pull_refresh.opacity)
+            .live_height(state.pull_refresh.height.smooth_with(collapse_curve))
+            .live_opacity(state.pull_refresh.opacity.smooth_with(collapse_curve))
             .center()
-            .gap(6.0)
-            .child(el().size(6.0, 6.0).radius(3.0).fill(palette.accent))
+            .gap(8.0)
+            .child(spinner)
             .child(
-                text("")
-                    .font(label_style)
-                    .color(palette.fg2)
-                    .live_text(&state.pull_refresh.label),
+                text(if is_syncing {
+                    "Syncing…"
+                } else {
+                    "Pull to sync"
+                })
+                .key("pull-refresh-label")
+                .font(label_style)
+                .color(palette.fg2)
+                .live_text_reflow(&state.pull_refresh.label),
             );
         attach_split_swipe(
             col()
@@ -720,12 +799,24 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
         content
     };
 
+    let pad_left = if is_compact {
+        edge_pad(safe_left, side_pad)
+    } else {
+        side_pad + safe_left
+    };
+    let pad_right = if in_two_pane {
+        12.0
+    } else if is_compact {
+        edge_pad(safe_right, side_pad)
+    } else {
+        side_pad + safe_right
+    };
     let mut root = col()
-        .key("root")
+        .key(if in_two_pane { "inbox-pane" } else { "root" })
         .w_full()
         .h_full()
-        .pl(side_pad + safe_left)
-        .pr(side_pad + safe_right)
+        .pl(pad_left)
+        .pr(pad_right)
         .pb(bottom_pad)
         .items_center()
         .fill(palette.ground)
@@ -744,6 +835,11 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             root = root.child(more_menu);
         }
     } else {
+        let fab_right = if in_two_pane {
+            16.0
+        } else {
+            edge_pad(safe_right, 12.0) + 4.0
+        };
         let compose_fab = el()
             .key("tool-compose-btn")
             .role("button")
@@ -755,7 +851,7 @@ pub fn view(state: &NormieApp, cx: &mut Cx<NormieApp>, palette: &ThemePalette) -
             .center()
             .fill(palette.accent)
             .border(1.0, palette.line2)
-            .pin(None, None, Some(16.0 + safe_right), Some(16.0 + bottom_pad))
+            .pin(None, None, Some(fab_right), Some(16.0 + bottom_pad))
             .on_press(|app: &mut NormieApp, tx: &mut Tx| {
                 dispatch_command(app, "compose.new", Some(tx));
             })
