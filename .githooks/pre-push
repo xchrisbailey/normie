@@ -6,9 +6,15 @@ set -e
 if [ ! -t 0 ]; then
   saw_ref=0
   all_verified_tags=1
-  while read -r local_ref local_oid _remote_ref _remote_oid; do
+  while read -r local_ref local_oid remote_ref _remote_oid; do
     [ -n "$local_ref" ] || continue
     saw_ref=1
+    case "$remote_ref" in
+      refs/heads/main)
+        echo "[pre-push] main is protected (requires PR + verify CI check); push a feature branch and open a PR." >&2
+        exit 1
+        ;;
+    esac
     case "$local_ref" in
       refs/tags/*)
         case "$local_oid" in

@@ -4877,6 +4877,44 @@ pub fn verify_mobile_settings_smoke() -> Result<(), String> {
         return Err("mobile Account removal left threads in SQLite".to_string());
     }
 
+    // Surface sync error on remaining account, redact tokens, and copy diagnostics (>= 44x44pt).
+    rt.state.set_sync_status(
+        keep_id,
+        AccountSyncStatus::Error("OAuth failed Bearer smoke-secret-tok".to_string()),
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    if !overflow_warnings_excluding_split_measure(&rt).is_empty() {
+        return Err("overflow warnings in mobile Settings -> Accounts sync error".to_string());
+    }
+    if rt
+        .find(&format!("settings-account-error-{keep_id}"))
+        .is_none()
+    {
+        return Err("missing settings-account-error node on mobile Accounts".to_string());
+    }
+    let copy_btn_key = format!("settings-account-copy-error-{keep_id}");
+    let (copy_rect, _) = rt
+        .presented(&copy_btn_key)
+        .ok_or_else(|| format!("missing presented rect for {copy_btn_key}"))?;
+    if copy_rect[2] < 43.9 || copy_rect[3] < 43.9 {
+        return Err(format!(
+            "{copy_btn_key} smaller than 44x44pt: {}x{}",
+            copy_rect[2], copy_rect[3]
+        ));
+    }
+    rt.try_click(&copy_btn_key)
+        .map_err(|e| format!("tap {copy_btn_key}: {e}"))?;
+    rt.frame(1.0 / 60.0);
+    let copied = rt
+        .take_copy_request()
+        .ok_or_else(|| "missing clipboard copy request after tapping Copy error".to_string())?;
+    let copied_str: &str = &copied;
+    if !copied_str.contains("<redacted>") || copied_str.contains("smoke-secret-tok") {
+        return Err(format!("Copy error failed to redact token: {copied_str}"));
+    }
+    rt.state.set_sync_status(keep_id, AccountSyncStatus::Idle);
+
     // Close Settings -> check reordered Split pill strip & Reader CSS palette
     rt.try_click("settings-close-btn")
         .map_err(|e| format!("close Settings: {e}"))?;

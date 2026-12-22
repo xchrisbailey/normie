@@ -996,3 +996,78 @@ fn account_removal_refreshes_outbox_bg_handler_and_prunes_undo_stack() {
     assert_eq!(app.undo_stack.len(), 1);
     assert_eq!(app.undo_stack[0].prev.account_id, keep_id);
 }
+
+#[test]
+fn mobile_settings_accounts_surfaces_redacted_sync_error_and_copies_diagnostics() {
+    use normie_sync::sync_engine::AccountSyncStatus;
+
+    let tmp = TempDir::new("sync_error");
+    let store = Store::open(&tmp.db).unwrap();
+    let keep_id = "gmail:chris@example.com";
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .init(move || {
+            NormieApp::from_store(store, Appearance::default(), ColorMode::Dark)
+                .expect("init NormieApp")
+                .with_accounts(vec![Account {
+                    id: keep_id.to_string(),
+                    kind: AccountKind::Gmail,
+                    email: "chris@example.com".to_string(),
+                    status: AccountStatus::Connected,
+                    identities: Vec::new(),
+                }])
+        })
+        .headless_runtime((393.0, 852.0), Env::new(true, 3.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.state.set_sync_status(
+        keep_id,
+        AccountSyncStatus::Error(
+            "OAuth failed Bearer secret-tok-123 access_token=tok-abc".to_string(),
+        ),
+    );
+    rt.state.open_settings(SettingsTab::Accounts);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    assert_no_overflow(&rt, "mobile Settings -> Accounts sync error");
+    assert!(
+        rt.find(&format!("settings-account-error-{keep_id}"))
+            .is_some()
+    );
+    assert_scroll_touch_target(&rt, &format!("settings-account-copy-error-{keep_id}"));
+
+    let a11y = rt.accessibility_json().to_string();
+    assert!(
+        !a11y.contains("secret-tok-123") && !a11y.contains("tok-abc"),
+        "raw token leaked in Settings UI: {a11y}"
+    );
+    assert!(
+        a11y.contains("<redacted>"),
+        "expected redacted error in Settings UI: {a11y}"
+    );
+
+    rt.try_click(&format!("settings-account-copy-error-{keep_id}"))
+        .expect("tap Copy error");
+    rt.frame(1.0 / 60.0);
+
+    let copied = rt
+        .take_copy_request()
+        .expect("expected clipboard copy request from Copy error");
+    let copied_str: &str = &copied;
+    assert!(
+        copied_str.contains("chris@example.com")
+            && copied_str.contains("<redacted>")
+            && !copied_str.contains("secret-tok-123")
+            && !copied_str.contains("tok-abc"),
+        "unexpected copied sync error diagnostic: {copied_str}"
+    );
+    assert!(
+        rt.state
+            .toasts
+            .iter()
+            .any(|t| t.text == "Copied sync error"),
+        "expected Copied sync error toast"
+    );
+}

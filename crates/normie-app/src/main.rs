@@ -26,7 +26,7 @@ mod desktop {
     use normie_sync::scheduler::{
         MapSmtpRouter, Scheduler, SchedulerConfig, SchedulerEvent, SchedulerHandle,
     };
-    use normie_sync::sync_engine::SyncEngineConfig;
+    use normie_sync::sync_engine::{AccountSyncStatus, SyncEngineConfig};
     use rune::{App, AppHandle, Tray, TraySpec};
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -374,12 +374,18 @@ mod desktop {
                 }
                 let observer = NormieApp::sync_observer_for_app(app_handle.clone());
 
-                let _ = rt.block_on(mgr.start_sync_for_record(
+                if let Err(err) = rt.block_on(mgr.start_sync_for_record(
                     rec,
                     eng_cfg,
                     observer,
                     google_client.clone(),
-                ));
+                )) {
+                    let acct_id = acct.id;
+                    let msg = err.to_string();
+                    app_handle.update(move |app, _| {
+                        app.set_sync_status(&acct_id, AccountSyncStatus::Error(msg));
+                    });
+                }
             }
         }
 
